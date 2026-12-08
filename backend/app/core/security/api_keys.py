@@ -55,27 +55,37 @@ def verify_api_key_hash(plaintext_key: str, expected_hash: str) -> bool:
 
 async def lookup_api_key(db: AsyncSession, raw_key: str) -> Optional[APIKeyDB]:
     """
-    Looks up and validates an active, non-expired APIKeyDB by its raw key string.
-    
-    Args:
-        db: Active async database session.
-        raw_key: Raw token from X-API-Key or Authorization header.
-        
-    Returns:
-        APIKeyDB record if valid and active, else None.
+    ===========================================================================
+    BLOCK COMMENT: TENANT-VERIFIED API KEY LOOKUP
+    Reference: EPIC-AUTH-001 / STORY-1.2 & STORY-TENANT-KEY-OWNERSHIP-001
+    Description:
+        Looks up an active, non-expired APIKeyDB by SHA-256 hash and verifies
+        that the owning tenant (CustomerDB) exists and is active. Suspended or
+        deleted tenants cannot authenticate via M2M API keys.
+    ===========================================================================
     """
+    from app.models.db_models import CustomerDB
+
     if not raw_key or not str(raw_key).strip():
         return None
 
     hashed = hash_api_key(raw_key)
-    stmt = select(APIKeyDB).where(
-        APIKeyDB.key_hash == hashed,
-        APIKeyDB.is_active == True,
+    stmt = (
+        select(APIKeyDB, CustomerDB.status)
+        .join(CustomerDB, CustomerDB.id == APIKeyDB.customer_id)
+        .where(
+            APIKeyDB.key_hash == hashed,
+            APIKeyDB.is_active == True,
+        )
     )
     result = await db.execute(stmt)
-    api_key_obj = result.scalar_one_or_none()
+    row = result.first()
 
-    if not api_key_obj:
+    if not row:
+        return None
+
+    api_key_obj, customer_status = row
+    if customer_status and str(customer_status).lower() != "active":
         return None
 
     # Check expiration if configured

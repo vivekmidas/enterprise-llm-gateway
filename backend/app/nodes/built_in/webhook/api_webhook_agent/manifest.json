@@ -2,8 +2,8 @@
     "name": "api_webhook_agent",
     "label": "API Webhook",
     "node_type": "TRIGGER",
-    "description": "API Webhook Agent for external system integration",
-    "version": "1.0.0",
+    "description": "Generic HTTP Webhook Trigger accepting workflow-defined JSON payloads and exposing sanitized request metadata downstream",
+    "version": "1.1.0",
     "category": "cloud",
     "group": "Custom",
     "icon": "bot",
@@ -12,8 +12,116 @@
     "sub_label": null,
     "file_name": "api_webhook_agent.py",
     "class_name": "WebhookAgent",
-    "user_properties": {},
-    "system_properties": {},
+    "user_properties": [
+        {
+            "key": "base_path",
+            "type": "string",
+            "label": "Webhook Path",
+            "default": "",
+            "required": true,
+            "description": "Custom route slug mounted under /webhooks/run/{base_path}."
+        },
+        {
+            "key": "allowed_methods",
+            "type": "choice",
+            "label": "Allowed HTTP Methods",
+            "options": ["POST", "PUT", "PATCH", "GET"],
+            "multiple": true,
+            "default": ["POST"],
+            "required": false,
+            "description": "Permitted HTTP methods for this webhook trigger. Disallowed methods return 405."
+        },
+        {
+            "key": "auth_mode",
+            "type": "choice",
+            "label": "Authentication Mode",
+            "options": ["gateway_only", "custom_header"],
+            "default": "gateway_only",
+            "required": false,
+            "description": "gateway_only uses Gateway X-API-Key / JWT; custom_header additionally verifies a dedicated header against auth_token."
+        },
+        {
+            "key": "auth_header_name",
+            "type": "string",
+            "label": "Custom Auth Header",
+            "default": "X-Webhook-Secret",
+            "required": false,
+            "description": "HTTP header checked when auth_mode is custom_header (must not be Authorization, which is reserved for Gateway JWT)."
+        },
+        {
+            "key": "auth_token",
+            "type": "password",
+            "label": "Webhook Secret Token",
+            "default": "",
+            "required": false,
+            "description": "Shared secret verified against Custom Auth Header when auth_mode is custom_header. Never passed to downstream nodes."
+        },
+        {
+            "key": "strict_schema",
+            "type": "boolean",
+            "label": "Strict Payload Schema",
+            "default": false,
+            "required": false,
+            "description": "When enabled, rejects incoming payloads containing top-level keys not declared in this trigger's input contract."
+        }
+    ],
+    "system_properties": [],
     "input_contract": {},
-    "output_contract": {}
+    "output_contract": {
+        "type": "object",
+        "properties": {
+            "request": {
+                "type": "object",
+                "description": "Sanitized inbound HTTP request metadata (never contains raw credentials or tokens).",
+                "properties": {
+                    "client_ip": {
+                        "type": "string",
+                        "nullable": true,
+                        "description": "Socket peer IP address of the caller."
+                    },
+                    "forwarded_ip": {
+                        "type": "string",
+                        "nullable": true,
+                        "description": "First hop from X-Forwarded-For proxy header, if present."
+                    },
+                    "method": {
+                        "type": "string",
+                        "description": "Inbound HTTP method (POST, PUT, PATCH, GET)."
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "Sanitized request path and masked query string."
+                    },
+                    "webhook_path": {
+                        "type": "string",
+                        "description": "Matched webhook base_path slug."
+                    },
+                    "query_params": {
+                        "type": "object",
+                        "description": "Sanitized query parameters with sensitive keys masked."
+                    },
+                    "request_id": {
+                        "type": "string",
+                        "description": "Correlation or request identifier."
+                    },
+                    "received_at": {
+                        "type": "string",
+                        "format": "datetime",
+                        "description": "ISO-8601 UTC timestamp when the webhook was received."
+                    },
+                    "auth_scheme": {
+                        "type": "string",
+                        "description": "Detected authentication scheme (api_key, bearer, custom_header, none)."
+                    },
+                    "auth_verified": {
+                        "type": "boolean",
+                        "description": "Whether header authentication succeeded (execution halts with 401 on false)."
+                    }
+                },
+                "required": ["method", "url", "webhook_path", "request_id", "received_at", "auth_verified"]
+            }
+        },
+        "required": ["request"],
+        "additionalProperties": true
+    }
 }

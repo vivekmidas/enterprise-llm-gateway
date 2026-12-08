@@ -8,7 +8,12 @@ from datetime import datetime
 
 from app.core.database import get_db
 from app.models.db_models import CategoryDB, NodeDB, CustomerNodeDB
-from app.nodes.properties import property_entries_to_dict
+from app.nodes.properties import (
+    property_entries_to_dict,
+    get_secret_non_admin_keys,
+    get_tenant_editable_system_keys,
+    get_required_property_entries,
+)
 from app.workflows.store import propagate_node_defaults_to_workflows
 from app.api.auth.dependencies import get_current_user, require_system_admin, dynamic_api_guard
 from app.core.types.users import User
@@ -86,7 +91,12 @@ def _is_sensitive_property(key: str, prop_type: str = "") -> bool:
     )
 
 
-def _merge_customer_config_into_node(node: dict, overrides: dict, mask_sensitive: bool = False) -> dict:
+def _merge_customer_config_into_node(
+    node: dict,
+    overrides: dict,
+    mask_sensitive: bool = False,
+    hide_admin_secrets: bool = False,
+) -> dict:
     def merge_list(properties_val, overrides_dict):
         if not properties_val:
             return []
@@ -164,7 +174,16 @@ def _merge_customer_config_into_node(node: dict, overrides: dict, mask_sensitive
                         u_entry["value"] = fallback_val
                         u_entry["default"] = fallback_val
     system_props = merge_list(node.get("system_properties"), overrides or {})
-       
+    # EPIC-LLM-001: Completely hide `secret_to_non_admin` system properties (e.g. system_prompt)
+    # from non-system-admin roles so workflow users and tenant admins cannot inspect them.
+    if hide_admin_secrets:
+        hidden_keys = get_secret_non_admin_keys(node.get("system_properties"))
+        if hidden_keys:
+            system_props = [
+                p for p in system_props
+                if not (isinstance(p, dict) and p.get("key") in hidden_keys)
+            ]
+
     node["user_properties"] = user_props
     node["system_properties"] = system_props
     default_allow_testing = bool(sys_defaults.get("allow_node_testing", False)) if "allow_node_testing" in sys_defaults else False
@@ -188,14 +207,21 @@ def _is_tenant_admin_user(user: User) -> bool:
     )
 
 
-def _can_clone_node(user: User) -> bool:
-    """Checks if the user has permission to clone a node (`system_admin`, `tenant_admin`, or `admin:nodes:clone`)."""
-    return (
-        user.role in ("system_admin", "tenant_admin")
-        or getattr(user, "role_type", None) in ("system_admin", "tenant_admin")
-        or user.has_permission("admin:nodes:clone")
-        or user.has_permission("admin:nodes:manage")
-    )
+# ==============================================================================
+# BLOCK COMMENT: DISABLED CLONE PERMISSION HELPER (MANIFEST SOT ENFORCEMENT)
+# Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
+# Description:
+#     Node cloning/copying from Admin Panel is parked/disabled in favor of
+#     shared plugin directories with co-located manifest.json definitions.
+# ==============================================================================
+# def _can_clone_node(user: User) -> bool:
+#     """Checks if the user has permission to clone a node (`system_admin`, `tenant_admin`, or `admin:nodes:clone`)."""
+#     return (
+#         user.role in ("system_admin", "tenant_admin")
+#         or getattr(user, "role_type", None) in ("system_admin", "tenant_admin")
+#         or user.has_permission("admin:nodes:clone")
+#         or user.has_permission("admin:nodes:manage")
+#     )
 
 
 @router.get("/customer/config")
@@ -236,6 +262,9 @@ async def get_customer_node_configs(
             }
         
         merged_properties = {**global_defaults, **(c.properties or {})}
+        if current_user.role != "system_admin" and node:
+            for hidden_key in get_secret_non_admin_keys(node.system_properties):
+                merged_properties.pop(hidden_key, None)
         resolved_configs.append({
             "node_name": c.node_name,
             "properties": merged_properties,
@@ -326,8 +355,35 @@ async def configure_customer_node(
             is_selective = True
             selective_updates = config_data
 
-    # Helper function for system_admin to update a property selectively
+    # ==========================================================================
+    # BLOCK COMMENT: MANIFEST SOT — VALUE-ONLY PROPERTY UPDATES (NO ADD/DELETE)
+    # Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
+    # Description:
+    #     Property schemas (`user_properties`, `system_properties`) and contracts
+    #     (`input_contract`, `output_contract`) are strictly locked to manifest.json.
+    #     Users/Admins can ONLY update values of existing manifest-defined keys
+    #     and governance toggles (`is_enabled`, `allow_node_testing`, `show_in_palette`).
+    # ==========================================================================
+    governance_keys = {"is_enabled", "allow_node_testing", "show_in_palette"}
+    ref_node_for_keys = base_node if is_customer_config else customer_node
+    manifest_allowed_keys = set(governance_keys)
+    tenant_editable_sys_keys: set[str] = set()
+    if ref_node_for_keys:
+        tenant_editable_sys_keys = get_tenant_editable_system_keys(ref_node_for_keys.system_properties)
+        manifest_allowed_keys.update(property_entries_to_dict(ref_node_for_keys.user_properties).keys())
+        if current_user.role == "system_admin":
+            manifest_allowed_keys.update(property_entries_to_dict(ref_node_for_keys.system_properties).keys())
+        else:
+            # EPIC-LLM-001 / PRD-EXEC-001: Non-system-admins cannot overwrite locked system_properties
+            # (e.g. system_prompt, url, api_key); only explicitly `tenant_editable` keys (e.g. llm_profile_id)
+            # and user_properties are permitted.
+            manifest_allowed_keys.update(tenant_editable_sys_keys)
+    manifest_allowed_keys.discard("__base_node__")
+
+    # Helper function for system_admin to update an EXISTING property value selectively
     def update_system_admin_property(customer_node, prop_key, val):
+        if val == "••••••••":
+            return
         sys_props = customer_node.system_properties or []
         if isinstance(sys_props, dict):
             sys_props = [{"key": k, **(v if isinstance(v, dict) else {})} for k, v in sys_props.items()]
@@ -353,49 +409,33 @@ async def configure_customer_node(
                     item["default"] = val
                     item["value"] = val
                     found = True
-            if not found:
+            # Disabled: Adding arbitrary new system_properties keys from panel is blocked (manifest.json is SOT)
+            # Only built-in governance toggles may be persisted if absent in legacy rows.
+            if not found and actual_key in governance_keys:
                 sys_props.append({"key": actual_key, "default": val, "value": val})
             customer_node.system_properties = sys_props
-        else:
-            found = False
+        elif in_user:
             for item in user_props:
                 if isinstance(item, dict) and item.get("key") == actual_key:
                     item["default"] = val
                     item["value"] = val
-                    found = True
-            if not found:
-                user_props.append({"key": actual_key, "default": val, "value": val})
+            # Disabled: Appending new user_properties keys from panel is blocked (manifest.json is SOT)
+            # if not found:
+            #     user_props.append({"key": actual_key, "default": val, "value": val})
             customer_node.user_properties = user_props
 
-    def sync_properties_selective(db_list, payload_list):
-        if not isinstance(payload_list, list):
-            return db_list
-        if not db_list:
-            db_list = []
-        elif isinstance(db_list, dict):
-            db_list = [{"key": k, **v} if isinstance(v, dict) else {"key": k} for k, v in db_list.items()]
-        else:
-            db_list = [dict(item) if isinstance(item, dict) else item for item in db_list]
-        
-        db_keys = {item.get("key") for item in db_list if isinstance(item, dict) and "key" in item}
-        for item in payload_list:
-            if not isinstance(item, dict) or "key" not in item:
-                continue
-            key = item["key"]
-            if key in db_keys:
-                for db_item in db_list:
-                    if isinstance(db_item, dict) and db_item.get("key") == key:
-                        db_item.update(item)
-            else:
-                db_list.append(item)
-        return db_list
+    # Disabled: Property schema mutation (`sync_properties_selective`) blocked — manifest.json is SOT
+    # (EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001)
+    # def sync_properties_selective(db_list, payload_list):
+    #     ...
 
     if is_selective:
         for k, v in selective_updates.items():
-            if k == "label":
-                if is_customer_config:
-                    customer_node.label = v
-            elif k == "is_enabled":
+            # Disabled: Node label / schema / contract mutations from panel blocked (manifest.json is SOT)
+            # if k == "label":
+            #     if is_customer_config:
+            #         customer_node.label = v
+            if k == "is_enabled":
                 if is_customer_config:
                     customer_node.is_enabled = bool(v)
                 elif current_user.role == "system_admin":
@@ -414,15 +454,16 @@ async def configure_customer_node(
                     customer_node.properties = existing
                 elif current_user.role == "system_admin":
                     update_system_admin_property(customer_node, "system-show_in_palette", bool(v))
-            # Disabled: NodeDB is SOT for contracts
+            # Disabled: NodeDB (manifest.json) is SOT for contracts and property schemas
+            # (EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001)
             # elif k == "input_contract":
             #     customer_node.input_contract = v
             # elif k == "output_contract":
             #     customer_node.output_contract = v
-            elif k == "user_properties" and current_user.role == "system_admin" and not is_customer_config:
-                customer_node.user_properties = sync_properties_selective(customer_node.user_properties, v)
-            elif k == "system_properties" and current_user.role == "system_admin" and not is_customer_config:
-                customer_node.system_properties = sync_properties_selective(customer_node.system_properties, v)
+            # elif k == "user_properties" and current_user.role == "system_admin" and not is_customer_config:
+            #     customer_node.user_properties = sync_properties_selective(customer_node.user_properties, v)
+            # elif k == "system_properties" and current_user.role == "system_admin" and not is_customer_config:
+            #     customer_node.system_properties = sync_properties_selective(customer_node.system_properties, v)
             elif k == "properties":
                 if is_customer_config:
                     existing = dict(customer_node.properties or {})
@@ -438,11 +479,10 @@ async def configure_customer_node(
                     normalized_incoming = {}
                     for pk, pval in incoming.items():
                         norm_key = pk[7:] if pk.startswith("system-") else pk
-                        normalized_incoming[norm_key] = pval
+                        if norm_key in manifest_allowed_keys and pval != "••••••••":
+                            normalized_incoming[norm_key] = pval
                     
                     existing.update(normalized_incoming)
-                    # EPIC-PROPS-CONTRACT-001 / STORY-PROPS-001:
-                    # Allow tenant_admin to persist both system_properties and user_properties boundaries
                     customer_node.properties = dict(existing)
                 elif current_user.role == "system_admin" and not is_customer_config:
                     if isinstance(v, dict):
@@ -459,180 +499,65 @@ async def configure_customer_node(
                 if is_customer_config:
                     existing = dict(customer_node.properties or {})
                     norm_key = prop_key[7:] if prop_key.startswith("system-") else prop_key
-                    existing[norm_key] = v
-                    customer_node.properties = dict(existing)
+                    if norm_key in manifest_allowed_keys and v != "••••••••":
+                        existing[norm_key] = v
+                        customer_node.properties = dict(existing)
                 elif current_user.role == "system_admin" and not is_customer_config:
                     update_system_admin_property(customer_node, prop_key, v)
     else:
         if "properties" in config_data or "user_properties" in config_data or "system_properties" in config_data:
             properties_data = config_data.get("properties", {})
-            # Standardize updates list: list of (key, value) pairs
+            # Standardize updates list: list of (key, value) pairs (values ONLY; schema arrays ignored)
             updates = []
             if isinstance(properties_data, dict):
                 for k, val in properties_data.items():
                     pk = k[7:] if k.startswith("system-") else k
-                    updates.append((pk, val))
+                    if pk in manifest_allowed_keys and val != "••••••••":
+                        updates.append((pk, val))
             elif isinstance(properties_data, list):
                 for item in properties_data:
                     if isinstance(item, dict) and "key" in item:
                         k = item["key"]
                         pk = k[7:] if k.startswith("system-") else k
                         val = item.get("value") if "value" in item else item.get("default")
-                        updates.append((pk, val))
+                        if pk in manifest_allowed_keys and val != "••••••••":
+                            updates.append((pk, val))
 
-            # Get the set of keys that should remain
-            incoming_keys = set()
-            for k, _ in updates:
-                actual_key = k[7:] if k.startswith("system-") else k
-                incoming_keys.add(actual_key)
+            # ==================================================================
+            # BLOCK COMMENT: DISABLED PROPERTY SCHEMA ADDITION / DELETION / SCOPE SWAP
+            # Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
+            # Description:
+            #     `user_properties` and `system_properties` schema arrays in payload
+            #     are ignored for structural changes (no key deletion, no key addition,
+            #     no user<->system scope swapping). Only values of existing manifest
+            #     keys are updated.
+            # ==================================================================
+            # if "user_properties" in config_data or "system_properties" in config_data:
+            #     def sync_properties(db_list, payload_list): ...
+            #     target_node_for_props.user_properties = sync_properties(...)
+            #     target_node_for_props.system_properties = sync_properties(...)
 
-            if "user_properties" in config_data or "system_properties" in config_data:
-                def sync_properties(db_list, payload_list):
-                    if not isinstance(payload_list, list):
-                        return db_list
-                    if not db_list:
-                        db_list = []
-                    elif isinstance(db_list, dict):
-                        db_list = [{"key": k, **v} if isinstance(v, dict) else {"key": k} for k, v in db_list.items()]
-                    else:
-                        db_list = [dict(item) if isinstance(item, dict) else item for item in db_list]
-                    payload_keys = {item.get("key") for item in payload_list if isinstance(item, dict) and "key" in item}
-                    # Delete properties not in payload
-                    updated_list = [
-                        item for item in db_list 
-                        if isinstance(item, dict) and item.get("key") in payload_keys
-                    ]
-                    db_keys = {item.get("key") for item in updated_list if isinstance(item, dict) and "key" in item}
-                    for item in payload_list:
-                        if not isinstance(item, dict) or "key" not in item:
-                            continue
-                        key = item["key"]
-                        if key in db_keys:
-                            for db_item in updated_list:
-                                if isinstance(db_item, dict) and db_item.get("key") == key:
-                                    db_item.update(item)
-                        else:
-                            updated_list.append(item)
-                    return updated_list
-
-                target_node_for_props = customer_node if not is_customer_config else base_node
-                can_mutate_schema = (
-                    current_user.role == "system_admin"
-                    or (base_node and base_node.customer_id is not None and str(base_node.customer_id) == str(current_user.customer_id))
-                )
-                if target_node_for_props and can_mutate_schema:
-                    existing_base_ref = property_entries_to_dict(target_node_for_props.system_properties).get("__base_node__")
-                    if "user_properties" in config_data:
-                        target_node_for_props.user_properties = sync_properties(target_node_for_props.user_properties, config_data["user_properties"])
-                    if "system_properties" in config_data:
-                        synced_sys = sync_properties(target_node_for_props.system_properties, config_data["system_properties"])
-                        if existing_base_ref and not any(isinstance(p, dict) and p.get("key") == "__base_node__" for p in synced_sys):
-                            synced_sys.append({
-                                "key": "__base_node__",
-                                "type": "string",
-                                "label": "Base Node",
-                                "value": existing_base_ref,
-                                "default": existing_base_ref,
-                                "description": "Underlying executable node class reference",
-                            })
-                        target_node_for_props.system_properties = synced_sys
-                # EPIC-PROPS-CONTRACT-001 / STORY-PROPS-001:
-                # Always persist tenant property values (both system_properties and user_properties)
-                # into CustomerNodeDB.properties when configuring a customer node.
-                if is_customer_config and updates:
-                    customer_node.properties = {k: v for k, v in updates}
-            elif not is_customer_config:
-                    # Update NodeDB columns: system_properties and user_properties
-                    sys_props = customer_node.system_properties
-                    if isinstance(sys_props, dict):
-                        sys_props = dict(sys_props)
-                    elif isinstance(sys_props, list):
-                        sys_props = [
-                            dict(item) if isinstance(item, dict) else item 
-                            for item in sys_props
-                        ]
-                    else:
-                        sys_props = {}
-                    
-                    user_props = customer_node.user_properties
-                    if isinstance(user_props, list):
-                        user_props = [
-                            dict(item) if isinstance(item, dict) else item 
-                            for item in user_props
-                        ]
-                    elif isinstance(user_props, dict):
-                        user_props = dict(user_props)
-                    else:
-                        user_props = []
-
-                    # Delete properties that are NOT in incoming_keys
-                    if isinstance(sys_props, dict):
-                        sys_props = {k: v for k, v in sys_props.items() if k in incoming_keys}
-                    elif isinstance(sys_props, list):
-                        sys_props = [
-                            item for item in sys_props
-                            if not (isinstance(item, dict) and item.get("key") not in incoming_keys)
-                        ]
-
-                    if isinstance(user_props, dict):
-                        user_props = {k: v for k, v in user_props.items() if k in incoming_keys}
-                    elif isinstance(user_props, list):
-                        user_props = [
-                            item for item in user_props
-                            if not (isinstance(item, dict) and item.get("key") not in incoming_keys)
-                        ]
-
-                    # Extract existing system keys to identify them even without prefix
-                    if isinstance(sys_props, dict):
-                        existing_sys_keys = set(sys_props.keys())
-                    elif isinstance(sys_props, list):
-                        existing_sys_keys = {
-                            item.get("key") 
-                            for item in sys_props 
-                            if isinstance(item, dict) and "key" in item
-                        }
-                    else:
-                        existing_sys_keys = set()
-
-                    for k, v in updates:
-                        is_system = k.startswith("system-") or k in existing_sys_keys
-                        actual_key = k[7:] if k.startswith("system-") else k
-
-                        if is_system:
-                            if isinstance(sys_props, dict):
-                                sys_props[actual_key] = v
-                            elif isinstance(sys_props, list):
-                                found = False
-                                for item in sys_props:
-                                    if isinstance(item, dict) and item.get("key") == actual_key:
-                                        item["default"] = v
-                                        item["value"] = v
-                                        found = True
-                                if not found:
-                                    sys_props.append({"key": actual_key, "default": v, "value": v})
-                        else:
-                            if isinstance(user_props, dict):
-                                user_props[actual_key] = v
-                            elif isinstance(user_props, list):
-                                found = False
-                                for item in user_props:
-                                    if isinstance(item, dict) and item.get("key") == actual_key:
-                                        item["default"] = v
-                                        item["value"] = v
-                                        found = True
-                                if not found:
-                                    user_props.append({"key": actual_key, "default": v, "value": v})
-                    
-                    customer_node.system_properties = sys_props
-                    customer_node.user_properties = user_props
+            if is_customer_config:
+                existing = dict(customer_node.properties or {})
+                for k, v in updates:
+                    existing[k] = v
+                customer_node.properties = existing
             else:
-                # EPIC-PROPS-CONTRACT-001 / STORY-PROPS-001:
-                # Allow tenant_admin to update both system_properties and user_properties in CustomerNodeDB.properties
-                customer_node.properties = {k: v for k, v in updates}
+                for k, v in updates:
+                    update_system_admin_property(customer_node, k, v)
 
         if "is_enabled" in config_data:
             if is_customer_config:
                 customer_node.is_enabled = config_data["is_enabled"]
+            elif current_user.role == "system_admin":
+                update_system_admin_property(customer_node, "system-is_enabled", bool(config_data["is_enabled"]))
+        if "allow_node_testing" in config_data:
+            if is_customer_config:
+                existing = dict(customer_node.properties or {})
+                existing["allow_node_testing"] = bool(config_data["allow_node_testing"])
+                customer_node.properties = existing
+            elif current_user.role == "system_admin":
+                update_system_admin_property(customer_node, "system-allow_node_testing", bool(config_data["allow_node_testing"]))
         if "show_in_palette" in config_data:
             if is_customer_config:
                 existing = dict(customer_node.properties or {})
@@ -640,22 +565,132 @@ async def configure_customer_node(
                 customer_node.properties = existing
             elif current_user.role == "system_admin":
                 update_system_admin_property(customer_node, "system-show_in_palette", bool(config_data["show_in_palette"]))
-                
-        if "input_contract" in config_data:
-            customer_node.input_contract = config_data["input_contract"]
-        if "output_contract" in config_data:
-            customer_node.output_contract = config_data["output_contract"]
-        if "label" in config_data:
+
+        # ======================================================================
+        # BLOCK COMMENT: DISABLED CONTRACT & LABEL MUTATION FROM PANEL
+        # Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
+        # Description:
+        #     `input_contract`, `output_contract`, and `label` are locked to
+        #     manifest.json (`NodeDB` is sole SOT) for all users including
+        #     system_admin and tenant_admin.
+        # ======================================================================
+        # if "input_contract" in config_data:
+        #     customer_node.input_contract = config_data["input_contract"]
+        # if "output_contract" in config_data:
+        #     customer_node.output_contract = config_data["output_contract"]
+        # if "label" in config_data:
+        #     if is_customer_config:
+        #         customer_node.label = config_data["label"]
+
+    # ==========================================================================
+    # BLOCK COMMENT: COMPULSORY NODE CONFIGURATION VALIDATION (EPIC-LLM-001)
+    # Blocks saving node property values if any manifest-required property
+    # (e.g. system_prompt, user_prompt, llm_profile_id) would be left empty,
+    # and verifies that a bound llm_profile_id resolves to a valid LLMProfileDB.
+    # Pure governance toggles (is_enabled, allow_node_testing, show_in_palette)
+    # bypass property completeness checks.
+    # ==========================================================================
+    updating_props = (
+        (
+            is_selective
+            and any(k == "properties" or k.startswith("properties.") for k in selective_updates.keys())
+        )
+        or (
+            not is_selective
+            and any(k in config_data for k in ("properties", "user_properties", "system_properties"))
+        )
+    )
+    if updating_props and ref_node_for_keys:
+        required_entries = get_required_property_entries(
+            ref_node_for_keys.system_properties,
+            ref_node_for_keys.user_properties,
+        )
+        if required_entries:
             if is_customer_config:
-                customer_node.label = config_data["label"]
-        
+                effective_after = {
+                    **property_entries_to_dict(ref_node_for_keys.system_properties),
+                    **property_entries_to_dict(ref_node_for_keys.user_properties),
+                    **(customer_node.properties or {}),
+                }
+            else:
+                effective_after = {
+                    **property_entries_to_dict(customer_node.system_properties),
+                    **property_entries_to_dict(customer_node.user_properties),
+                }
+
+            missing_messages = []
+            for req_entry in required_entries:
+                req_key = req_entry["key"]
+                # Tenant admins cannot edit locked system_properties (like system_prompt),
+                # so validate only fields editable by their role during tenant config saves.
+                if current_user.role != "system_admin" and req_entry["_category"] == "system" and req_key not in tenant_editable_sys_keys:
+                    continue
+                val = effective_after.get(req_key)
+                if val is None or (isinstance(val, str) and not val.strip()):
+                    if req_key == "system_prompt":
+                        missing_messages.append(
+                            "System Prompt is compulsory — please define what the role of this node is."
+                        )
+                    elif req_key == "user_prompt":
+                        missing_messages.append(
+                            "User Prompt is compulsory when configuring this node."
+                        )
+                    elif req_key == "llm_profile_id":
+                        missing_messages.append(
+                            "LLM Profile (llm_profile_id) is compulsory to bind this node to an approved server and model."
+                        )
+                    else:
+                        label = req_entry.get("label") or req_key
+                        missing_messages.append(f"'{label}' ({req_key}) is compulsory and cannot be empty.")
+
+            if missing_messages:
+                raise HTTPException(status_code=400, detail=" ".join(missing_messages))
+
+            # Verify bound LLM Profile exists and has a generation model configured
+            profile_id_val = effective_after.get("llm_profile_id")
+            if profile_id_val and any(e["key"] == "llm_profile_id" for e in required_entries):
+                from app.models.db_models import LLMProfileDB
+                from app.schemas.profile_sections import ProfileSettings
+
+                pid_str = str(profile_id_val).strip()
+                prof_stmt = select(LLMProfileDB).where(
+                    or_(LLMProfileDB.id == pid_str, LLMProfileDB.name == pid_str)
+                )
+                if current_user.role != "system_admin" and current_user.customer_id is not None:
+                    prof_stmt = prof_stmt.where(LLMProfileDB.customer_id == str(current_user.customer_id))
+                prof_res = await db.execute(prof_stmt)
+                prof_row = prof_res.scalar_one_or_none()
+                if not prof_row:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Selected LLM Profile '{pid_str}' was not found or is not accessible.",
+                    )
+                parsed_prof = ProfileSettings.from_db(prof_row.settings or {})
+                gen_sec = parsed_prof.generation
+                if not getattr(gen_sec, "model", None) or not str(gen_sec.model).strip():
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Selected LLM Profile '{prof_row.name}' is missing a configured generation model.",
+                    )
+
     if is_customer_config:
         customer_node.updated_at = datetime.utcnow().isoformat()
-        
+
     db.add(customer_node)
     await db.commit()
     await db.refresh(customer_node)
-    
+
+    if not is_customer_config:
+        # Sync updated default values into in-memory NodesRegistry instance
+        from app.nodes.registry import NodesRegistry
+        mem_node = NodesRegistry.get_node(node_name)
+        if mem_node:
+            mem_sys = property_entries_to_dict(customer_node.system_properties)
+            mem_usr = property_entries_to_dict(customer_node.user_properties)
+            mem_node.system_properties = mem_sys
+            mem_node.user_properties = mem_usr
+            mem_node.properties = {**mem_sys, **mem_usr}
+
     if is_customer_config:
         global_defaults = {}
         if base_node:
@@ -664,13 +699,16 @@ async def configure_customer_node(
                 **property_entries_to_dict(base_node.user_properties)
             }
         merged_properties = {**global_defaults, **(customer_node.properties or {})}
+        if current_user.role != "system_admin" and base_node:
+            for hidden_key in get_secret_non_admin_keys(base_node.system_properties):
+                merged_properties.pop(hidden_key, None)
         return {
             "node_name": customer_node.node_name,
             "properties": merged_properties,
             "is_enabled": customer_node.is_enabled,
-            "label": customer_node.label,
-            "input_contract": customer_node.input_contract,
-            "output_contract": customer_node.output_contract
+            "label": base_node.label if base_node else customer_node.label,
+            "input_contract": base_node.input_contract if base_node else {},
+            "output_contract": base_node.output_contract if base_node else {}
         }
     else:
         return {
@@ -686,193 +724,21 @@ async def configure_customer_node(
 
 
 # ==============================================================================
-# BLOCK COMMENT: TENANT ADMIN NODE CLONING / NAMED NODE CONFIGURATIONS
-# Reference: EPIC-PROPS-CONTRACT-001 / STORY-PROPS-002
+# BLOCK COMMENT: DISABLED TENANT ADMIN NODE CLONING / COPY ENDPOINT
+# Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
 # Description:
-#     Allows Tenant Admins (and System Admins) to clone any registered base node
-#     into a named node configuration (e.g. "MySQL - Sales DB", "MySQL - HR DB")
-#     with pre-configured user_properties and locked system_properties,
-#     registering it in NodeDB, CustomerNodeDB, and NodesRegistry.
+#     Node cloning/copying via Admin Panel is parked/disabled so manifest.json
+#     remains single Source of Truth (SOT). Extending nodes is handled via
+#     shared plugin directories with co-located manifest.json files.
 # ==============================================================================
-@router.post("/customer/clone")
-async def clone_customer_node(
-    payload: dict,
-    customer_id: Optional[str] = None,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    if not _can_clone_node(current_user):
-        raise HTTPException(
-            status_code=403,
-            detail="Access Denied: Missing required permission 'admin:nodes:clone' or Admin privileges to clone nodes",
-        )
-
-    base_node_name = (payload.get("base_node_name") or payload.get("base_node") or "").strip()
-    raw_name = (payload.get("name") or "").strip()
-    label = (payload.get("label") or raw_name).strip()
-    description = payload.get("description")
-
-    if not base_node_name or not raw_name:
-        raise HTTPException(status_code=400, detail="Both 'base_node_name' and 'name' are required")
-
-    import re
-    clean_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw_name).strip("_").lower()
-    if not clean_slug:
-        raise HTTPException(status_code=400, detail="Invalid node identifier")
-
-    target_customer_id = (
-        current_user.customer_id
-        if current_user.role != "system_admin"
-        else customer_id
-    )
-
-    base_res = await db.execute(select(NodeDB).where(NodeDB.name == base_node_name))
-    base_node = base_res.scalars().first()
-    if not base_node:
-        raise HTTPException(status_code=404, detail=f"Base node '{base_node_name}' not found")
-
-    existing_res = await db.execute(select(NodeDB).where(NodeDB.name == clean_slug))
-    if existing_res.scalars().first():
-        raise HTTPException(status_code=400, detail=f"Node identifier '{clean_slug}' already exists")
-
-    import copy
-    cloned_user_props = copy.deepcopy(
-        payload.get("user_properties")
-        if isinstance(payload.get("user_properties"), list)
-        else (base_node.user_properties or [])
-    )
-    if isinstance(cloned_user_props, str):
-        try:
-            cloned_user_props = json.loads(cloned_user_props)
-        except Exception:
-            cloned_user_props = []
-
-    cloned_sys_props = copy.deepcopy(
-        payload.get("system_properties")
-        if isinstance(payload.get("system_properties"), list)
-        else (base_node.system_properties or [])
-    )
-    if isinstance(cloned_sys_props, str):
-        try:
-            cloned_sys_props = json.loads(cloned_sys_props)
-        except Exception:
-            cloned_sys_props = []
-    if not isinstance(cloned_sys_props, list):
-        cloned_sys_props = []
-
-    # Flatten any nested single-item lists in cloned_sys_props
-    flat_sys = []
-    for item in cloned_sys_props:
-        if isinstance(item, list):
-            flat_sys.extend(item)
-        else:
-            flat_sys.append(item)
-    cloned_sys_props = flat_sys
-
-    # Determine root executable base node name
-    base_sys_dict = property_entries_to_dict(base_node.system_properties)
-    root_base_name = base_sys_dict.get("__base_node__") or base_node.name
-    cloned_sys_props = [p for p in cloned_sys_props if not (isinstance(p, dict) and p.get("key") == "__base_node__")]
-    cloned_sys_props.append({
-        "key": "__base_node__",
-        "type": "string",
-        "label": "Base Node",
-        "value": root_base_name,
-        "default": root_base_name,
-        "description": "Underlying executable node class reference",
-    })
-
-    incoming_props = payload.get("properties") or {}
-    if isinstance(incoming_props, dict):
-        if isinstance(cloned_user_props, list):
-            for entry in cloned_user_props:
-                if isinstance(entry, dict) and entry.get("key") in incoming_props:
-                    val = incoming_props[entry["key"]]
-                    entry["value"] = val
-                    entry["default"] = val
-        if isinstance(cloned_sys_props, list):
-            for entry in cloned_sys_props:
-                if isinstance(entry, dict) and entry.get("key") in incoming_props and entry.get("key") != "__base_node__":
-                    val = incoming_props[entry["key"]]
-                    entry["value"] = val
-                    entry["default"] = val
-
-    new_node_db = NodeDB(
-        name=clean_slug,
-        label=label,
-        node_type=base_node.node_type or "NODE",
-        description=description if description is not None else (base_node.description or ""),
-        version=base_node.version or "1.0.0",
-        category=base_node.category,
-        group=base_node.group,
-        icon=base_node.icon,
-        color=base_node.color,
-        badge=base_node.badge or "Configured",
-        sub_label=root_base_name,
-        user_properties=cloned_user_props,
-        system_properties=cloned_sys_props,
-        input_contract=copy.deepcopy(payload.get("input_contract") or base_node.input_contract or {}),
-        output_contract=copy.deepcopy(payload.get("output_contract") or base_node.output_contract or {}),
-        customer_id=str(target_customer_id) if target_customer_id is not None else None,
-    )
-    db.add(new_node_db)
-
-    if target_customer_id is not None:
-        new_cust_node = CustomerNodeDB(
-            customer_id=str(target_customer_id),
-            node_name=clean_slug,
-            properties=dict(incoming_props) if isinstance(incoming_props, dict) else {},
-            is_enabled=True,
-            input_contract=new_node_db.input_contract,
-            output_contract=new_node_db.output_contract,
-            label=label,
-        )
-        db.add(new_cust_node)
-
-    await db.commit()
-    await db.refresh(new_node_db)
-
-    from app.nodes.registry import NodesRegistry
-    await NodesRegistry.register_cloned_node(
-        cloned_name=clean_slug,
-        base_node_name=str(root_base_name),
-        label=label,
-        description=new_node_db.description,
-        user_properties=cloned_user_props,
-        system_properties=cloned_sys_props,
-        input_contract=new_node_db.input_contract,
-        output_contract=new_node_db.output_contract,
-        customer_id=new_node_db.customer_id,
-        category=new_node_db.category,
-        group=new_node_db.group,
-        icon=new_node_db.icon,
-        color=new_node_db.color,
-        badge=new_node_db.badge,
-        node_type=new_node_db.node_type,
-    )
-
-    return {
-        "node": {
-            "id": new_node_db.id,
-            "name": new_node_db.name,
-            "label": new_node_db.label,
-            "node_type": new_node_db.node_type,
-            "description": new_node_db.description,
-            "version": new_node_db.version,
-            "category": new_node_db.category,
-            "group": new_node_db.group,
-            "icon": new_node_db.icon,
-            "color": new_node_db.color,
-            "badge": new_node_db.badge,
-            "sub_label": new_node_db.sub_label,
-            "user_properties": new_node_db.user_properties,
-            "system_properties": new_node_db.system_properties,
-            "input_contract": new_node_db.input_contract,
-            "output_contract": new_node_db.output_contract,
-            "customer_id": new_node_db.customer_id,
-            "is_enabled": True,
-        }
-    }
+# @router.post("/customer/clone")
+# async def clone_customer_node(
+#     payload: dict,
+#     customer_id: Optional[str] = None,
+#     current_user: User = Depends(get_current_user),
+#     db: AsyncSession = Depends(get_db),
+# ):
+#     ... (disabled — see EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001)
 
 
 # BLOCK COMMENT: Non-breaking allowed nodes governance for standard users and tenant admins
@@ -899,7 +765,13 @@ async def list_nodes(
         
         if current_user.role == "system_admin" or _is_tenant_admin_user(current_user):
             overrides = cust_node.properties if cust_node and cust_node.properties else {}
-            merged = _merge_customer_config_into_node(node, overrides, mask_sensitive=False)
+            is_sys_admin = current_user.role == "system_admin"
+            merged = _merge_customer_config_into_node(
+                node,
+                overrides,
+                mask_sensitive=not is_sys_admin,
+                hide_admin_secrets=not is_sys_admin,
+            )
             if cust_node is not None:
                 merged["is_enabled"] = cust_node.is_enabled
             if current_user.role != "system_admin" and merged.get("is_enabled") is False:
@@ -907,28 +779,40 @@ async def list_nodes(
             if "allow_node_testing" in overrides:
                 merged["allow_node_testing"] = bool(overrides.get("allow_node_testing", False))
             if cust_node:
-                if cust_node.input_contract is not None:
-                    merged["input_contract"] = cust_node.input_contract
-                if cust_node.output_contract is not None:
-                    merged["output_contract"] = cust_node.output_contract
-                if getattr(cust_node, "label", None) is not None:
-                    merged["label"] = cust_node.label
+                # ==============================================================
+                # BLOCK COMMENT: DISABLED CUSTOMER CONTRACT & LABEL OVERRIDES
+                # Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
+                # Description:
+                #     NodeDB (manifest.json) is sole SOT for input_contract,
+                #     output_contract, and node definition metadata.
+                # ==============================================================
+                # if cust_node.input_contract is not None:
+                #     merged["input_contract"] = cust_node.input_contract
+                # if cust_node.output_contract is not None:
+                #     merged["output_contract"] = cust_node.output_contract
+                # if getattr(cust_node, "label", None) is not None:
+                #     merged["label"] = cust_node.label
+                pass
             filtered_nodes.append(merged)
         else:
             # Standard users (Workflow Designers):
             # Both is_enabled (Visible to Tenant Admin) and show_in_palette (Visible to Users) default to True
             overrides = cust_node.properties if cust_node and cust_node.properties else {}
-            merged = _merge_customer_config_into_node(node, overrides, mask_sensitive=True)
+            merged = _merge_customer_config_into_node(
+                node, overrides, mask_sensitive=True, hide_admin_secrets=True
+            )
             is_allowed = cust_node.is_enabled if cust_node is not None else merged.get("is_enabled", True)
             if is_allowed and merged.get("show_in_palette", True):
                 merged["is_enabled"] = True
-                if cust_node:
-                    if cust_node.input_contract is not None:
-                        merged["input_contract"] = cust_node.input_contract
-                    if cust_node.output_contract is not None:
-                        merged["output_contract"] = cust_node.output_contract
-                    if getattr(cust_node, "label", None) is not None:
-                        merged["label"] = cust_node.label
+                # Disabled: NodeDB (manifest.json) is sole SOT for contracts & label
+                # (EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001)
+                # if cust_node:
+                #     if cust_node.input_contract is not None:
+                #         merged["input_contract"] = cust_node.input_contract
+                #     if cust_node.output_contract is not None:
+                #         merged["output_contract"] = cust_node.output_contract
+                #     if getattr(cust_node, "label", None) is not None:
+                #         merged["label"] = cust_node.label
                 filtered_nodes.append(merged)
                 
     return {"nodes": filtered_nodes}
@@ -962,16 +846,23 @@ async def get_node(
             return {"error": "Node not found or not enabled by admin"}
             
     overrides = cust_node.properties if cust_node and cust_node.properties else {}
-    mask_sensitive = not (current_user.role == "system_admin" or _is_tenant_admin_user(current_user))
-    merged_node = _merge_customer_config_into_node(node, overrides, mask_sensitive=mask_sensitive)
+    is_sys_admin = current_user.role == "system_admin"
+    merged_node = _merge_customer_config_into_node(
+        node,
+        overrides,
+        mask_sensitive=not is_sys_admin,
+        hide_admin_secrets=not is_sys_admin,
+    )
     merged_node["is_enabled"] = cust_node.is_enabled if cust_node else True
-    if cust_node:
-        if cust_node.input_contract is not None:
-            merged_node["input_contract"] = cust_node.input_contract
-        if cust_node.output_contract is not None:
-            merged_node["output_contract"] = cust_node.output_contract
-        if getattr(cust_node, "label", None) is not None:
-            merged_node["label"] = cust_node.label
+    # Disabled: NodeDB (manifest.json) is sole SOT for contracts & label
+    # (EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001)
+    # if cust_node:
+    #     if cust_node.input_contract is not None:
+    #         merged_node["input_contract"] = cust_node.input_contract
+    #     if cust_node.output_contract is not None:
+    #         merged_node["output_contract"] = cust_node.output_contract
+    #     if getattr(cust_node, "label", None) is not None:
+    #         merged_node["label"] = cust_node.label
     return {"node": merged_node}
 
 
@@ -1001,8 +892,13 @@ async def get_node_by_id(
             return {"error": "Node not found or not enabled by admin"}
             
     overrides = cust_node.properties if cust_node and cust_node.properties else {}
-    mask_sensitive = not (current_user.role == "system_admin" or _is_tenant_admin_user(current_user))
-    merged_node = _merge_customer_config_into_node(node, overrides, mask_sensitive=mask_sensitive)
+    is_sys_admin = current_user.role == "system_admin"
+    merged_node = _merge_customer_config_into_node(
+        node,
+        overrides,
+        mask_sensitive=not is_sys_admin,
+        hide_admin_secrets=not is_sys_admin,
+    )
     merged_node["is_enabled"] = cust_node.is_enabled if cust_node else True
     if cust_node:
         # Disabled: NodeDB is SOT for contracts
@@ -1035,59 +931,32 @@ async def _resolve_category_id(category_val: str, db: AsyncSession) -> str:
     return category_val
 
 
-@router.put("/{node_name}")
-async def update_node(
-    node_name: str,
-    node_data: dict,
-    current_user: User = Depends(require_system_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    """Updates a global node definition in the registry catalog (Super-Admin only)."""
-    result = await db.execute(select(NodeDB).where(NodeDB.name == node_name))
-    node = result.scalar_one_or_none()
-    if not node:
-        return {"error": "Node not found"}
-
-    if "category" in node_data and node_data["category"]:
-        node_data["category"] = await _resolve_category_id(str(node_data["category"]), db)
-    if "node_type" in node_data:
-        raw_nt = str(node_data.get("node_type") or "NODE").strip().upper()
-        node_data["node_type"] = "NODE" if raw_nt == "DEFAULT" or not raw_nt else raw_nt
-
-    defaults = _defaults_from_payload(node_data)
-
-    for key, value in node_data.items():
-        if key in ["id", "name"]:
-            continue
-        if hasattr(node, key):
-            setattr(node, key, value)
-
-    db.add(node)
-    await db.commit()
-    await db.refresh(node)
-    await propagate_node_defaults_to_workflows(node.name, defaults)
-    logger.info("node_updated", node_name=node_name)
-    return {"node": node}
-
-
-@router.post("")
-async def create_node(
-    node_data: dict,
-    current_user: User = Depends(require_system_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    """Creates a new global node definition in the registry catalog (Super-Admin only)."""
-    if "category" in node_data and node_data["category"]:
-        node_data["category"] = await _resolve_category_id(str(node_data["category"]), db)
-    raw_nt = str(node_data.get("node_type") or "NODE").strip().upper()
-    node_data["node_type"] = "NODE" if raw_nt == "DEFAULT" or not raw_nt else raw_nt
-
-    new_node = NodeDB(**{key: value for key, value in node_data.items() if key != "id" and hasattr(NodeDB, key)})
-    db.add(new_node)
-    await db.commit()
-    await db.refresh(new_node)
-    logger.info("node_created", node_name=new_node.name)
-    return {"node": new_node}
+# ==============================================================================
+# BLOCK COMMENT: DISABLED DIRECT NODE CATALOG CREATION & SCHEMA/CONTRACT UPDATE
+# Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
+# Description:
+#     Global node definitions, property schemas (`user_properties` and
+#     `system_properties`), and contracts (`input_contract`, `output_contract`)
+#     are strictly defined via co-located `manifest.json` files and synced on
+#     semantic version bump. Direct catalog creation/mutation from UI is disabled
+#     for all users (including system_admin and tenant_admin).
+# ==============================================================================
+# @router.put("/{node_name}")
+# async def update_node(
+#     node_name: str,
+#     node_data: dict,
+#     current_user: User = Depends(require_system_admin),
+#     db: AsyncSession = Depends(get_db)
+# ):
+#     ... (disabled — see EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001)
+#
+# @router.post("")
+# async def create_node(
+#     node_data: dict,
+#     current_user: User = Depends(require_system_admin),
+#     db: AsyncSession = Depends(get_db)
+# ):
+#     ... (disabled — see EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001)
 
 
 @router.get("/categories/{category_id}")
@@ -1117,15 +986,23 @@ async def get_nodes_by_category(
 
         if current_user.role == "system_admin" or _is_tenant_admin_user(current_user):
             overrides = cust_node.properties if cust_node and cust_node.properties else {}
-            merged = _merge_customer_config_into_node(node, overrides, mask_sensitive=False)
+            is_sys_admin = current_user.role == "system_admin"
+            merged = _merge_customer_config_into_node(
+                node,
+                overrides,
+                mask_sensitive=not is_sys_admin,
+                hide_admin_secrets=not is_sys_admin,
+            )
             merged["is_enabled"] = cust_node.is_enabled if cust_node else True
-            if cust_node:
-                if cust_node.input_contract is not None:
-                    merged["input_contract"] = cust_node.input_contract
-                if cust_node.output_contract is not None:
-                    merged["output_contract"] = cust_node.output_contract
-                if getattr(cust_node, "label", None) is not None:
-                    merged["label"] = cust_node.label
+            # Disabled: NodeDB (manifest.json) is sole SOT for contracts & label
+            # (EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001)
+            # if cust_node:
+            #     if cust_node.input_contract is not None:
+            #         merged["input_contract"] = cust_node.input_contract
+            #     if cust_node.output_contract is not None:
+            #         merged["output_contract"] = cust_node.output_contract
+            #     if getattr(cust_node, "label", None) is not None:
+            #         merged["label"] = cust_node.label
             filtered_nodes.append(merged)
         else:
             is_allowed = cust_node.is_enabled if cust_node else True
@@ -1135,13 +1012,15 @@ async def get_nodes_by_category(
                 if not merged.get("show_in_palette", True):
                     continue
                 merged["is_enabled"] = True
-                if cust_node:
-                    if cust_node.input_contract is not None:
-                        merged["input_contract"] = cust_node.input_contract
-                    if cust_node.output_contract is not None:
-                        merged["output_contract"] = cust_node.output_contract
-                    if getattr(cust_node, "label", None) is not None:
-                        merged["label"] = cust_node.label
+                # Disabled: NodeDB (manifest.json) is sole SOT for contracts & label
+                # (EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001)
+                # if cust_node:
+                #     if cust_node.input_contract is not None:
+                #         merged["input_contract"] = cust_node.input_contract
+                #     if cust_node.output_contract is not None:
+                #         merged["output_contract"] = cust_node.output_contract
+                #     if getattr(cust_node, "label", None) is not None:
+                #         merged["label"] = cust_node.label
                 filtered_nodes.append(merged)
 
     return {"nodes": filtered_nodes}
@@ -1431,6 +1310,37 @@ async def test_node_directly(
     except Exception as e:
         logger.exception("direct_node_execution_failed", node_name=target_node_name)
         raise HTTPException(status_code=500, detail=f"Direct node execution failed: {str(e)}")
+
+
+# ==============================================================================
+# BLOCK COMMENT: SECURED NER PROVIDER CACHE & STAGING STATUS ENDPOINT
+# Reference: EPIC-NLP-001 / STORY-NLP-PROVIDER-002
+# Description:
+#     Allows System Admins and Tenant Admins to inspect `NLP_MODEL_CACHE_DIR`,
+#     registered `nlp_providers` (`spacy`, `huggingface`, `custom`), disk/env
+#     availability, and active RAM cache occupancy without loading any model.
+# ==============================================================================
+@router.get("/nlp_query_analyzer/models/status")
+async def get_nlp_models_status(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if current_user.role != "system_admin" and not _is_tenant_admin_user(current_user):
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+    from app.nodes.built_in.nlp.nlp_analyzer.model_manager import NLPModelManager
+    from app.nodes.built_in.nlp.nlp_analyzer.providers.registry import parse_nlp_providers
+
+    stmt = select(NodeDB).where(NodeDB.name == "nlp_query_analyzer")
+    res = await db.execute(stmt)
+    db_node = res.scalars().first()
+    sys_props = property_entries_to_dict(db_node.system_properties) if db_node else {}
+    providers_cfg = parse_nlp_providers(sys_props)
+    ttl_sec = float(sys_props.get("model_idle_ttl_seconds") or 300.0)
+
+    manager = NLPModelManager.get_instance()
+    return manager.list_provider_status(providers_cfg, idle_ttl_seconds=ttl_sec)
+
 
 
 

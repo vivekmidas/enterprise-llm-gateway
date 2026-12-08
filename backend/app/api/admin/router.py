@@ -166,6 +166,48 @@ async def list_customers(
     ]
 
 
+@router.get("/customers/{customer_id}", response_model=Dict[str, Any])
+async def get_customer(
+    customer_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Gets details for a specific customer tenant."""
+    is_sys_admin = (
+        (current_user.role or "").lower() == "system_admin"
+        or (current_user.role_type or "").lower() == "system_admin"
+        or "*:*:*" in (current_user.permissions or [])
+        or "admin:*:*" in (current_user.permissions or [])
+    )
+    if not is_sys_admin and str(current_user.customer_id) != str(customer_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: cannot access another tenant's details",
+        )
+
+    result = await db.execute(select(CustomerDB).where(CustomerDB.id == customer_id))
+    customer = result.scalar_one_or_none()
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found")
+
+    return {
+        "id": customer.id,
+        "name": customer.name,
+        "domain": customer.domain,
+        "allowed_domains": customer.allowed_domains or [],
+        "status": customer.status,
+        "icon": customer.icon,
+        "color_schema": customer.color_schema,
+        "custom_plugins_enabled": customer.custom_plugins_enabled,
+        "plugin_storage_path": customer.plugin_storage_path,
+        "email": customer.email,
+        "address": customer.address,
+        "contact_person": customer.contact_person,
+        "settings": customer.settings or {},
+        "dateadded": customer.dateadded,
+    }
+
+
 @router.post("/customers", response_model=dict, status_code=201)
 async def create_customer(
     customer_data: dict,
@@ -426,11 +468,13 @@ async def delete_customer(
     await db.execute(delete(DomainSchemaDB).where(DomainSchemaDB.customer_id == customer_id))
 
     # ==============================================================================
-    # 7. JOBS & SAVED QUERIES CLEANUP
+    # 7. JOBS, SAVED QUERIES & API KEYS CLEANUP
     # ==============================================================================
-    logger.info(f"Deleting customer jobs and saved queries for customer id {customer_id}")
+    from app.models.db_models import APIKeyDB
+    logger.info(f"Deleting customer jobs, saved queries, and API keys for customer id {customer_id}")
     await db.execute(delete(JobDB).where(JobDB.customer_id == customer_id))
     await db.execute(delete(SavedQueryDB).where(SavedQueryDB.customer_id == customer_id))
+    await db.execute(delete(APIKeyDB).where(APIKeyDB.customer_id == customer_id))
     
     logger.info(f"Deleting customer users for customer id {customer_id}")
     await db.execute(delete(UserDB).where(UserDB.customer_id == customer_id))

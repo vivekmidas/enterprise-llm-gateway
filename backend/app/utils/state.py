@@ -83,6 +83,6 @@ class WorkflowState(BaseModel):
     final_response: Annotated[str, overwrite] = ""
     status: Annotated[str, overwrite] = "in_progress"
     # DESIGN CHANGE (shared state refactor): ordered execution log, one record per node run:
-    # {"node_id", "agent_name", "data": {"input_data", "output_data"}, "metadata": {...timing, status, error...}}
+    # {"node_id", "agent_name", "label", "status", "input": {...}, "output": {...}, "metadata": {...timing, status, error...}}
     # Replaces the previous list of agent names and context["nodes"].
     agents_executed: Annotated[List[Dict[str, Any]], operator.add] = []

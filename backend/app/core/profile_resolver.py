@@ -186,6 +186,18 @@ class ProfileResolver:
             "payload_structure": payload_config,
             "temperature": float(getattr(section, "temperature", 0.7)),
             "max_tokens": int(getattr(section, "max_tokens", 1024)),
+            "top_p": payload_config.get("top_p", getattr(section, "top_p", 1.0)),
+            "top_k": payload_config.get("top_k", getattr(section, "top_k", None)),
+            "context_length": (
+                payload_config.get("num_ctx")
+                or payload_config.get("context_length")
+                or getattr(section, "context_length", None)
+            ),
+            "timeout_seconds": (
+                payload_config.get("timeout_seconds")
+                or getattr(section, "timeout_seconds", None)
+            ),
+            "system_prompt": getattr(section, "system_prompt", None),
         }
 
 

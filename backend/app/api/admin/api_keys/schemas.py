@@ -33,7 +33,7 @@ class APIKeyResponse(BaseModel):
     customer_id: str
     customer_name: Optional[str] = Field(default=None, description="Name of the associated customer/tenant")
     customer_domain: Optional[str] = Field(default=None, description="Domain of the associated customer/tenant")
-    user_id: str
+    user_id: Optional[str] = Field(default=None, description="Audit ID of the user who created the key (tenant is the owner)")
     role_id: Optional[str] = Field(default=None, description="Assigned Role ID")
     role_name: Optional[str] = Field(default=None, description="Assigned Role Name")
     role_type: Optional[str] = Field(default=None, description="Assigned Role Type")

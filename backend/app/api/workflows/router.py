@@ -135,8 +135,9 @@ def _build_workflow_invocation_spec(workflow: WorkflowDefinition, fallback_custo
         base_path = str(e_props.get("base_path") or "").strip("/")
         if base_path:
             webhook_path = f"/webhooks/run/{base_path}"
-        if e_props.get("auth_token"):
-            custom_auth_header_hint = "Bearer <WEBHOOK_NODE_AUTH_TOKEN>"
+        if str(e_props.get("auth_mode") or "gateway_only").strip().lower() == "custom_header" and e_props.get("auth_token"):
+            hdr_name = str(e_props.get("auth_header_name") or "X-Webhook-Secret").strip() or "X-Webhook-Secret"
+            custom_auth_header_hint = f"{hdr_name}: <WEBHOOK_SECRET_TOKEN>"
 
         in_c = e_data.get("input_contract") or entry_node_dict.get("input_contract") or {}
         out_c = e_data.get("output_contract") or entry_node_dict.get("output_contract") or {}
@@ -189,7 +190,7 @@ def _build_workflow_invocation_spec(workflow: WorkflowDefinition, fallback_custo
         "webhook_auth_hint": custom_auth_header_hint,
         "input_contract": raw_contract or normalized_schema,
         "normalized_contract": normalized_schema,
-        "sample_payload": sample_payload if isinstance(sample_payload, dict) else {"data": sample_payload},
+        "sample_payload": sample_payload if isinstance(sample_payload, dict) else {},
     }
 
 
@@ -310,10 +311,31 @@ async def execute_workflow_by_id(
     # 1. Resolve workflow by ID, name, or slug
     workflow = await get_workflow_by_identifier(workflow_id)
 
+    # ==========================================================================
+    # BLOCK COMMENT: STRICT 1:1 TENANT WORKFLOW AUTHORIZATION & KEY ATTRIBUTION
+    # Reference: EPIC-AUTH-001 / STORY-TENANT-KEY-OWNERSHIP-001
+    # Description:
+    #   Enforces strict 1:1 matching between `current_user.customer_id` and
+    #   `workflow.customer_id` for all non-system_admin callers (including all
+    #   tenant M2M API keys). Unassigned (`customer_id=None`) or cross-tenant
+    #   workflows fail closed with 403 Forbidden. Records `api_key_id` in trace
+    #   and request context for per-key usage tracking.
+    # ==========================================================================
     # 2. Enforce tenant authorization
-    is_sysadmin = current_user.role == "system_admin" or current_user.role_type == "system_admin"
-    if not is_sysadmin and workflow.customer_id is not None and str(workflow.customer_id) != str(current_user.customer_id):
-        raise HTTPException(status_code=403, detail="Access denied: workflow belongs to another tenant")
+    is_sysadmin = (
+        (current_user.role == "system_admin" or current_user.role_type == "system_admin")
+        and not current_user.api_key_id
+    )
+    if not is_sysadmin:
+        if (
+            not current_user.customer_id
+            or workflow.customer_id is None
+            or str(workflow.customer_id) != str(current_user.customer_id)
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Access denied: workflow belongs to another tenant or is not assigned to your tenant",
+            )
 
     # 2b. Enforce API key workflow restrictions if configured
     if current_user.allowed_workflow_ids is not None:
@@ -341,6 +363,7 @@ async def execute_workflow_by_id(
             "customer_id": current_user.customer_id,
             "role": current_user.role,
             "status": True,
+            "api_key_id": current_user.api_key_id,
         },
         "metadata": request.metadata or {},
         "caller_domain": (request.metadata or {}).get("caller_domain", "external"),
@@ -362,6 +385,7 @@ async def execute_workflow_by_id(
                 "user_id": str(current_user.id),
                 "tenant_id": current_user.customer_id,
                 "role": current_user.role,
+                "api_key_id": current_user.api_key_id,
             },
         )
 
@@ -393,13 +417,37 @@ async def execute_workflow_by_id(
             context=context,
         )
 
-        final_response = execution_res.get("final_response")
-        parsed_result = final_response
-        if isinstance(final_response, str) and (final_response.startswith("{") or final_response.startswith("[")):
-            try:
-                parsed_result = json.loads(final_response)
-            except Exception:
-                parsed_result = final_response
+        # PRD-EXEC-001 / FE-9: Return zero-duplication structured per-node I/O result
+        # ({final_node_id, nodes: [{node_id, agent_name, label, status, input, output}]})
+        # with direct flat JSON input and output payloads (no "data" wrapper envelope).
+        executed_records = execution_res.get("agents_executed") or []
+        nodes_result = []
+        for rec in executed_records:
+            if not isinstance(rec, dict):
+                continue
+            rec_meta = rec.get("metadata") or {}
+            nodes_result.append({
+                "node_id": rec.get("node_id"),
+                "agent_name": rec.get("agent_name"),
+                "label": rec.get("label") or rec_meta.get("label") or rec.get("agent_name"),
+                "status": rec.get("status") or rec_meta.get("status") or "success",
+                "input": rec.get("input"),
+                "output": rec.get("output"),
+            })
+
+        if nodes_result:
+            parsed_result: Any = {
+                "final_node_id": execution_res.get("final_node_id") or nodes_result[-1]["node_id"],
+                "nodes": nodes_result,
+            }
+        else:
+            final_response = execution_res.get("final_response")
+            parsed_result = final_response
+            if isinstance(final_response, str) and (final_response.startswith("{") or final_response.startswith("[")):
+                try:
+                    parsed_result = json.loads(final_response)
+                except Exception:
+                    parsed_result = final_response
 
         return WorkflowExecutionResponse(
             status=execution_res.get("status", "completed"),
@@ -463,17 +511,21 @@ async def execute_tenant_workflow_direct(
     http_request: Request = None,
 ):
     # 1. Validate tenant boundary against path customer_id
-    is_sysadmin = current_user.role == "system_admin" or current_user.role_type == "system_admin"
-    if (
-        not is_sysadmin
-        and current_user.customer_id is not None
-        and customer_id != "default"
-        and str(customer_id) != str(current_user.customer_id)
-    ):
-        raise HTTPException(
-            status_code=403,
-            detail="Access denied: path customer_id does not match authenticated tenant",
-        )
+    is_sysadmin = (
+        (current_user.role == "system_admin" or current_user.role_type == "system_admin")
+        and not current_user.api_key_id
+    )
+    if not is_sysadmin:
+        if not current_user.customer_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Access denied: caller has no tenant association",
+            )
+        if customer_id != "default" and str(customer_id) != str(current_user.customer_id):
+            raise HTTPException(
+                status_code=403,
+                detail="Access denied: path customer_id does not match authenticated tenant",
+            )
 
     target_cid: Optional[str] = (
         str(customer_id)
@@ -484,10 +536,9 @@ async def execute_tenant_workflow_direct(
     # 2. Resolve workflow scoped to tenant
     workflow = await get_workflow_by_identifier(workflow_id, customer_id=target_cid)
 
-    if (
-        not is_sysadmin
-        and workflow.customer_id is not None
-        and str(workflow.customer_id) != str(current_user.customer_id)
+    if not is_sysadmin and (
+        workflow.customer_id is None
+        or str(workflow.customer_id) != str(current_user.customer_id)
     ):
         raise HTTPException(status_code=403, detail="Access denied: workflow belongs to another tenant")
 
@@ -595,6 +646,7 @@ async def export_workflows(
 @router.post("/import", response_model=dict, status_code=status.HTTP_201_CREATED)
 async def import_workflows(
     payload: Dict[str, Any] = Body(...),
+    customer_id: Optional[str] = Query(default=None, description="Target customer/tenant ID (system_admin only)"),
     current_user: User = Depends(dynamic_api_guard),
 ):
     raw_items = []
@@ -608,12 +660,45 @@ async def import_workflows(
     if not raw_items:
         raise HTTPException(status_code=400, detail="Import payload contains an empty workflow list.")
 
-    target_customer_id = current_user.customer_id
-    target_user_id = current_user.id
-
+    # ==========================================================================
+    # BLOCK COMMENT: ROLE-SCOPED TENANT BINDING FOR WORKFLOW IMPORT
+    # Reference: EPIC-AUTH-001 / STORY-TENANT-KEY-OWNERSHIP-001
+    # Description:
+    #   - `system_admin` may pass explicit target `customer_id` (via query or
+    #     payload) to import workflows on behalf of a validated tenant.
+    #   - Non-`system_admin` callers are strictly bound to `current_user.customer_id`
+    #     and rejected with 403 on cross-tenant attempts.
+    # ==========================================================================
     from app.core.database import AsyncSessionLocal
-    from app.models.db_models import WorkflowDB, CustomerNodeDB
+    from app.models.db_models import WorkflowDB, CustomerNodeDB, CustomerDB
     from app.nodes.registry import NodesRegistry
+
+    is_sysadmin = (
+        (current_user.role == "system_admin" or current_user.role_type == "system_admin")
+        and not current_user.api_key_id
+    )
+    raw_explicit_cid = customer_id if customer_id is not None else payload.get("customer_id")
+    explicit_cid = (
+        str(raw_explicit_cid).strip()
+        if raw_explicit_cid is not None and str(raw_explicit_cid).strip() not in ("", "all", "null", "undefined", "NaN")
+        else None
+    )
+
+    if is_sysadmin:
+        if explicit_cid:
+            async with AsyncSessionLocal() as session:
+                cust_chk = await session.execute(select(CustomerDB).where(CustomerDB.id == explicit_cid))
+                if not cust_chk.scalar_one_or_none():
+                    raise HTTPException(status_code=404, detail=f"Target tenant '{explicit_cid}' not found")
+            target_customer_id = explicit_cid
+        else:
+            target_customer_id = current_user.customer_id
+    else:
+        if explicit_cid and str(explicit_cid) != str(current_user.customer_id):
+            raise HTTPException(status_code=403, detail="Cannot import workflows into another tenant")
+        target_customer_id = current_user.customer_id
+
+    target_user_id = current_user.id
 
     # 1. Fetch existing workflow names for this tenant to handle duplicate collision
     async with AsyncSessionLocal() as session:
@@ -785,6 +870,36 @@ async def get_workflow_by_id(
         workflow = await get_workflow(workflow_id, version)
         if current_user.role != "system_admin" and workflow.customer_id is not None and workflow.customer_id != current_user.customer_id:
             raise HTTPException(status_code=403, detail="Access denied to this workflow")
+
+        # EPIC-LLM-001: Scrub secret_to_non_admin system properties (e.g. system_prompt)
+        # from hydrated workflow nodes for non-system-admin users.
+        if current_user.role != "system_admin":
+            for node_list in (workflow.nodes or [], workflow.nodes_structure or []):
+                for n in node_list:
+                    data = n.get("data") if isinstance(n, dict) else getattr(n, "data", None)
+                    if not isinstance(data, dict):
+                        continue
+                    schema = data.get("property_schema") or data.get("propertySchema") or []
+                    hidden_keys = {
+                        p.get("key")
+                        for p in schema
+                        if isinstance(p, dict) and p.get("secret_to_non_admin") is True and p.get("key")
+                    }
+                    if not hidden_keys:
+                        continue
+                    for bag_key in ("system_properties", "properties", "user_properties"):
+                        bag = data.get(bag_key)
+                        if isinstance(bag, dict):
+                            for hk in hidden_keys:
+                                bag.pop(hk, None)
+                    for sch_key in ("property_schema", "propertySchema"):
+                        sch = data.get(sch_key)
+                        if isinstance(sch, list):
+                            data[sch_key] = [
+                                p for p in sch
+                                if not (isinstance(p, dict) and p.get("key") in hidden_keys)
+                            ]
+
         logger.info("get_workflow_response_success", workflow_id=workflow_id)
         return workflow
     except Exception as e:
@@ -837,22 +952,37 @@ async def get_node_properties(
                 )
             )
             cust_node = result.scalars().first()
-            tenant_overrides = cust_node.properties if (cust_node and cust_node.properties) else {}
+            # EPIC-NLP-001 / STORY-NLP-SPACY-003: customer_nodes only gates is_enabled for nlp_query_analyzer;
+            # node-level NLP config lives strictly in workflow_node_properties.
+            raw_cust_props = cust_node.properties if (cust_node and cust_node.properties) else {}
+            if agent_name == "nlp_query_analyzer":
+                tenant_overrides = (
+                    {"allow_node_testing": raw_cust_props["allow_node_testing"]}
+                    if "allow_node_testing" in raw_cust_props
+                    else {}
+                )
+            else:
+                tenant_overrides = raw_cust_props
             if current_user.role != "system_admin" and workflow.customer_id is not None:
                 if cust_node is not None and not cust_node.is_enabled:
                     raise HTTPException(status_code=403, detail=f"Node '{agent_name}' is disabled by your tenant administrator.")
 
-            # EPIC-PROPS-CONTRACT-001 / STORY-CONTRACT-003:
-            # Allow tenant-customized input_contract / output_contract (e.g. allowed_values, defaults)
-            # when explicitly configured on CustomerNodeDB.
-            if cust_node:
-                if cust_node.input_contract and isinstance(cust_node.input_contract, dict) and cust_node.input_contract.get("rules"):
-                    input_contract = cust_node.input_contract
-                if cust_node.output_contract and isinstance(cust_node.output_contract, dict) and (cust_node.output_contract.get("rules") or cust_node.output_contract.get("properties")):
-                    output_contract = cust_node.output_contract
+            # ==================================================================
+            # BLOCK COMMENT: DISABLED TENANT CONTRACT OVERRIDE (MANIFEST SOT)
+            # Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
+            # Description:
+            #     Node contracts are strictly governed by manifest.json / NodeDB;
+            #     CustomerNodeDB contract overrides are disabled for all users.
+            # ==================================================================
+            # if cust_node:
+            #     if cust_node.input_contract and isinstance(cust_node.input_contract, dict) and cust_node.input_contract.get("rules"):
+            #         input_contract = cust_node.input_contract
+            #     if cust_node.output_contract and isinstance(cust_node.output_contract, dict) and (cust_node.output_contract.get("rules") or cust_node.output_contract.get("properties")):
+            #         output_contract = cust_node.output_contract
 
-            # Merge workflow node overrides (instance level contracts allowed for webhooks/triggers)
+            # Merge workflow node overrides (instance-level contracts allowed strictly for TRIGGER nodes)
             from app.models.db_models import WorkflowNodePropertyDB
+            from app.workflows.store import is_trigger_node
             prop_result = await session.execute(
                 select(WorkflowNodePropertyDB).where(
                     WorkflowNodePropertyDB.workflow_id == workflow_id,
@@ -860,12 +990,10 @@ async def get_node_properties(
                 )
             )
             prop_row = prop_result.scalars().first()
-            is_webhook_node = agent_name == "api_webhook_agent" or "webhook" in agent_name.lower()
-            if prop_row and is_webhook_node:
+            trigger_node = is_trigger_node(catalog_node=db_node, agent_name=agent_name)
+            if prop_row and trigger_node:
                 if prop_row.input_contract is not None:
                     input_contract = prop_row.input_contract
-                if prop_row.output_contract is not None:
-                    output_contract = prop_row.output_contract
 
             # EPIC-PROPS-CONTRACT-001 / STORY-PROPS-001:
             # System properties provide baseline defaults; if a key is also in user_properties,
@@ -898,24 +1026,66 @@ async def get_node_properties(
             elif "allow_node_testing" in tenant_overrides:
                 resolved_system["allow_node_testing"] = bool(tenant_overrides["allow_node_testing"])
 
-            # Preserve custom/mapping properties (e.g. mapping_template) that are not part of standard defaults
-            for k, v in workflow_overrides.items():
-                if k not in ("allow_node_testing", "show_in_palette") and k not in resolved_user and k not in resolved_system and v != "••••••••":
-                    resolved_user[k] = v
-            for k, v in tenant_overrides.items():
-                if k not in ("allow_node_testing", "show_in_palette") and k not in resolved_user and k not in resolved_system:
-                    resolved_user[k] = v
+            # Preserve only explicit workflow-level custom keys (mapping_template, expected_output);
+            # drop stale/undeclared keys from workflow_overrides/tenant_overrides when manifest exists.
+            allowed_custom_keys = {"mapping_template", "expected_output"}
+            if db_node is not None:
+                for k in allowed_custom_keys:
+                    if k in workflow_overrides and k not in resolved_user and k not in resolved_system and workflow_overrides[k] != "••••••••":
+                        resolved_user[k] = workflow_overrides[k]
+                    elif k in tenant_overrides and k not in resolved_user and k not in resolved_system:
+                        resolved_user[k] = tenant_overrides[k]
+            else:
+                for k, v in workflow_overrides.items():
+                    if k not in ("allow_node_testing", "show_in_palette") and k not in resolved_user and k not in resolved_system and v != "••••••••":
+                        resolved_user[k] = v
+                for k, v in tenant_overrides.items():
+                    if k not in ("allow_node_testing", "show_in_palette") and k not in resolved_user and k not in resolved_system:
+                        resolved_user[k] = v
 
 
-            # Check for expected_output dynamic contract
-            from app.nodes.contracts import contract_from_expected_output
+            # ==================================================================
+            # BLOCK COMMENT: UNIVERSAL ADDITIVE OUTPUT CONTRACT & NER OPTIONS
+            # Reference: PRD-EXEC-001 / FE-9 & EPIC-NLP-001
+            # Description:
+            #     1. Builds THIS node's isolated `output_contract` strictly from
+            #        its static/dynamic output contract + saved `stateable`/`required`
+            #        flags (no upstream field merging).
+            #     2. Populates `nlp_provider` choices from `nlp_providers` registry.
+            # ==================================================================
+            from app.nodes.built_in.nlp.nlp_analyzer.providers.registry import parse_nlp_providers
+            from app.nodes.contracts import (
+                build_node_output_contract,
+                contract_from_expected_output,
+            )
+
+            saved_out_contract = prop_row.output_contract if prop_row else None
+            base_output_contract: Optional[dict] = output_contract
             expected_output = resolved_user.get("expected_output")
             dynamic_output = contract_from_expected_output(expected_output)
-            if dynamic_output:
-                output_contract = dynamic_output
+            if dynamic_output is not None:
+                base_output_contract = None
+
+            output_contract = build_node_output_contract(
+                base_output_contract=base_output_contract,
+                dynamic_output_contract=dynamic_output,
+                saved_output_contract=saved_out_contract,
+                preserve_saved_custom_rules=trigger_node,
+            )
 
             # Unified properties list
             resolved_properties = {**resolved_system, **resolved_user}
+
+            # EPIC-LLM-001: Completely hide secret_to_non_admin system properties (e.g. system_prompt)
+            # from non-system-admin roles before building schema or returning properties.
+            from app.nodes.properties import get_secret_non_admin_keys
+            hidden_admin_keys: set[str] = set()
+            if current_user.role != "system_admin" and db_node:
+                hidden_admin_keys = get_secret_non_admin_keys(db_node.system_properties)
+                for hk in hidden_admin_keys:
+                    resolved_system.pop(hk, None)
+                    resolved_properties.pop(hk, None)
+                    resolved_user.pop(hk, None)
 
             if current_user.role not in ["system_admin", "admin"]:
                 resolved_properties = _mask_sensitive_properties(resolved_properties)
@@ -924,7 +1094,7 @@ async def get_node_properties(
 
             # ==================================================================
             # BLOCK COMMENT: PROPERTY SCHEMA IN NODE PROPERTIES RESPONSE
-            # Reference: EPIC-NODE-PROPS-UI-001 / EPIC-PROPS-CONTRACT-001
+            # Reference: EPIC-NODE-PROPS-UI-001 / EPIC-PROPS-CONTRACT-001 / EPIC-NLP-001
             # Description:
             #     Returns typed schema (type/label/options/multiple/description)
             #     with resolved values so Workflow Builder renders `choice`
@@ -963,6 +1133,13 @@ async def get_node_properties(
                         continue
                     if skip_keys and entry["key"] in skip_keys:
                         continue
+                    if agent_name == "nlp_query_analyzer" and entry["key"] == "nlp_provider":
+                        provider_keys = [p["key"] for p in parse_nlp_providers(resolved_system)]
+                        entry["options"] = provider_keys
+                        if not resolved_properties.get("nlp_provider") and provider_keys:
+                            default_p = resolved_system.get("default_provider") or provider_keys[0]
+                            resolved_properties["nlp_provider"] = default_p
+                            resolved_user["nlp_provider"] = default_p
                     if entry["key"] in resolved_properties:
                         entry["value"] = resolved_properties[entry["key"]]
                     entry["category"] = category
@@ -971,8 +1148,8 @@ async def get_node_properties(
 
             property_schema = []
             if db_node:
-                user_schema = _schema_entries(db_node.user_properties, "user")
-                seen_user_keys = {e["key"] for e in user_schema}
+                user_schema = _schema_entries(db_node.user_properties, "user", skip_keys=hidden_admin_keys)
+                seen_user_keys = {e["key"] for e in user_schema} | hidden_admin_keys
                 property_schema.extend(user_schema)
                 property_schema.extend(_schema_entries(db_node.system_properties, "system", skip_keys=seen_user_keys))
 
@@ -1054,6 +1231,19 @@ async def update_node_properties(
                             else:
                                 properties.pop(k, None)
 
+    # Enforce TRIGGER-only contract writes at the API boundary so standard NODE
+    # contracts remain strictly locked to manifest.json (STORY-TRIGGER-CONTRACT-001).
+    if input_contract is not None or output_contract is not None:
+        from app.core.database import AsyncSessionLocal
+        from app.workflows.store import _get_workflow_node, _get_workflow_node_details, is_trigger_node
+        async with AsyncSessionLocal() as session:
+            wf_node_chk = await _get_workflow_node(session, workflow_id, agent_node_id)
+            if wf_node_chk:
+                db_node_chk = await _get_workflow_node_details(session, wf_node_chk.agent_name)
+                if not is_trigger_node(catalog_node=db_node_chk, agent_name=wf_node_chk.agent_name):
+                    input_contract = None
+                    output_contract = None
+
     return await update_workflow_node_properties(
         workflow_id, agent_node_id, properties,
         label=label, input_contract=input_contract, output_contract=output_contract,
@@ -1076,14 +1266,53 @@ async def toggle_workflow_status(workflow_id: str, current_user: User = Depends(
 
 @router.post("", response_model=dict, status_code=status.HTTP_201_CREATED)
 async def create_workflow(request: WorkflowSaveRequest, current_user: User = Depends(dynamic_api_guard)):
-    # Override user_id and customer_id with the authenticated user info
+    # ==========================================================================
+    # BLOCK COMMENT: ROLE-SCOPED TENANT BINDING ON WORKFLOW CREATE / SAVE
+    # Reference: EPIC-AUTH-001 / STORY-TENANT-KEY-OWNERSHIP-001
+    # Description:
+    #   - Records `current_user.id` as creator (`user_id`) for audit provenance.
+    #   - `system_admin` may pass explicit `request.customer_id` (validated against
+    #     CustomerDB) to create/reassign a workflow on behalf of a tenant; when
+    #     editing an existing workflow without passing `customer_id`, preserves
+    #     the workflow's existing `customer_id` instead of overwriting it with
+    #     `system_admin`'s Default Customer.
+    #   - Non-`system_admin` callers are strictly bound to `current_user.customer_id`
+    #     (rejects cross-tenant `customer_id` with 403 Forbidden).
+    # ==========================================================================
+    from app.core.database import AsyncSessionLocal
+    from app.models.db_models import CustomerDB
+
+    is_sysadmin = (
+        (current_user.role == "system_admin" or current_user.role_type == "system_admin")
+        and not current_user.api_key_id
+    )
+    explicit_cid = (
+        str(request.customer_id).strip()
+        if request.customer_id is not None and str(request.customer_id).strip() not in ("", "all", "null", "undefined", "NaN")
+        else None
+    )
+
+    if is_sysadmin:
+        if explicit_cid:
+            async with AsyncSessionLocal() as session:
+                cust_chk = await session.execute(select(CustomerDB).where(CustomerDB.id == explicit_cid))
+                if not cust_chk.scalar_one_or_none():
+                    raise HTTPException(status_code=404, detail=f"Target tenant '{explicit_cid}' not found")
+            target_customer_id = explicit_cid
+        else:
+            existing_uid, existing_cid = await get_workflow_user_customer_id(request.id)
+            target_customer_id = existing_cid if existing_cid is not None else current_user.customer_id
+    else:
+        if explicit_cid and str(explicit_cid) != str(current_user.customer_id):
+            raise HTTPException(status_code=403, detail="Cannot create or save workflow for another tenant")
+        target_customer_id = current_user.customer_id
+
     request.user_id = current_user.id
-    request.customer_id = current_user.customer_id
+    request.customer_id = target_customer_id
     
-    logger.info("create_workflow_request", workflow_id=request.id, name=request.name, user_id=request.user_id, tenant_id=request.customer_id)
+    logger.info("create_workflow_request", workflow_id=request.id, name=request.name, user_id=request.user_id, tenant_id=target_customer_id)
     
     request_data = request.model_dump()
-    
 
     # Create definition
     workflow = WorkflowDefinition(
@@ -1092,18 +1321,18 @@ async def create_workflow(request: WorkflowSaveRequest, current_user: User = Dep
     )
 
     try:
-        saved_workflow = await save_workflow(workflow, customer_id=current_user.customer_id)
+        saved_workflow = await save_workflow(workflow, customer_id=target_customer_id)
         hydrated_wf = workflow
         try:
             hydrated_wf = await get_workflow(request.id)
         except Exception:
             pass
-        invocation_spec = _build_workflow_invocation_spec(hydrated_wf, fallback_customer_id=current_user.customer_id)
+        invocation_spec = _build_workflow_invocation_spec(hydrated_wf, fallback_customer_id=target_customer_id)
         logger.info("create_workflow_success", workflow_id=request.id)
         return {
             "id": saved_workflow.get("id"),
             "version": saved_workflow.get("version"),
-            "customer_id": hydrated_wf.customer_id if hydrated_wf.customer_id is not None else current_user.customer_id,
+            "customer_id": hydrated_wf.customer_id if hydrated_wf.customer_id is not None else target_customer_id,
             "invocation_spec": invocation_spec,
         }
     except HTTPException:

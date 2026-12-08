@@ -79,7 +79,20 @@ def _default_properties_from_node_definition(node_definition: NodeDB | None) -> 
     if not node_definition:
         return {}
 
-    return property_entries_to_dict(node_definition.user_properties)
+    # ==========================================================================
+    # BLOCK COMMENT: EXCLUDE EMPTY PLACEHOLDERS & GOVERNANCE FLAGS FROM INSTANCE SEED
+    # Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
+    # Description:
+    #     Omits empty ("", None) manifest placeholders and governance flags when
+    #     initializing WorkflowNodePropertyDB so tenant-level property values
+    #     configured in CustomerNodeDB.properties are not shadowed by empty strings.
+    # ==========================================================================
+    raw_defaults = property_entries_to_dict(node_definition.user_properties)
+    return {
+        k: v
+        for k, v in raw_defaults.items()
+        if v not in (None, "") and k not in ("allow_node_testing", "show_in_palette")
+    }
 
 
 async def _get_workflow_node(
@@ -211,13 +224,22 @@ async def get_workflow_node_properties(workflow_id: str, agent_node_id: str) -> 
         elif "allow_node_testing" in tenant_overrides:
             resolved_system["allow_node_testing"] = bool(tenant_overrides["allow_node_testing"])
 
-        # Preserve custom/mapping properties (e.g. mapping_template) that are not part of standard defaults
-        for k, v in workflow_overrides.items():
-            if k != "allow_node_testing" and k not in resolved_user and k not in resolved_system:
-                resolved_user[k] = v
-        for k, v in tenant_overrides.items():
-            if k != "allow_node_testing" and k not in resolved_user and k not in resolved_system:
-                resolved_user[k] = v
+        # Preserve only explicit workflow-level custom keys (mapping_template, expected_output);
+        # drop stale/undeclared keys from instance_overrides/tenant_overrides when node manifest exists.
+        allowed_custom_keys = {"mapping_template", "expected_output"}
+        if system_node_properties is not None:
+            for k in allowed_custom_keys:
+                if k in workflow_overrides and k not in resolved_user and k not in resolved_system:
+                    resolved_user[k] = workflow_overrides[k]
+                elif k in tenant_overrides and k not in resolved_user and k not in resolved_system:
+                    resolved_user[k] = tenant_overrides[k]
+        else:
+            for k, v in workflow_overrides.items():
+                if k != "allow_node_testing" and k not in resolved_user and k not in resolved_system:
+                    resolved_user[k] = v
+            for k, v in tenant_overrides.items():
+                if k != "allow_node_testing" and k not in resolved_user and k not in resolved_system:
+                    resolved_user[k] = v
                 
         return {**resolved_system, **resolved_user}
 
@@ -227,6 +249,37 @@ async def get_nodes_properties(agent_name: str) -> dict:
         if not nodeProperties:
             raise HTTPException(status_code=404, detail="Workflow node not found")
         return await _load_workflow_node_properties(session,agent_name)
+
+def is_trigger_node(
+    catalog_node: Any = None,
+    node_data: Optional[dict] = None,
+    agent_name: Optional[str] = None,
+) -> bool:
+    """
+    Determines whether a node is a TRIGGER (`node_type == "TRIGGER"`).
+    Used as the single gate for per-workflow instance contract overrides in
+    `workflow_node_properties` (STORY-TRIGGER-CONTRACT-001).
+    """
+    if catalog_node is not None:
+        nt = getattr(catalog_node, "node_type", None)
+        if nt:
+            return str(nt).strip().upper() == "TRIGGER"
+    if isinstance(node_data, dict):
+        nt = node_data.get("node_type") or node_data.get("nodeType")
+        if nt:
+            return str(nt).strip().upper() == "TRIGGER"
+    if agent_name:
+        try:
+            from app.nodes.registry import NodesRegistry
+            reg_node = NodesRegistry.get_node(agent_name)
+            if reg_node is not None:
+                nt = getattr(reg_node, "node_type", None)
+                if nt:
+                    return str(nt).strip().upper() == "TRIGGER"
+        except Exception:
+            pass
+    return False
+
 
 async def update_workflow_node_properties(
     workflow_id: str,
@@ -291,12 +344,15 @@ async def update_workflow_node_properties(
                 existing_label, existing_input_contract, existing_output_contract, existing_allow_node_testing = existing_row
 
             agent_name = (workflow_node.agent_name if workflow_node else "") or properties.get("name") or ""
-            is_webhook_node = "webhook" in str(agent_name or "").lower() or "webhook" in str(agent_node_id or "").lower()
+            catalog_res = await session.execute(select(NodeDB).where(NodeDB.name == agent_name))
+            catalog_node = catalog_res.scalars().first()
+            trigger_node = is_trigger_node(catalog_node=catalog_node, agent_name=agent_name)
 
             final_label = label if label is not None else existing_label
             final_allow_testing = allow_node_testing if allow_node_testing is not None else existing_allow_node_testing
             
-            if is_webhook_node:
+            # Only TRIGGER nodes may persist instance-level input/output contracts in workflow_node_properties.
+            if trigger_node:
                 final_input = input_contract if input_contract is not None else existing_input_contract
                 final_output = output_contract if output_contract is not None else existing_output_contract
             else:
@@ -390,6 +446,8 @@ async def _hydrate_workflow_definition(
         cust_node = None
         tenant_overrides = {}
         # Merge customer admin overrides if customer_id is provided
+        # EPIC-NLP-001 / STORY-NLP-SPACY-003: customer_nodes strictly gates is_enabled for nlp_query_analyzer;
+        # all NLP node configurations live in workflow_node_properties.
         if customer_id is not None and agent_name:
             from app.models.db_models import CustomerNodeDB
             result = await session.execute(
@@ -399,7 +457,7 @@ async def _hydrate_workflow_definition(
                 )
             )
             cust_node = result.scalars().first()
-            if cust_node and cust_node.properties:
+            if cust_node and cust_node.properties and agent_name != "nlp_query_analyzer":
                 tenant_overrides = cust_node.properties
 
         # EPIC-PROPS-CONTRACT-001 / STORY-PROPS-001:
@@ -448,13 +506,22 @@ async def _hydrate_workflow_definition(
             else:
                 resolved_user[k] = base_val
 
-        # Preserve custom/mapping properties (e.g. mapping_template) that are not part of standard defaults
-        for k, v in instance_overrides.items():
-            if k not in ("allow_node_testing", "show_in_palette") and k not in resolved_user and k not in resolved_system:
-                resolved_user[k] = v
-        for k, v in tenant_overrides.items():
-            if k not in ("allow_node_testing", "show_in_palette") and k not in resolved_user and k not in resolved_system:
-                resolved_user[k] = v
+        # Preserve only explicit workflow-level custom keys (mapping_template, expected_output);
+        # drop stale/undeclared keys from instance_overrides/tenant_overrides when manifest exists.
+        allowed_custom_keys = {"mapping_template", "expected_output"}
+        if catalog_node is not None:
+            for k in allowed_custom_keys:
+                if k in instance_overrides and k not in resolved_user and k not in resolved_system:
+                    resolved_user[k] = instance_overrides[k]
+                elif k in tenant_overrides and k not in resolved_user and k not in resolved_system:
+                    resolved_user[k] = tenant_overrides[k]
+        else:
+            for k, v in instance_overrides.items():
+                if k not in ("allow_node_testing", "show_in_palette") and k not in resolved_user and k not in resolved_system:
+                    resolved_user[k] = v
+            for k, v in tenant_overrides.items():
+                if k not in ("allow_node_testing", "show_in_palette") and k not in resolved_user and k not in resolved_system:
+                    resolved_user[k] = v
 
         # Check if the instance itself defines custom contracts
         # Disabled: read node level contracts dynamically from catalog/customer definitions, ignoring instance copy
@@ -463,24 +530,41 @@ async def _hydrate_workflow_definition(
         if catalog_node:
             input_contract = catalog_node.input_contract or {}
             output_contract = catalog_node.output_contract or {}
-        if cust_node:
-            if cust_node.input_contract is not None:
-                input_contract = cust_node.input_contract
-            if cust_node.output_contract is not None:
-                output_contract = cust_node.output_contract
-        is_webhook_node = agent_name == "api_webhook_agent" or "webhook" in (agent_name or "").lower()
-        if prop_row and is_webhook_node:
+        # ======================================================================
+        # BLOCK COMMENT: DISABLED CUSTOMER CONTRACT OVERRIDE (MANIFEST SOT)
+        # Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
+        # Description:
+        #     NodeDB (populated from manifest.json) is sole SOT for node
+        #     input_contract and output_contract. CustomerNodeDB overrides are
+        #     disabled so contracts cannot drift from manifest definitions.
+        # ======================================================================
+        # if cust_node:
+        #     if cust_node.input_contract is not None:
+        #         input_contract = cust_node.input_contract
+        #     if cust_node.output_contract is not None:
+        #         output_contract = cust_node.output_contract
+        trigger_node = is_trigger_node(catalog_node=catalog_node, node_data=data, agent_name=agent_name)
+        saved_output_contract = prop_row.output_contract if prop_row else None
+        if prop_row and trigger_node:
             if prop_row.input_contract is not None:
                 input_contract = prop_row.input_contract
-            if prop_row.output_contract is not None:
-                output_contract = prop_row.output_contract
-        
-        # Check for expected_output dynamic contract
+
+        # ======================================================================
+        # BLOCK COMMENT: ADDITIVE OUTPUT CONTRACT STAGING & NER PROVIDER OPTIONS
+        # Reference: EPIC-NLP-001 / STORY-NLP-ADDITIVE-001 & STORY-NLP-NER-003
+        # Description:
+        #     `nlp_query_analyzer` uses its static manifest `output_contract`
+        #     via the generic additive path, and populates `nlp_provider` dropdown
+        #     options from System Admin `nlp_providers` registry keys.
+        # ======================================================================
+        from app.nodes.built_in.nlp.nlp_analyzer.providers.registry import parse_nlp_providers
         from app.nodes.contracts import contract_from_expected_output
+
+        base_output_contract: Optional[dict] = output_contract
         expected_output = resolved_user.get("expected_output")
         dynamic_output = contract_from_expected_output(expected_output)
-        if dynamic_output:
-            output_contract = dynamic_output
+        if dynamic_output is not None:
+            base_output_contract = None
 
         # Construct property schema with types
         property_schema = []
@@ -515,6 +599,11 @@ async def _hydrate_workflow_definition(
                             continue
                         if skip_keys and key in skip_keys:
                             continue
+                        if agent_name == "nlp_query_analyzer" and key == "nlp_provider":
+                            provider_keys = [p["key"] for p in parse_nlp_providers(resolved_system)]
+                            entry["options"] = provider_keys
+                            if not resolved_vals.get(key) and provider_keys:
+                                resolved_vals[key] = resolved_system.get("default_provider") or provider_keys[0]
                         if key in resolved_vals:
                             entry["value"] = resolved_vals[key]
                         entry["category"] = category
@@ -540,7 +629,10 @@ async def _hydrate_workflow_definition(
                 })
 
         data["input_contract"] = input_contract
-        data["output_contract"] = output_contract
+        data["_base_output_contract"] = base_output_contract
+        data["_dynamic_output_contract"] = dynamic_output
+        data["_saved_output_contract"] = saved_output_contract
+        data["_is_trigger_node"] = trigger_node
         data["user_properties"] = resolved_user
         data["system_properties"] = resolved_system
         data["properties"] = resolved_properties
@@ -548,11 +640,31 @@ async def _hydrate_workflow_definition(
         data["propertySchema"] = property_schema
 
         n_dict["data"] = data
-        hydrated_nodes.append(NodeConfig.model_validate(n_dict))
+        hydrated_nodes.append(n_dict)
 
-    hydrated.nodes_structure = hydrated_nodes
+    # ==========================================================================
+    # BLOCK COMMENT: ISOLATED PER-NODE OUTPUT CONTRACT RESOLUTION
+    # Reference: PRD-EXEC-001 / FE-9
+    # Description:
+    #     Computes each node's own `output_contract` strictly from its manifest/
+    #     dynamic output contract and saved `stateable`/`required` flags without
+    #     merging upstream node contracts.
+    # ==========================================================================
+    from app.nodes.contracts import build_node_output_contract
+
+    for nd in hydrated_nodes:
+        ndata = nd["data"]
+        ndata["output_contract"] = build_node_output_contract(
+            base_output_contract=ndata.pop("_base_output_contract", None),
+            dynamic_output_contract=ndata.pop("_dynamic_output_contract", None),
+            saved_output_contract=ndata.pop("_saved_output_contract", None),
+            preserve_saved_custom_rules=bool(ndata.pop("_is_trigger_node", False)),
+        )
+
+    validated_nodes = [NodeConfig.model_validate(nd) for nd in hydrated_nodes]
+    hydrated.nodes_structure = validated_nodes
     if hasattr(hydrated, "model_extra") and hydrated.model_extra and "nodes" in hydrated.model_extra:
-        hydrated.model_extra["nodes"] = [n.model_dump() for n in hydrated_nodes]
+        hydrated.model_extra["nodes"] = [n.model_dump() for n in validated_nodes]
     return hydrated
 
 async def update_node_tokens_in_db(
@@ -794,15 +906,15 @@ async def save_workflow_to_store(
                             **_extract_node_properties(n_dict),
                         }
 
-                        is_webhook_node = (
-                            "webhook" in str(agent_name or "").lower()
-                            or "webhook" in str(n_dict.get("id", "")).lower()
-                            or (catalog_node and "webhook" in str(getattr(catalog_node, "name", "")).lower())
+                        trigger_node = is_trigger_node(
+                            catalog_node=catalog_node,
+                            node_data=node_data,
+                            agent_name=agent_name,
                         )
                         existing_in_contract, existing_out_contract = existing_contracts_map.get(n_dict.get("id"), (None, None))
                         node_in_contract = None
                         node_out_contract = None
-                        if is_webhook_node:
+                        if trigger_node:
                             def _get_contract_candidate(*candidates):
                                 for cand in candidates:
                                     if isinstance(cand, dict) and cand:

@@ -162,7 +162,7 @@ def validate_contract(
         if errors:
             return errors
 
-        # Normalize body based on schema properties (wrapping or unwrapping as needed)
+        # Validate direct flat JSON input against schema (no "data" envelope wrapping/unwrapping)
         if schema.get("type") == "object" and body is not None and not isinstance(body, dict):
             properties = schema.get("properties", {})
             required = schema.get("required", [])
@@ -171,39 +171,8 @@ def validate_contract(
                 target_key = required[0]
             elif not required and len(properties) == 1:
                 target_key = list(properties.keys())[0]
-            elif "data" in properties:
-                target_key = "data"
-            elif "input_data" in properties:
-                target_key = "input_data"
-                
             if target_key and target_key in properties:
                 body = {target_key: body}
-
-        if (
-            schema.get("type") == "object"
-            and isinstance(body, dict)
-            and set(schema.get("properties", {}).keys()) == {"data"}
-            and "data" not in body
-        ):
-            body = {"data": body}
-        elif (
-            schema.get("type") == "object"
-            and isinstance(body, dict)
-            and set(schema.get("properties", {}).keys()) == {"input_data"}
-            and "input_data" not in body
-        ):
-            body = {"input_data": body}
-
-        if (
-            schema.get("type") == "object"
-            and isinstance(body, dict)
-            and "data" in body
-            and isinstance(body["data"], dict)
-            and "data" not in schema.get("properties", {})
-        ):
-            props = schema.get("properties", {})
-            if any(k in props for k in body["data"]) or not any(k in props for k in body if k != "data"):
-                body = {**body["data"], **{k: v for k, v in body.items() if k != "data"}}
 
         if schema.get("type") == "object" and isinstance(body, dict):
             errors = []
@@ -217,6 +186,12 @@ def validate_contract(
                     continue
 
                 errors.extend(_validate_value(body[field], field_schema, f"$.{field}"))
+
+            # Reject unknown top-level keys only when additionalProperties is explicitly False (e.g. strict_schema).
+            if schema.get("additionalProperties") is False and properties:
+                unknown = sorted(set(body.keys()) - set(properties.keys()))
+                if unknown:
+                    errors.append(f"$ contains unsupported field(s): {', '.join(unknown)}")
 
             return errors
     else:
@@ -233,61 +208,27 @@ def validate_contract(
             except (json.JSONDecodeError, TypeError):
                 pass
 
-        # Build render context from the actual output body.
+        # Build render context from the direct output body.
         from app.nodes.base import StateDict
         raw_state = context_state or {}
         render_context = {
-            "data": body,
             **(body if isinstance(body, dict) else {}),
             # DESIGN CHANGE (shared state refactor): shared variables via {{ state.<field> }}
             "state": StateDict(raw_state) if isinstance(raw_state, dict) else raw_state,
         }
 
-        resolved_body = resolve_jinja_templates_in_data(body, render_context)
-        body = resolved_body
+        body = resolve_jinja_templates_in_data(body, render_context)
 
-        # ==============================================================================
-        # BLOCK COMMENT: OUTPUT CONTRACT WRAPPING & FIELD-BY-FIELD VALIDATION
-        # Reference: EPIC-CONTRACT-VAL-001 / STORY-OUTPUT-CONTRACT-001
-        # Description:
-        #     1. Node execution returns a result payload (array, object, string, boolean, etc.).
-        #        If the output is not a dict (e.g., SELECT query returning a list of rows),
-        #        wrap it into {"data": body} to match the output_contract structure.
-        #     2. Update NodeOutput.data with the wrapped/resolved payload.
-        #     3. Iterate through each property in the schema:
-        #        - Skip optional fields (required: false) if absent or None.
-        #        - Validate present fields against their defined schema.
-        # ==============================================================================
-        if schema.get("type") == "object" and body is not None and not isinstance(body, dict):
-            body = {"data": body}
-
-        # Update output data representation
+        # Persist resolved output payload directly as JSON (no "data" wrapper envelope)
         if isinstance(data, NodeOutput):
             if isinstance(body, (dict, list)):
-                data.data = json.dumps(body)
+                data.data = json.dumps(body, default=str)
             else:
                 data.data = str(body)
         elif isinstance(data, dict):
             data.clear()
             if isinstance(body, dict):
                 data.update(body)
-
-        if (
-            schema.get("type") == "object"
-            and isinstance(body, dict)
-            and set(schema.get("properties", {}).keys()) == {"data"}
-            and "data" not in body
-        ):
-            body = {"data": body}
-
-        if (
-            schema.get("type") == "object"
-            and isinstance(body, dict)
-            and "data" in body
-            and isinstance(body["data"], dict)
-            and "data" not in schema.get("properties", {})
-        ):
-            body = {**body["data"], **{k: v for k, v in body.items() if k != "data"}}
 
         # Validate each defined schema property; skip optional (required: false) fields if missing or None
         if schema.get("type") == "object" and isinstance(body, dict):
@@ -756,11 +697,14 @@ def translate_error(e: fastjsonschema.JsonSchemaValueException, path: str) -> Li
     if rule == 'pattern':
         return [f"{clean_path} must match pattern {e.rule_definition}"]
 
+    if rule == 'enum':
+        return [f"{clean_path} must be one of {e.rule_definition}"]
+
     friendly_msg = msg
     if friendly_msg.startswith("data."):
-        friendly_msg = "$." + friendly_msg[5:]
+        friendly_msg = f"{clean_path}." + friendly_msg[5:] if clean_path == "$" else clean_path + friendly_msg[4:]
     elif friendly_msg.startswith("data "):
-        friendly_msg = "$ " + friendly_msg[5:]
+        friendly_msg = f"{clean_path} " + friendly_msg[5:]
     return [friendly_msg]
 
 @debug_log
@@ -1166,4 +1110,197 @@ def contract_from_expected_output(expected_output: Any) -> Optional[Dict[str, An
         "version": "1.0",
         "rules": rules
     }
+
+
+# ==============================================================================
+# BLOCK COMMENT: UNIVERSAL ADDITIVE OUTPUT CONTRACT HELPERS
+# Reference: EPIC-NLP-001 / STORY-NLP-ADDITIVE-001
+# Description:
+#     1. `contract_to_flat_rules` normalizes both flat `rules` arrays and nested
+#        JSON Schema `properties` dicts into a uniform flat rule list. Inherited
+#        rules strip `stateable`/`state_required` and relax `required` to `False`
+#        so optional/unwrapped inputs never fail output validation while still
+#        surfacing in downstream `{}` mappers.
+#     2. `build_additive_output_contract` merges across ALL nodes:
+#        (upstream `output_contract` + node `input_contract` + base `output_contract`
+#         + dynamic `expected_output` + saved instance `stateable`/`required`
+#         overrides) so every node preserves existing fields and appends newly
+#         produced fields.
+# ==============================================================================
+def _flatten_properties_dict(
+    properties: Dict[str, Any],
+    required_list: List[str],
+    prefix: str,
+    inherited_origin: bool,
+    out: List[Dict[str, Any]],
+) -> None:
+    req_set = {str(x) for x in (required_list or [])}
+    for prop_name, prop_def in properties.items():
+        clean_name = str(prop_name).strip()
+        if not clean_name:
+            continue
+        full_path = f"{prefix}.{clean_name}" if prefix else clean_name
+        norm_def = _normalize_field_rule(prop_def)
+        ftype = norm_def.get("type", "json")
+        is_req = False if inherited_origin else (clean_name in req_set or _as_bool(norm_def.get("required", False)))
+
+        rule_entry: Dict[str, Any] = {
+            "field_name": full_path,
+            "field_type": ftype,
+            "required": is_req,
+            "origin": "inherited" if inherited_origin else norm_def.get("origin", "added"),
+        }
+        if not inherited_origin and norm_def.get("stateable"):
+            rule_entry["stateable"] = True
+        else:
+            rule_entry["stateable"] = False
+
+        for extra_k in ("description", "format", "items", "enum", "minimum", "maximum", "nullable"):
+            if extra_k in norm_def:
+                rule_entry[extra_k] = norm_def[extra_k]
+
+        out.append(rule_entry)
+
+        if ftype == "object" and isinstance(norm_def.get("properties"), dict) and norm_def["properties"]:
+            child_req = norm_def.get("required") if isinstance(norm_def.get("required"), list) else []
+            _flatten_properties_dict(norm_def["properties"], child_req, full_path, inherited_origin, out)
+
+
+def contract_to_flat_rules(
+    contract: Optional[Dict[str, Any]],
+    *,
+    inherited_origin: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    Converts either flat `rules` contracts or JSON Schema `properties` contracts
+    into a canonical list of rule dicts.
+    """
+    if not isinstance(contract, dict) or not contract:
+        return []
+
+    if isinstance(contract.get("rules"), list):
+        out: List[Dict[str, Any]] = []
+        for raw_rule in contract["rules"]:
+            if not isinstance(raw_rule, dict):
+                continue
+            fname = str(raw_rule.get("field_name") or raw_rule.get("name") or "").strip()
+            if not fname:
+                continue
+            r_copy = dict(raw_rule)
+            r_copy["field_name"] = fname
+            r_copy["field_type"] = r_copy.get("field_type") or r_copy.get("type") or "string"
+            if inherited_origin:
+                r_copy["required"] = False
+                r_copy["stateable"] = False
+                r_copy.pop("state_required", None)
+                r_copy["origin"] = "inherited"
+            else:
+                has_explicit_req = "required" in raw_rule or "mandatory" in raw_rule
+                r_copy["required"] = _as_bool(raw_rule.get("required", raw_rule.get("mandatory", False)))
+                r_copy["_explicit_required"] = has_explicit_req
+                r_copy["stateable"] = _as_bool(r_copy.get("stateable", False))
+                r_copy.setdefault("origin", "added")
+            out.append(r_copy)
+        return out
+
+    normalized = normalize_contract(contract)
+    if not normalized or not isinstance(normalized.get("properties"), dict):
+        return []
+
+    flat_out: List[Dict[str, Any]] = []
+    _flatten_properties_dict(
+        normalized.get("properties", {}),
+        normalized.get("required", []),
+        "",
+        inherited_origin,
+        flat_out,
+    )
+    return flat_out
+
+
+def build_node_output_contract(
+    base_output_contract: Optional[Dict[str, Any]] = None,
+    dynamic_output_contract: Optional[Dict[str, Any]] = None,
+    saved_output_contract: Optional[Dict[str, Any]] = None,
+    preserve_saved_custom_rules: bool = False,
+) -> Dict[str, Any]:
+    """
+    Builds the isolated `output_contract` for a single node (PRD-EXEC-001 / FE-9).
+
+    Combines only THIS node's own base or dynamic output contract with saved
+    instance `stateable` / `required` overlays (and custom rules for webhook
+    triggers). Upstream node fields are never inherited here; downstream nodes
+    reference ancestors via `nodes.<node_id>.output.<field>`.
+    """
+    has_own_output = bool(
+        (isinstance(base_output_contract, dict) and (base_output_contract.get("rules") or base_output_contract.get("properties")))
+        or (isinstance(dynamic_output_contract, dict) and ("rules" in dynamic_output_contract or "properties" in dynamic_output_contract))
+        or (preserve_saved_custom_rules and isinstance(saved_output_contract, dict) and (saved_output_contract.get("rules") or saved_output_contract.get("properties")))
+    )
+    if not has_own_output:
+        return {}
+
+    rules_by_name: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+
+    def _upsert(rule: Dict[str, Any]) -> None:
+        fname = rule["field_name"]
+        if fname not in rules_by_name:
+            order.append(fname)
+            rules_by_name[fname] = dict(rule)
+        else:
+            rules_by_name[fname] = {**rules_by_name[fname], **rule}
+
+    for r in contract_to_flat_rules(base_output_contract, inherited_origin=False):
+        _upsert(r)
+
+    for r in contract_to_flat_rules(dynamic_output_contract, inherited_origin=False):
+        _upsert(r)
+
+    if isinstance(saved_output_contract, dict) and saved_output_contract:
+        for sr in contract_to_flat_rules(saved_output_contract, inherited_origin=False):
+            fname = sr["field_name"]
+            if fname in rules_by_name:
+                if "stateable" in sr:
+                    rules_by_name[fname]["stateable"] = _as_bool(sr.get("stateable", False))
+                if sr.get("_explicit_required"):
+                    rules_by_name[fname]["required"] = _as_bool(sr.get("required", False))
+            elif preserve_saved_custom_rules:
+                _upsert(sr)
+
+    if not order:
+        return {}
+
+    cleaned_rules: List[Dict[str, Any]] = []
+    for k in order:
+        entry = dict(rules_by_name[k])
+        entry.pop("_explicit_required", None)
+        cleaned_rules.append(entry)
+
+    return {
+        "version": "1.0",
+        "rules": cleaned_rules,
+        "additional_fields": True,
+    }
+
+
+def build_additive_output_contract(
+    input_contract: Optional[Dict[str, Any]] = None,
+    base_output_contract: Optional[Dict[str, Any]] = None,
+    upstream_output_contract: Optional[Dict[str, Any]] = None,
+    dynamic_output_contract: Optional[Dict[str, Any]] = None,
+    saved_output_contract: Optional[Dict[str, Any]] = None,
+    preserve_saved_custom_rules: bool = False,
+) -> Dict[str, Any]:
+    """
+    Backward-compatible alias delegating to `build_node_output_contract` (PRD-EXEC-001 / FE-9).
+    Upstream and input contracts are intentionally NOT merged into this node's output_contract.
+    """
+    return build_node_output_contract(
+        base_output_contract=base_output_contract,
+        dynamic_output_contract=dynamic_output_contract,
+        saved_output_contract=saved_output_contract,
+        preserve_saved_custom_rules=preserve_saved_custom_rules,
+    )
+
 

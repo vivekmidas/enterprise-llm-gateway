@@ -103,6 +103,66 @@ def property_entries_to_dict(value: Any) -> dict:
     return {}
 
 
+def iter_property_entries(value: Any) -> list[dict]:
+    """Flatten a manifest/DB property list (or JSON string) into normalized entry dicts."""
+    if not value:
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return []
+    if isinstance(value, dict):
+        return [
+            {"key": k, **(v if isinstance(v, dict) else {"value": v})}
+            for k, v in value.items()
+        ]
+    if not isinstance(value, list):
+        return []
+    out: list[dict] = []
+    for raw_item in value:
+        items = raw_item if isinstance(raw_item, list) else [raw_item]
+        for item in items:
+            if isinstance(item, str):
+                try:
+                    item = json.loads(item)
+                except json.JSONDecodeError:
+                    continue
+            if isinstance(item, dict) and item.get("key"):
+                out.append(item)
+    return out
+
+
+def get_secret_non_admin_keys(system_properties: Any) -> set[str]:
+    """Return system_properties keys that must be hidden from all non-system-admin roles (EPIC-LLM-001)."""
+    return {
+        str(e["key"])
+        for e in iter_property_entries(system_properties)
+        if e.get("secret_to_non_admin") is True
+    }
+
+
+def get_tenant_editable_system_keys(system_properties: Any) -> set[str]:
+    """Return system_properties keys explicitly editable by tenant_admin (e.g. tenant-scoped llm_profile_id)."""
+    return {
+        str(e["key"])
+        for e in iter_property_entries(system_properties)
+        if e.get("tenant_editable") is True
+    }
+
+
+def get_required_property_entries(system_properties: Any, user_properties: Any) -> list[dict]:
+    """Return manifest property schema entries marked `required: true` with their category tag."""
+    required: list[dict] = []
+    for entry in iter_property_entries(system_properties):
+        if entry.get("required") is True:
+            required.append({**entry, "_category": "system"})
+    for entry in iter_property_entries(user_properties):
+        if entry.get("required") is True:
+            required.append({**entry, "_category": "user"})
+    return required
+
+
 from app.utils.type_utils import safe_int, safe_float
 
 

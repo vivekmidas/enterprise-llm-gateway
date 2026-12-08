@@ -347,7 +347,9 @@ async def get_current_user(
         else:
             jwt_token = bearer_val
 
-    if not jwt_token and request.cookies.get("token"):
+    # Only fall back to ambient browser cookie when no explicit API key is supplied.
+    # Dual-Auth applies only when caller explicitly supplies both X-API-Key and Authorization: Bearer <JWT>.
+    if not jwt_token and not raw_api_key and request.cookies.get("token"):
         jwt_token = request.cookies.get("token")
 
     # If neither API key nor JWT provided -> 401
@@ -372,63 +374,69 @@ async def get_current_user(
         api_key_obj.last_used_at = datetime.utcnow()
         await db.commit()
 
+    # ==========================================================================
+    # BLOCK COMMENT: TENANT-OWNED SERVICE PRINCIPAL M2M RESOLUTION
+    # Reference: EPIC-AUTH-001 / STORY-TENANT-KEY-OWNERSHIP-001
+    # Description:
+    #   Resolves headless API key authentication strictly from `api_key_obj.customer_id`
+    #   and `api_key_obj.role_id` (or explicit scopes / workflow runner defaults).
+    #   1. Decouples runtime identity from `api_key_obj.user_id` (audit creator) so keys
+    #      created by `system_admin` on behalf of a tenant execute as that tenant's
+    #      service principal (`id="apikey:<id>"`, `customer_id=api_key_obj.customer_id`).
+    #   2. Blocks privilege escalation: never falls back to `creator_user.role` and
+    #      never grants `system_admin` or `*:*:*` wildcard permissions to an API key.
+    # ==========================================================================
     # 3. Pure Headless M2M Mode (API Key ONLY, no JWT)
     if api_key_obj and not jwt_token:
         from app.models.db_models import RoleDB, RolePermissionDB
 
-        # Load user who created/owns this key
-        user_stmt = select(UserDB).where(UserDB.id == api_key_obj.user_id)
-        u_res = await db.execute(user_stmt)
-        creator_user = u_res.scalar_one_or_none()
-
         role_obj = None
-        target_role_id = api_key_obj.role_id or (creator_user.role_id if creator_user else None)
-        if target_role_id:
-            role_res = await db.execute(select(RoleDB).where(RoleDB.id == str(target_role_id)))
-            role_obj = role_res.scalar_one_or_none()
+        if api_key_obj.role_id:
+            role_res = await db.execute(select(RoleDB).where(RoleDB.id == str(api_key_obj.role_id)))
+            candidate_role = role_res.scalar_one_or_none()
+            if candidate_role and (candidate_role.role_type or "").lower() != "system_admin":
+                role_obj = candidate_role
 
-        if not role_obj and creator_user:
-            role_obj = await resolve_role_for_user(
-                db,
-                role_id=creator_user.role_id,
-                role_str=creator_user.role,
-                customer_id=api_key_obj.customer_id,
-            )
-
-        permissions_list = []
-        permission_methods_map = {}
+        permissions_list: List[str] = []
+        permission_methods_map: Dict[str, List[str]] = {}
         role_id_val = None
         role_name_val = None
-        role_type_val = None
+        role_type_val = "service_account"
 
         if role_obj:
             role_id_val = str(role_obj.id)
             role_name_val = role_obj.role_name
-            role_type_val = role_obj.role_type
             perm_stmt = select(RolePermissionDB).where(RolePermissionDB.role_id == role_obj.id)
             perm_res = await db.execute(perm_stmt)
             rps = perm_res.scalars().all()
-            permissions_list = [p.permission_id for p in rps]
-            permission_methods_map = {p.permission_id: p.allowed_methods for p in rps if p.allowed_methods}
-            if role_type_val == "system_admin":
-                permissions_list = ["*:*:*"]
+            permissions_list = [p.permission_id for p in rps if p.permission_id != "*:*:*"]
+            permission_methods_map = {
+                p.permission_id: p.allowed_methods
+                for p in rps
+                if p.allowed_methods and p.permission_id != "*:*:*"
+            }
 
         if not permissions_list:
             if api_key_obj.scopes and isinstance(api_key_obj.scopes, list) and len(api_key_obj.scopes) > 0:
-                permissions_list = api_key_obj.scopes
-            else:
-                permissions_list = []
+                permissions_list = [s for s in api_key_obj.scopes if s != "*:*:*"]
+            elif not role_obj:
+                # Default tenant API key capability: execute workflows & poll traces within owning tenant
+                permissions_list = [
+                    "workflows:builder:execute",
+                    "admin:workflows:execute",
+                    "workflows:builder:view",
+                ]
 
         return User(
-            id=str(api_key_obj.user_id),
+            id=f"apikey:{api_key_obj.id}",
             role=role_name_val or "service_account",
-            email=creator_user.email_id if creator_user else f"key-{api_key_obj.key_prefix}@service.gateway",
+            email=f"key-{api_key_obj.key_prefix}@service.gateway",
             customer_id=str(api_key_obj.customer_id),
             name=api_key_obj.name,
             status="active",
             role_id=role_id_val,
             role_name=role_name_val,
-            role_type=role_type_val or "service_account",
+            role_type=role_type_val,
             permissions=permissions_list,
             permission_methods=permission_methods_map,
             api_key_id=str(api_key_obj.id),
@@ -716,6 +724,15 @@ async def dynamic_api_guard(
         or "*:*:*" in (current_user.permissions or [])
     ):
         return current_user
+
+    # Allow authenticated users to view their own customer tenant details
+    if method == "GET" and current_user.customer_id:
+        clean_path = path.rstrip("/")
+        if clean_path in (
+            f"/admin/customers/{current_user.customer_id}",
+            f"/api/admin/customers/{current_user.customer_id}",
+        ):
+            return current_user
 
     matched_perms = get_matching_route_permissions(method, path, current_user.customer_id)
     if matched_perms:

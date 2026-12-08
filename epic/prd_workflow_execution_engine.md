@@ -4,7 +4,7 @@
 * **Document ID:** PRD-EXEC-001  
 * **Title:** Workflow Execution Engine Specification  
 * **Status:** Under Review  
-* **Version:** 1.0.0 (Living Document)  
+* **Version:** 1.1.0 (Living Document)  
 * **Author:** AdiTech (Lead Architect) & AdI Jain (Business Analyst)  
 * **Target Release:** v0.4.0  
 
@@ -42,6 +42,7 @@ The execution engine implementation coordinates several features defined in the 
 | **FE-6** | **In-Flight Redis Trace Store** | Logs real-time step transitions, inputs, outputs, and status to Redis trace keys. | Emits status transitions: `running` -> `success`, `failure`, `exception`, or `stopped`. TTL expires in 24 hours. |
 | **FE-7** | **Active Task Registry & Interruption** | Registers active coroutines in an in-memory dictionary to support immediate task cancellation. | Maps `trace_id -> asyncio.Task`. Handles `asyncio.CancelledError` and marks the trace as `Stopped`. |
 | **FE-8** | **Failed Task Replay** | Re-triggers failed workflows with identical inputs using lineage mapping. | Generates a new `trace_id` while linking to the original `parent_trace_id` in metadata. |
+| **FE-9** | **Per-Node Isolated I/O & Ancestor Mapping** | Passes direct flat JSON payloads for every node's input and output (no `"data"` wrapper envelope) via concrete `BaseNode.set_output_data()`, isolates each node's input/output without flat upstream merging, records per-node telemetry directly under `input` and `output`, exposes full ancestor node I/O (`nodes.<node_id>.output.*` / `nodes.<node_id>.input.*`), and returns `{final_node_id, nodes[]}` in workflow execution responses. | No `"data"` envelope wrapping/unwrapping. No upstream keys merged into downstream node outputs. Skipped conditional branches resolve to `null`/configured default. Workflow Builder picker displays full upstream ancestor tree (`Output` and `Input` contracts per node). |
 
 ---
 
@@ -195,7 +196,7 @@ sequenceDiagram
             deactivate Node
         end
         
-        Engine->>Cache: Update Trace (node_history, context.nodes, violations)
+        Engine->>Cache: Update Trace (agents_executed with isolated per-node input/output, context.state, violations)
     end
     
     deactivate Engine
@@ -370,3 +371,132 @@ classDiagram
     BaseNode ..> CustomerNodeDB : reads tenant config
     BaseNode ..> WorkflowNodePropertyDB : reads custom overrides
 ```
+
+---
+
+## 6. Per-Node Isolated I/O Protocol, Direct Flat JSON & Ancestor Mapping (`FE-9`)
+
+### 6.1 Problem Statement
+Flat additive merging of upstream payloads into downstream node outputs causes silent key collisions across repeated node types (e.g., two LLM nodes) and leaks internal intermediate fields into downstream nodes and API responses. Likewise, wrapping every request, node I/O payload, and telemetry record in a redundant `{"data": ...}` envelope causes double-nesting (`output.data.data`, `data.output_data.data`) and unnecessary wrap/unwrap complexity across contracts, mappers, and runtime.
+
+### 6.2 Core Runtime Rules
+1. **Direct Flat JSON Payloads (No `"data"` Envelope):** Inbound HTTP/webhook requests (e.g., `{"query": "i need help with my tickets"}`), node inputs (`NodeInput.data`), node outputs (`NodeOutput.data`), contracts, and sample payloads carry the main JSON object directly with zero outer `"data"` wrapper.
+2. **Concrete `BaseNode.set_output_data()` & `BaseNode.get_input_data()`:** `BaseNode.set_output_data(self, inp, new_data)` serializes `new_data` directly (`json.dumps(new_data, default=str)`) matching the node's own `output_contract` without copying or merging `inp.data` and without wrapping in `{"data": ...}`. `BaseNode.get_input_data(self, inp)` parses `inp.data` directly as JSON without extracting a `"data"` key.
+3. **Strict Per-Node I/O Isolation:** Upstream node outputs are never flat-merged into downstream node outputs or downstream `output_contract` definitions. Each node validates and emits only its own `output_contract`.
+4. **Contract Validation Boundary:** `validate_input_contract()` validates the node's direct input JSON against `input_contract`; `validate_output_contract()` validates the node's direct output JSON against `output_contract`.
+5. **Per-Node Execution Lineage & Telemetry (`agents_executed` & `nodes` Namespace):**
+   - Each executed node appends an immutable record to `state.agents_executed` (and Redis telemetry traces) with direct `input` and `output` JSON fields (no intermediate `"data": {"input_data", "output_data"}` nesting):
+     `{ "node_id", "agent_name", "label", "status", "input": { ... }, "output": { ... }, "metadata": { ... } }`.
+   - Before executing any node or evaluating a conditional edge, the engine exposes a read-only `nodes` lookup view derived from `state.agents_executed` keyed by `node_id` (`nodes.<node_id>.input.<field>`, `nodes.<node_id>.output.<field>`).
+   - Backward-compatible immediate-upstream shorthand (`{{ <field> }}`) and shared workflow state (`{{ state.<field> }}`) remain supported.
+6. **Skipped Conditional Branches:** When a downstream node references an ancestor node that did not execute on the active branch (e.g., `{{ nodes.branch_b.output.answer }}`), the lookup resolves cleanly to `None` (`null` in JSON) or any Jinja/contract `default` value configured by the workflow designer. Mandatory fields remain enforced by `input_contract`.
+
+### 6.3 Canonical Input, Output & API Response Examples
+
+#### Per-Node Records (`agents_executed` & API Response)
+- **Trigger (`trigger_1` — `api_webhook_agent`):**
+  ```json
+  {
+    "node_id": "trigger_1",
+    "agent_name": "api_webhook_agent",
+    "label": "Webhook Trigger",
+    "status": "success",
+    "input": { "query": "analyze the text, my name is vivek", "question": "biggest planet in solar system" },
+    "output": { "query": "analyze the text, my name is vivek", "question": "biggest planet in solar system" }
+  }
+  ```
+- **Node-A (`nlp_node_1` — `nlp_query_analyzer`), mapped `message = "{{ nodes.trigger_1.output.question }}"`:**
+  ```json
+  {
+    "node_id": "nlp_node_1",
+    "agent_name": "nlp_query_analyzer",
+    "label": "NLP Analyzer",
+    "status": "success",
+    "input": { "message": "biggest planet in solar system" },
+    "output": {
+      "person": "NA",
+      "org": "NA",
+      "entities_raw": [],
+      "nlp_provider_used": "spacy_sm",
+      "analysis_source": "local"
+    }
+  }
+  ```
+- **Node-B (`ollama_node_1796672698986` — `ollama_node`), mapped `context = "{{ nodes.nlp_node_1.input.message }}"`:**
+  ```json
+  {
+    "node_id": "ollama_node_1796672698986",
+    "agent_name": "ollama_node",
+    "label": "Ollama Chat",
+    "status": "success",
+    "input": { "context": "biggest planet in solar system" },
+    "output": {
+      "answer": "Jupiter is the largest planet in our solar system.",
+      "usage": { "prompt_tokens": 65, "completion_tokens": 78, "total_tokens": 143 },
+      "model": "llama3.2",
+      "timestamp": "2026-12-07T19:46:24.492507Z",
+      "finish_reason": "stop"
+    }
+  }
+  ```
+- **Database Node (`mysql_node_1` — `generic_mysql_query_executor`):**
+  ```json
+  {
+    "node_id": "mysql_node_1",
+    "agent_name": "generic_mysql_query_executor",
+    "label": "Fetch Planet Info",
+    "status": "success",
+    "input": { "query_type": "select", "table_name": "planets" },
+    "output": { "rows": [{ "id": 5, "name": "Jupiter" }], "rowcount": 1 }
+  }
+  ```
+
+#### Workflow Execution API Response (`WorkflowExecutionResponse`)
+Returns a zero-duplication structured result containing `final_node_id` and the ordered `nodes` array:
+```json
+{
+  "status": "completed",
+  "workflow_id": "generatellmresponse_abe9cb44",
+  "trace_id": "c0bb4257-bfe4-423d-941f-e9d3e1b9a15e",
+  "latency_ms": 6672.63,
+  "result": {
+    "final_node_id": "ollama_node_1796672698986",
+    "nodes": [
+      {
+        "node_id": "trigger_1",
+        "agent_name": "api_webhook_agent",
+        "label": "Webhook Trigger",
+        "status": "success",
+        "input": { "question": "biggest planet in solar system" },
+        "output": { "question": "biggest planet in solar system" }
+      },
+      {
+        "node_id": "nlp_node_1",
+        "agent_name": "nlp_query_analyzer",
+        "label": "NLP Analyzer",
+        "status": "success",
+        "input": { "message": "biggest planet in solar system" },
+        "output": { "person": "NA", "nlp_provider_used": "spacy_sm", "analysis_source": "local" }
+      },
+      {
+        "node_id": "ollama_node_1796672698986",
+        "agent_name": "ollama_node",
+        "label": "Ollama Chat",
+        "status": "success",
+        "input": { "context": "biggest planet in solar system" },
+        "output": { "answer": "Jupiter is the largest planet in our solar system.", "model": "llama3.2" }
+      }
+    ]
+  },
+  "violations": [],
+  "error_message": null
+}
+```
+
+### 6.4 Workflow Builder UI Specification (Ancestor Tree Field Mapper)
+- Both the inline `{}` picker in `PropertiesPanel.tsx` and the full-screen `FieldMapperModal.tsx` (via `FieldMappingController.tsx`) traverse `edges` backwards from the selected node to collect **all upstream ancestor nodes** in topological order (not only the single immediate predecessor).
+- For every ancestor node, the UI renders a collapsible node section titled with the node's human display label (`data.label || data.name`) and node ID badge, containing:
+  - **Output**: all fields from that ancestor node's own `output_contract`; clicking inserts `{{ nodes.<node_id>.output.<field> }}`.
+  - **Input**: all fields from that ancestor node's own `input_contract`; clicking inserts `{{ nodes.<node_id>.input.<field> }}`.
+- Existing **Shared Workflow State** (`{{ state.<field> }}`) remains available alongside ancestor node groups.
+- All personas (`system_admin`, `admin`, `user` in read-only/design modes per RBAC) see consistent node-grouped contracts without inherited upstream field pollution.

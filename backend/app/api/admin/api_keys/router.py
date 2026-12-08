@@ -95,7 +95,7 @@ async def list_api_keys(
             "customer_id": str(key_obj.customer_id),
             "customer_name": cust_name,
             "customer_domain": cust_domain,
-            "user_id": str(key_obj.user_id),
+            "user_id": str(key_obj.user_id) if key_obj.user_id else None,
             "role_id": str(key_obj.role_id) if key_obj.role_id else None,
             "role_name": r_name,
             "role_type": r_type,
@@ -123,9 +123,20 @@ async def create_api_key(
 
     is_sysadmin = (current_user.role == "system_admin" or current_user.role_type == "system_admin")
 
+    # ==========================================================================
+    # BLOCK COMMENT: EXPLICIT TENANT OWNERSHIP & LEAST-PRIVILEGE ROLE BINDING
+    # Reference: EPIC-AUTH-001 / STORY-TENANT-KEY-OWNERSHIP-001
+    # Description:
+    #   1. `system_admin` must explicitly specify target `customer_id` (no silent
+    #      fallback to `system_admin`'s Default Customer).
+    #   2. Validates tenant exists and is active.
+    #   3. Hard-blocks assigning `system_admin` role to any tenant API key.
+    #   4. Defaults omitted `role_id` to `workflow_runner` system preset (never
+    #      inheriting `current_user.role_id`).
+    # ==========================================================================
     if is_sysadmin:
-        target_customer_id = payload.customer_id or current_user.customer_id
-        if not target_customer_id:
+        target_customer_id = payload.customer_id
+        if not target_customer_id or str(target_customer_id).strip() in ("", "all", "null", "undefined"):
             raise HTTPException(
                 status_code=400,
                 detail="Target customer_id is required to associate API key with a tenant",
@@ -140,7 +151,7 @@ async def create_api_key(
                 detail="Cannot generate API key for another tenant",
             )
 
-    # Validate that customer/tenant exists in DB
+    # Validate that customer/tenant exists and is active in DB
     cust_res = await db.execute(select(CustomerDB).where(CustomerDB.id == str(target_customer_id)))
     customer = cust_res.scalar_one_or_none()
     if not customer:
@@ -148,8 +159,13 @@ async def create_api_key(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Tenant '{target_customer_id}' not found",
         )
+    if customer.status and str(customer.status).lower() != "active":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot generate API key for inactive/suspended tenant '{customer.name}'",
+        )
 
-    # Validate role if provided, or resolve default role for tenant
+    # Validate role if provided, or resolve least-privilege workflow_runner preset for tenant
     assigned_role_id = payload.role_id
     assigned_role = None
     if assigned_role_id:
@@ -169,22 +185,32 @@ async def create_api_key(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Role '{assigned_role_id}' not found for tenant",
             )
+        if (assigned_role.role_type or "").lower() == "system_admin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot assign system_admin role to a tenant API key",
+            )
     else:
-        # Fallback to current user's role if same tenant
-        if current_user.role_id and (str(current_user.customer_id) == str(target_customer_id) or is_sysadmin):
-            role_res = await db.execute(select(RoleDB).where(RoleDB.id == str(current_user.role_id)))
-            assigned_role = role_res.scalar_one_or_none()
-            if assigned_role:
-                assigned_role_id = str(assigned_role.id)
-        if not assigned_role:
-            # Fallback to first available role in tenant or system preset
+        # Prefer dedicated least-privilege workflow_runner preset when available
+        runner_res = await db.execute(
+            select(RoleDB).where(
+                RoleDB.role_type == "workflow_runner",
+                or_(RoleDB.customer_id == str(target_customer_id), RoleDB.customer_id.is_(None)),
+            )
+        )
+        assigned_role = runner_res.scalars().first()
+        if assigned_role:
+            assigned_role_id = str(assigned_role.id)
+        else:
+            # Fallback to tenant custom role or non-sysadmin preset if workflow_runner not seeded
             role_res = await db.execute(
                 select(RoleDB).where(
+                    RoleDB.role_type != "system_admin",
                     or_(
                         RoleDB.customer_id == str(target_customer_id),
                         RoleDB.is_system_preset == True,
                         RoleDB.customer_id.is_(None),
-                    )
+                    ),
                 ).order_by(RoleDB.is_system_preset.asc())
             )
             assigned_role = role_res.scalars().first()
@@ -194,9 +220,16 @@ async def create_api_key(
     # Generate cryptographic token
     plaintext_key, key_prefix, key_hash = generate_api_key()
 
+    # user_id records creator for audit provenance only; customer_id is the owner
+    creator_audit_id = (
+        str(current_user.id)
+        if current_user.id and not str(current_user.id).startswith("apikey:")
+        else None
+    )
+
     new_key = APIKeyDB(
         customer_id=str(target_customer_id),
-        user_id=str(current_user.id),
+        user_id=creator_audit_id,
         role_id=assigned_role_id,
         name=payload.name.strip(),
         key_prefix=key_prefix,
@@ -219,7 +252,7 @@ async def create_api_key(
         tenant_id=target_customer_id,
         tenant_name=customer.name,
         role_id=new_key.role_id,
-        user_id=current_user.id,
+        created_by_user_id=creator_audit_id,
     )
 
     return APIKeyCreateResponse(
@@ -227,7 +260,7 @@ async def create_api_key(
         customer_id=str(new_key.customer_id),
         customer_name=customer.name,
         customer_domain=customer.domain,
-        user_id=str(new_key.user_id),
+        user_id=str(new_key.user_id) if new_key.user_id else None,
         role_id=str(new_key.role_id) if new_key.role_id else None,
         role_name=assigned_role.role_name if assigned_role else None,
         role_type=assigned_role.role_type if assigned_role else None,
@@ -280,6 +313,11 @@ async def update_api_key(
             role_target = role_res.scalar_one_or_none()
             if not role_target:
                 raise HTTPException(status_code=404, detail=f"Role '{payload.role_id}' not found for tenant")
+            if (role_target.role_type or "").lower() == "system_admin":
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Cannot assign system_admin role to a tenant API key",
+                )
             key_obj.role_id = str(payload.role_id)
         else:
             key_obj.role_id = None
@@ -316,7 +354,7 @@ async def update_api_key(
         customer_id=str(key_obj.customer_id),
         customer_name=customer.name if customer else None,
         customer_domain=customer.domain if customer else None,
-        user_id=str(key_obj.user_id),
+        user_id=str(key_obj.user_id) if key_obj.user_id else None,
         role_id=str(key_obj.role_id) if key_obj.role_id else None,
         role_name=role_name,
         role_type=role_type,

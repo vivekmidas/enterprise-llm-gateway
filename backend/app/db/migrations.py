@@ -286,8 +286,16 @@ MODULES_REGISTRY = [
         "actions": [
             {"action": "view", "is_route_guard": True, "label": "View Nodes Catalog", "description": "Browse available agent nodes", "api_path": "/nodes, /nodes/**, /categories, /categories/**, /api/nodes, /api/nodes/**, /api/admin/nodes, /api/admin/nodes/**", "http_methods": ["GET"]},
             {"action": "execute", "label": "Execute Standalone Node", "description": "Run isolated node executions", "api_path": "/nodes/*/execute, /nodes/*/test, /api/nodes/*/execute", "http_methods": ["POST"]},
-            {"action": "clone", "label": "Clone / Create Configured Node", "description": "Clone base nodes into tenant-scoped pre-configured node instances", "api_path": "/nodes/customer/clone, /api/nodes/customer/clone, /api/admin/nodes/customer/clone", "http_methods": ["POST"]},
-            {"action": "manage", "label": "Configure Node Registry", "description": "Enable and configure nodes", "api_path": "/nodes, /nodes/**, /nodes/customer/config/**, /nodes/customer/clone, /admin/customers/*/nodes/**, /api/nodes/**, /api/admin/nodes/**", "http_methods": ["GET", "POST", "PUT", "PATCH", "DELETE"]},
+            # =================================================================
+            # BLOCK COMMENT: DISABLED NODE CLONE PERMISSION (MANIFEST SOT)
+            # Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
+            # Description:
+            #     `admin:nodes:clone` permission removed; node schema/contract
+            #     creation and cloning from UI are disabled. `manage` is scoped
+            #     to configuring existing node property values & visibility toggles.
+            # =================================================================
+            # {"action": "clone", "label": "Clone / Create Configured Node", "description": "Clone base nodes into tenant-scoped pre-configured node instances", "api_path": "/nodes/customer/clone, /api/nodes/customer/clone, /api/admin/nodes/customer/clone", "http_methods": ["POST"]},
+            {"action": "manage", "label": "Configure Node Values", "description": "Enable nodes and set property values", "api_path": "/nodes/customer/config/**, /admin/customers/*/nodes/**, /api/nodes/customer/config/**, /api/admin/nodes/**", "http_methods": ["GET", "PUT", "PATCH"]},
         ],
     },
     {
@@ -453,7 +461,8 @@ ROLE_PRESETS = [
             "workflows:builder:manage",
             "admin:nodes:view",
             "admin:nodes:execute",
-            "admin:nodes:clone",
+            # Disabled: `admin:nodes:clone` removed (EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001)
+            # "admin:nodes:clone",
             "admin:nodes:manage",
             "admin:playground:view",
             "admin:playground:query",
@@ -495,9 +504,29 @@ ROLE_PRESETS = [
             "workflows:builder:manage",
             "admin:nodes:view",
             "admin:nodes:execute",
-            "admin:nodes:manage",
+            # Disabled: Workflow Designer cannot mutate admin node configs (EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001)
+            # "admin:nodes:manage",
             "admin:knowledge:view",
             "admin:profiles:view",
+        ],
+    },
+    # =========================================================================
+    # BLOCK COMMENT: LEAST-PRIVILEGE M2M WORKFLOW RUNNER ROLE PRESET
+    # Reference: EPIC-AUTH-001 / STORY-TENANT-KEY-OWNERSHIP-001
+    # Description:
+    #   Default role preset assigned to tenant API keys when no custom role_id
+    #   is specified. Grants workflow execution and trace polling within the
+    #   key's customer_id boundary without administrative or builder edit rights.
+    # =========================================================================
+    {
+        "role_type": "workflow_runner",
+        "role_name": "Workflow API Runner",
+        "description": "Least-privilege service role for tenant API keys to execute tenant workflows and read execution traces.",
+        "is_system_preset": True,
+        "permissions": [
+            "workflows:builder:execute",
+            "admin:workflows:execute",
+            "workflows:builder:view",
         ],
     },
 ]
@@ -1329,6 +1358,12 @@ def _refresh_api_keys_table(sync_conn):
             sync_conn.exec_driver_sql("ALTER TABLE api_keys ADD COLUMN rate_limit_rpm INT DEFAULT 60")
         except Exception:
             pass
+    # STORY-TENANT-KEY-OWNERSHIP-001: allow user_id (audit creator) to be NULL on MySQL
+    if "user_id" in columns and sync_conn.dialect.name == "mysql":
+        try:
+            sync_conn.exec_driver_sql("ALTER TABLE api_keys MODIFY COLUMN user_id VARCHAR(36) NULL")
+        except Exception:
+            pass
 
 
 async def run_schema_migrations(target_engine: Optional[AsyncEngine] = None) -> None:
@@ -1437,7 +1472,7 @@ async def seed_rbac(db: AsyncSession, force: bool = False) -> None:
             select(PermissionDB.id).where(
                 (PermissionDB.module == "legal")
                 | PermissionDB.submodule.in_(["user_management", "role_management", "customer_management", "tenant_settings", "catalog"])
-                | PermissionDB.id.in_(["kb:*:*", "workflow:*:*", "node:*:*"])
+                | PermissionDB.id.in_(["kb:*:*", "workflow:*:*", "node:*:*", "admin:nodes:clone"])
             )
         )
     ).scalars().all()

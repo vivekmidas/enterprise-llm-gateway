@@ -125,17 +125,11 @@ class DBExecutor(BaseNode, abc.ABC):
 
         self.logger.info("db_node_execution_started", trace_id=trace_id, node_name=self.name, db_type=self.db_type)
 
-        # 1. Parse payload if present in inp.data
+        # 1. Parse flat JSON payload directly from inp.data
         try:
-            payload = json.loads(inp.data) if inp.data else {}
+            data = json.loads(inp.data) if inp.data else {}
         except (json.JSONDecodeError, TypeError):
-            payload = {}
-
-        # Support both wrapped {"data": ...} and flat payload formats
-        if isinstance(payload, dict) and "data" in payload and isinstance(payload["data"], (dict, list)) and not payload.get("query_type"):
-            data = payload.get("data")
-        else:
-            data = payload
+            data = {}
 
         # Extract configuration and parameters
         config = inp.config or {}
@@ -199,10 +193,15 @@ class DBExecutor(BaseNode, abc.ABC):
                         error_code=500,
                     )
 
-            # 5. Format success response
+            # 5. Format success response directly as JSON matching output_contract (PRD-EXEC-001 / FE-9)
+            output_payload = (
+                {"rows": result, "rowcount": len(result)}
+                if isinstance(result, list) and self.output_contract
+                else result
+            )
             return NodeOutput(
                 trace_id=trace_id,
-                data=json.dumps(result, default=str),
+                data=self.set_output_data(inp, output_payload),
                 status="success",
                 metadata={
                     "query_type": query_type,

@@ -126,17 +126,31 @@ class WorkflowExecutor:
         is_user_invalid = not user_data
         is_user_inactive = bool(user_data and (user_data.get("status") is False or str(user_data.get("status")).lower() == "false"))
         
-        workflow_customer_id = self.customer_id or self.user_id
+        # ======================================================================
+        # BLOCK COMMENT: STRICT 1:1 TENANT WORKFLOW ISOLATION
+        # Reference: EPIC-AUTH-001 / STORY-TENANT-KEY-OWNERSHIP-001
+        # Description:
+        #   Validates workflow tenant ownership strictly via `self.customer_id`
+        #   against `user_data["customer_id"]` — never conflating `self.user_id`
+        #   (creator audit ID) with tenant ownership.
+        #   - Interactive `system_admin` (without API key) may execute across tenants.
+        #   - Tenant users and all M2M API keys require exact `customer_id` match;
+        #     API keys are also blocked if `self.customer_id` is None.
+        # ======================================================================
+        caller_role = str(user_data.get("role") or "").lower() if user_data else ""
+        caller_api_key_id = user_data.get("api_key_id") if user_data else None
+        is_caller_sysadmin = (caller_role == "system_admin") and not caller_api_key_id
         user_customer_id = user_data.get("customer_id") if user_data else None
-        user_id_val = user_data.get("user_id") if user_data else None
-        customer_mismatch = bool(
-            workflow_customer_id is not None
-            and user_data
-            and (
-                (self.customer_id is not None and str(user_customer_id) != str(self.customer_id))
-                or (self.customer_id is None and self.user_id is not None and str(user_customer_id) != str(self.user_id) and str(user_id_val) != str(self.user_id))
-            )
-        )
+
+        customer_mismatch = False
+        if user_data and not is_caller_sysadmin:
+            if self.customer_id is not None:
+                customer_mismatch = (
+                    user_customer_id is None
+                    or str(user_customer_id) != str(self.customer_id)
+                )
+            elif caller_api_key_id is not None:
+                customer_mismatch = True
 
         if is_unrunnable or is_user_invalid or is_user_inactive or customer_mismatch:
             if is_unrunnable:
@@ -152,9 +166,9 @@ class WorkflowExecutor:
                 error_msg = "Workflow execution halted: User status is False."
                 final_resp = "User status is False."
             else:
-                log.error("workflow_execution_halted_customer_id_mismatch", agent_id=self.agent_id, user_customer_id=user_customer_id, workflow_customer_id=workflow_customer_id)
-                error_msg = f"Workflow execution halted: customer_id '{user_customer_id}' does not match workflow user_id '{workflow_customer_id}'."
-                final_resp = "customer_id does not match workflow user_id."
+                log.error("workflow_execution_halted_customer_id_mismatch", agent_id=self.agent_id, user_customer_id=user_customer_id, workflow_customer_id=self.customer_id)
+                error_msg = f"Workflow execution halted: caller customer_id '{user_customer_id}' does not match workflow customer_id '{self.customer_id}'."
+                final_resp = "customer_id does not match workflow tenant."
 
             result_dict["error_message"] = error_msg
             result_dict["final_response"] = final_resp
@@ -275,7 +289,7 @@ class WorkflowExecutor:
             "start_time": start_time,
             "start_time_iso": to_iso_utc(start_time),  # DESIGN CHANGE: epoch + ISO-8601 timing
             "latency_ms": 0.0,
-            # Per-node records (data + metadata) live in agents_executed; shared variables in context["state"]
+            # Per-node records (input, output, metadata) live in agents_executed; shared variables in context["state"]
             "context": context or {},
             "agents_executed": []
         }
@@ -339,6 +353,12 @@ class WorkflowExecutor:
             result_dict["status"] = "failure"
 
         result_dict["final_response"] = result_dict.get("llm_response") or result_dict.get("content", input_content)
+        executed_records = result_dict.get("agents_executed") or []
+        result_dict["final_node_id"] = (
+            executed_records[-1].get("node_id")
+            if executed_records and isinstance(executed_records[-1], dict)
+            else None
+        )
         result_dict["trace_id"] = trace_id
         result_dict["workflow_id"] = self.agent_id
         result_dict["workflow_name"] = self.agent_config.get("name") if self.agent_config else None

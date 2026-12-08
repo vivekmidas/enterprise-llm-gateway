@@ -2,8 +2,8 @@
     "name": "gemini_node",
     "label": "Gemini Chat",
     "node_type": "NODE",
-    "description": "Executes chat completions on Google Gemini developer API.",
-    "version": "1.1.0",
+    "description": "Executes chat completions on Google Gemini API using a compulsory LLM profile, admin-locked system prompt, and mapped context.",
+    "version": "2.1.0",
     "category": "voice",
     "group": "LLM",
     "icon": "bot",
@@ -12,90 +12,42 @@
     "sub_label": "Google Cloud",
     "file_name": "gemini_node.py",
     "class_name": "GeminiNode",
-    "user_properties": [
+    "user_properties": [],
+    "system_properties": [
         {
-            "key": "profile_name",
+            "key": "llm_profile_id",
             "type": "source",
             "label": "LLM Profile",
-            "source": "/api/llm-profiles",
-            "description": "Select tenant-configured LLM profile for Gemini base URL, model, and authentication settings."
+            "source": "/api/llm-profiles?type=generation",
+            "default": "",
+            "required": true,
+            "tenant_editable": true,
+            "description": "Compulsory LLM Profile binding this node to an approved Gemini server, model, and generation parameters (temperature, max_tokens, top_p, top_k, context_length)."
         },
         {
             "key": "system_prompt",
             "type": "textarea",
-            "label": "System Prompt",
-            "default": "You are a helpful assistant.",
-            "description": "System instructions for the LLM. Supports {{ data.<field> }} variables."
+            "label": "System Prompt (Node Role)",
+            "default": "",
+            "required": true,
+            "secret_to_non_admin": true,
+            "description": "Compulsory. Define what the role and boundaries of this LLM node are. Locked to System Admin and hidden from workflow users."
         },
         {
             "key": "user_prompt",
             "type": "textarea",
-            "label": "User Prompt Template",
+            "label": "User Prompt",
             "default": "",
-            "description": "Optional template wrapping the incoming prompt. Variables: {{ prompt }}, {{ context }}, {{ data.<field> }}. Leave empty to send the prompt as-is."
-        },
-        {
-            "key": "temperature",
-            "type": "number",
-            "label": "Temperature",
-            "default": 0.7,
-            "description": "Sampling temperature (0.0 to 1.0)."
-        },
-        {
-            "key": "max_tokens",
-            "type": "number",
-            "label": "Max Tokens",
-            "default": 1024,
-            "description": "Maximum completion tokens to generate."
-        }
-    ],
-    "system_properties": [
-        {
-            "key": "base_url",
-            "type": "string",
-            "label": "Fallback Base URL",
-            "default": "https://generativelanguage.googleapis.com",
-            "description": "Fallback base URL when no profile is configured."
-        },
-        {
-            "key": "default_model",
-            "type": "string",
-            "label": "Default Model",
-            "default": "gemini-1.5-flash",
-            "description": "Fallback model name when not specified in profile or node."
-        },
-        {
-            "key": "api_key",
-            "type": "password",
-            "label": "API Key",
-            "default": "",
-            "description": "Google AI Studio API key used when no profile is configured."
-        },
-        {
-            "key": "timeout_seconds",
-            "type": "number",
-            "label": "Timeout (seconds)",
-            "default": 60,
-            "description": "HTTP request timeout limit."
-        },
-        {
-            "key": "max_retries",
-            "type": "number",
-            "label": "Max Retries",
-            "default": 3,
-            "description": "Number of retry attempts on request failure."
+            "required": true,
+            "description": "Compulsory task prompt configured by System Admin. Locked from Workflow Designers to prevent prompt tampering. Supports {{ context }} placeholder."
         }
     ],
     "input_contract": {
         "type": "object",
         "properties": {
-            "prompt": {
-                "type": "string",
-                "description": "User message sent to the LLM. Wrapped by user_prompt template when configured."
-            },
             "context": {
-                "type": "string",
-                "description": "Optional context string from upstream knowledge retrieval. Available as {{ context }} in user_prompt."
+                "type": "json",
+                "description": "Compulsory upstream data (string, JSON object, or JSON array) mapped from incoming contract fields and sent to the LLM."
             },
             "history": {
                 "type": "array",
@@ -104,38 +56,26 @@
                     "properties": {
                         "role": {
                             "type": "string",
-                            "enum": [
-                                "system",
-                                "user",
-                                "assistant"
-                            ]
+                            "enum": ["system", "user", "assistant"]
                         },
                         "content": {
                             "type": "string"
                         }
                     },
-                    "required": [
-                        "role",
-                        "content"
-                    ]
+                    "required": ["role", "content"]
                 },
                 "description": "Optional conversation history list."
             }
         },
-        "required": [
-            "prompt"
-        ]
+        "required": ["context"],
+        "additionalProperties": true
     },
     "output_contract": {
         "type": "object",
         "properties": {
-            "prompt": {
-                "type": "string",
-                "description": "Final user prompt sent to the LLM (after template resolution)."
-            },
             "answer": {
                 "type": "string",
-                "description": "Cleaned response string returned by the LLM."
+                "description": "Response text generated by the Gemini model."
             },
             "usage": {
                 "type": "object",
@@ -153,10 +93,21 @@
                         "default": 0
                     }
                 }
+            },
+            "model": {
+                "type": "string",
+                "description": "Resolved Gemini model name used for generation."
+            },
+            "timestamp": {
+                "type": "string",
+                "format": "date-time",
+                "description": "ISO-8601 UTC timestamp when the response was generated."
+            },
+            "finish_reason": {
+                "type": "string",
+                "description": "Generation completion reason (e.g., stop, length)."
             }
         },
-        "required": [
-            "answer"
-        ]
+        "required": ["answer"]
     }
 }

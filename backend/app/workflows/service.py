@@ -189,6 +189,80 @@ async def get_compiled_workflow(workflow_id: str, version: Optional[str] = None,
     return wf_data["compiled_graph"]
 
 
+class _SafeAttrDict(dict):
+    """
+    Dot-accessible dict for condition expressions (PRD-EXEC-001 / FE-9).
+    Missing keys resolve to None so skipped conditional branch checks remain safe.
+    """
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        val = self.get(name)
+        return _SafeAttrDict(val) if isinstance(val, dict) else val
+
+    def __getitem__(self, key: Any) -> Any:
+        val = self.get(key)
+        return _SafeAttrDict(val) if isinstance(val, dict) else val
+
+
+class _SafeNodesMap(dict):
+    """
+    Read-only per-node I/O map for condition expressions.
+    Missing node IDs (e.g. skipped conditional branches) return an empty
+    {input: {}, output: {}} structure so chained field lookups
+    resolve to None instead of raising AttributeError.
+    """
+    @staticmethod
+    def _empty_entry() -> _SafeAttrDict:
+        return _SafeAttrDict({"input": {}, "output": {}})
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if name not in self:
+            return self._empty_entry()
+        val = self[name]
+        return _SafeAttrDict(val) if isinstance(val, dict) else val
+
+    def __getitem__(self, key: Any) -> Any:
+        if key not in self:
+            return self._empty_entry()
+        val = super().__getitem__(key)
+        return _SafeAttrDict(val) if isinstance(val, dict) else val
+
+
+def _build_nodes_io_map(state: Any) -> Dict[str, Dict[str, Any]]:
+    """
+    Builds a read-only per-node I/O map keyed by node_id from state.agents_executed
+    (PRD-EXEC-001 / FE-9). Latest execution record per node_id wins.
+
+    Structure per entry:
+        {
+            "node_id": "...",
+            "agent_name": "...",
+            "label": "...",
+            "status": "...",
+            "input": { ... },
+            "output": { ... },
+        }
+    """
+    nodes_map: Dict[str, Dict[str, Any]] = {}
+    for record in (getattr(state, "agents_executed", None) or []):
+        if not isinstance(record, dict) or not record.get("node_id"):
+            continue
+        nid = str(record["node_id"])
+        rec_meta = record.get("metadata") or {}
+        nodes_map[nid] = {
+            "node_id": nid,
+            "agent_name": record.get("agent_name"),
+            "label": record.get("label") or rec_meta.get("label") or record.get("agent_name"),
+            "status": record.get("status") or rec_meta.get("status") or "success",
+            "input": record.get("input"),
+            "output": record.get("output"),
+        }
+    return nodes_map
+
+
 def _get_node_metadata(state: Any, node_id: Optional[str]) -> Dict[str, Any]:
     """
     Returns the metadata of the LATEST execution record of node_id or {}.
@@ -217,19 +291,14 @@ def evaluate_condition_expression(expression: str, state: Any, source_node_id: O
     variables = {}
     output_dict = {}
 
-    # 1. Parse node output content (which is state.content)
+    # 1. Parse node output content directly (flat JSON, no "data" envelope)
     if state.content:
         try:
-            # Try to load as JSON
             parsed = json.loads(state.content)
             if isinstance(parsed, dict):
                 output_dict.update(parsed)
-                # If it's wrapped in a "data" envelope, also expose that
-                if "data" in parsed and isinstance(parsed["data"], dict):
-                    output_dict.update(parsed["data"])
         except Exception:
-            # If not JSON, treat it as a string under data
-            output_dict["data"] = state.content
+            output_dict["value"] = state.content
 
     # 2. Expose the "output" variable directly as a dictionary
     variables["output"] = output_dict
@@ -244,6 +313,8 @@ def evaluate_condition_expression(expression: str, state: Any, source_node_id: O
         variables.update(state.metadata)
     # Source node's own metadata (e.g. sentiment, score, condition_result)
     variables.update(_get_node_metadata(state, source_node_id))
+    # PRD-EXEC-001 / FE-9: expose per-node isolated I/O as `nodes.<node_id>.output.<field>`
+    variables["nodes"] = _SafeNodesMap(_build_nodes_io_map(state))
 
     # 5. Evaluate the expression safely
     try:
@@ -404,7 +475,13 @@ def clear_execution_cache(trace_id: str):
     _db_cache.pop(trace_id, None)
 
 
-def create_node_execution_wrapper(agent: Any, node_config: Dict[str, Any], node_id: str, agent_config: Dict[str, Any]):
+def create_node_execution_wrapper(
+    agent: Any,
+    node_config: Dict[str, Any],
+    node_id: str,
+    agent_config: Dict[str, Any],
+    node_label: Optional[str] = None,
+):
     """
     Standardized node execution wrapper.
     """
@@ -459,9 +536,19 @@ def create_node_execution_wrapper(agent: Any, node_config: Dict[str, Any], node_
 
                 # ==============================================================================
                 # PROPERTIES RESOLUTION ORDER: WORKFLOW_NODE_PROPERTIES > NODE_PROPERTIES > SYSTEM_LEVEL_PROPERTIES
+                # EPIC-NLP-001 / STORY-NLP-SPACY-003: For nlp_query_analyzer, customer_nodes
+                # only gates `is_enabled`; NLP configs resolve strictly from workflow_node_properties.
                 # ==============================================================================
                 effective_config = dict(node_config or {})
-                if cust_node and cust_node.properties:
+                # EPIC-LLM-001: Protect locked system_properties from CustomerNodeDB overrides as well,
+                # allowing only user_properties and explicitly `tenant_editable` system keys (e.g. llm_profile_id).
+                from app.nodes.properties import get_tenant_editable_system_keys
+                raw_node_def = agent.get_node_definition() if hasattr(agent, "get_node_definition") else {}
+                tenant_editable_sys_keys = get_tenant_editable_system_keys(raw_node_def.get("system_properties"))
+                sys_only_keys = set((getattr(agent, "system_properties", None) or {}).keys()) - set((getattr(agent, "user_properties", None) or {}).keys())
+                locked_sys_keys = sys_only_keys - tenant_editable_sys_keys
+
+                if cust_node and cust_node.properties and agent_name != "nlp_query_analyzer":
                     cust_props = cust_node.properties
                     if isinstance(cust_props, str):
                         try:
@@ -469,7 +556,11 @@ def create_node_execution_wrapper(agent: Any, node_config: Dict[str, Any], node_
                         except Exception:
                             cust_props = {}
                     if isinstance(cust_props, dict):
-                        effective_config.update(cust_props)
+                        safe_cust_props = {
+                            k: v for k, v in cust_props.items()
+                            if k not in locked_sys_keys and v != "••••••••"
+                        }
+                        effective_config.update(safe_cust_props)
 
                 if wf_node_prop and wf_node_prop.properties:
                     wf_props = wf_node_prop.properties
@@ -479,54 +570,84 @@ def create_node_execution_wrapper(agent: Any, node_config: Dict[str, Any], node_
                         except Exception:
                             wf_props = {}
                     if isinstance(wf_props, dict):
-                        effective_config.update(wf_props)
+                        # ======================================================
+                        # BLOCK COMMENT: PROTECT SYSTEM-ONLY PROPERTIES AT RUNTIME
+                        # Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
+                        # Description:
+                        #     Prevents workflow instance overrides from mutating
+                        #     system_properties keys not declared in user_properties.
+                        # ======================================================
+                        sys_only_keys = set((getattr(agent, "system_properties", None) or {}).keys()) - set((getattr(agent, "user_properties", None) or {}).keys())
+                        safe_wf_props = {
+                            k: v for k, v in wf_props.items()
+                            if k not in sys_only_keys and v != "••••••••"
+                        }
+                        effective_config.update(safe_wf_props)
                 # ==============================================================================
 
+                # ==============================================================================
+                # BLOCK COMMENT: DISABLED CUSTOMER CONTRACT OVERRIDE AT EXECUTION (MANIFEST SOT)
+                # Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
+                # Description:
+                #     Node contracts (`input_contract`, `output_contract`) are locked to
+                #     manifest.json / NodeDB. CustomerNodeDB contract overrides are disabled.
+                # ==============================================================================
+                from app.nodes.contracts import (
+                    build_node_output_contract,
+                    contract_from_expected_output,
+                )
+
                 input_schema = getattr(agent, "input_contract", {})
-                if cust_node and cust_node.input_contract is not None:
-                    input_schema = cust_node.input_contract
-                # Disabled: read node level contracts dynamically at instance execution
-                # if wf_node_prop and wf_node_prop.input_contract is not None:
-                #     input_schema = wf_node_prop.input_contract
+                trigger_node = str(getattr(agent, "node_type", "") or "").strip().upper() == "TRIGGER"
+                if wf_node_prop and trigger_node and wf_node_prop.input_contract is not None:
+                    input_schema = wf_node_prop.input_contract
+                # Enforce strict top-level schema validation when trigger enables strict_schema.
+                if trigger_node and effective_config.get("strict_schema") and isinstance(input_schema, dict) and input_schema:
+                    input_schema = {**input_schema, "additionalProperties": False, "additional_fields": False}
 
-                output_schema = getattr(agent, "output_contract", {})
-                if cust_node and cust_node.output_contract is not None:
-                    output_schema = cust_node.output_contract
-                # Disabled: read node level contracts dynamically at instance execution
-                # if wf_node_prop and wf_node_prop.output_contract is not None:
-                #     output_schema = wf_node_prop.output_contract
+                # ==================================================================
+                # BLOCK COMMENT: ISOLATED NODE OUTPUT SCHEMA RESOLUTION
+                # Reference: PRD-EXEC-001 / FE-9
+                # Description:
+                #     Builds THIS node's own `output_schema` strictly from its base
+                #     or dynamic (`expected_output`) contract plus saved `stateable`/
+                #     `required` overlays — never merging upstream node contracts.
+                # ==================================================================
 
-                from app.nodes.contracts import contract_from_expected_output
+                saved_out_contract = wf_node_prop.output_contract if wf_node_prop else None
+                base_output_schema: Optional[dict] = getattr(agent, "output_contract", {})
                 node_expected_output = effective_config.get("expected_output")
                 dynamic_output_contract = contract_from_expected_output(node_expected_output)
                 if dynamic_output_contract is not None:
-                    output_schema = dynamic_output_contract
+                    base_output_schema = None
 
-                # Normalize node input envelope. Shared context (user_data, caller_domain, ...)
-                # is NOT injected here; nodes read it via NodeInput.context. Keeps telemetry
-                # limited to node-specific data.
-                node_data = state.masked_content or state.content
-                try:
-                    if node_data:
-                        parsed_data = json.loads(node_data)
-                        if isinstance(parsed_data, dict):
-                            actual_val = parsed_data.get("data") if "data" in parsed_data else parsed_data
-                            if isinstance(actual_val, dict):
-                                node_data = json.dumps(actual_val)
-                            else:
-                                node_data = json.dumps({"data": actual_val})
-                        else:
-                            node_data = json.dumps({"data": parsed_data})
-                    else:
-                        node_data = json.dumps({"data": None})
-                except Exception:
-                    node_data = json.dumps({"data": node_data})
+                output_schema = build_node_output_contract(
+                    base_output_contract=base_output_schema,
+                    dynamic_output_contract=dynamic_output_contract,
+                    saved_output_contract=saved_out_contract,
+                    preserve_saved_custom_rules=trigger_node,
+                )
+
+                # Pass incoming payload directly without wrapping in a "data" envelope (PRD-EXEC-001 / FE-9)
+                node_data = state.masked_content or state.content or "{}"
+
+                # Pass a shallow copy of state.context with the read-only `nodes` I/O map
+                # derived from state.agents_executed (avoids duplicating node I/O in state.context).
+                run_context = dict(state.context or {})
+                run_context["nodes"] = _build_nodes_io_map(state)
+
+                resolved_label = (
+                    (wf_node_prop.label if wf_node_prop and wf_node_prop.label else None)
+                    or node_label
+                    or getattr(agent, "label", None)
+                    or agent_name
+                )
 
                 agent_input = NodeInput(
                     trace_id=state.trace_id,
                     data=node_data,
                     config=effective_config,
-                    context=state.context,
+                    context=run_context,
                     metadata=state.metadata,
                     input_schema=input_schema,
                     output_schema=output_schema
@@ -584,14 +705,14 @@ def create_node_execution_wrapper(agent: Any, node_config: Dict[str, Any], node_
                     updates["violations"].append(f"node_failure:{node_id}")
                     logger.error("agent_execution_failed", agent=agent_name, error_message=result.error_message, node_id=node_id, violations=result.violations, trace_id=state.trace_id)
                
-                # Append this node's execution record
+                # Append this node's isolated execution record with direct input & output JSON fields (PRD-EXEC-001 / FE-9)
                 updates["agents_executed"] = [{
                     "node_id": node_id,
                     "agent_name": agent_name,
-                    "data": {
-                        "input_data": node_input_data,
-                        "output_data": node_output_data,
-                    },
+                    "label": resolved_label,
+                    "status": result.status,
+                    "input": node_input_data,
+                    "output": node_output_data,
                     "metadata": node_metadata,
                 }]
 
@@ -609,7 +730,7 @@ def create_node_execution_wrapper(agent: Any, node_config: Dict[str, Any], node_
                 logger.error("agent_execution_failed", agent=agent_name, node_id=node_id, error=str(e), trace_id=state.trace_id)
                 
                 # DESIGN CHANGE (shared state refactor): exception record appended to
-                # agents_executed (replaces context["nodes"][node_id]).
+                # agents_executed with direct input & output JSON fields.
                 return {
                     "status": "failure",
                     "error_message": str(e),
@@ -618,7 +739,10 @@ def create_node_execution_wrapper(agent: Any, node_config: Dict[str, Any], node_
                     "agents_executed": [{
                         "node_id": node_id,
                         "agent_name": agent_name,
-                        "data": {"input_data": None, "output_data": None},
+                        "label": node_label or getattr(agent, "label", None) or agent_name,
+                        "status": "exception",
+                        "input": None,
+                        "output": None,
                         "metadata": {
                             "agent_name": agent_name,
                             "status": "exception",
@@ -696,8 +820,15 @@ def build_workflow_graph(agent_config: Dict[str, Any]) -> Any:
             agent = PassthroughNode(name=agent_name or "passthrough")
 
         node_config = node_props or {}
+        canvas_label = node_data.get("label") or node.get("label")
 
-        node_wrapper = create_node_execution_wrapper(agent, node_config, node_id=agent_node_id, agent_config=agent_config)
+        node_wrapper = create_node_execution_wrapper(
+            agent,
+            node_config,
+            node_id=agent_node_id,
+            agent_config=agent_config,
+            node_label=canvas_label,
+        )
         logger.info("building_workflow_graph:adding_node_to_graph", agent_node_id=agent_node_id, agent_name=agent_name, tenant_id=agent_config.get("customer_id"),version=agent_config.get("version"),workflow_id=agent_config.get("id"))
     
         graph.add_node(

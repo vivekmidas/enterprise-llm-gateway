@@ -117,6 +117,7 @@ Below is the visual layout design for the interactive **JSON Payload Selector Mo
 2. **Dynamic Selection**: Checking a parent object automatically select/deselects children (with manual overrides allowed).
 3. **Type Badges**: Pill-shaped badges with custom tailwind gradients (e.g. `bg-purple-50 text-purple-600` for objects/arrays, `bg-blue-50 text-blue-600` for simple strings, and `bg-emerald-50 text-emerald-600` for file types).
 4. **Validation Preview**: A live JSON preview pane that updates in real-time as checkboxes are clicked, displaying the actual JSON schema output.
+5. **Direct Flat JSON Payloads (`PRD-EXEC-001 / FE-9`)**: Requests, contracts, and node I/O carry the main JSON object directly (e.g. `{"query": "i need help with my tickets"}`) with no outer `"data"` wrapper envelope. Downstream mappers display only the contract fields under `Output` and `Input` and emit `{{ nodes.<node_id>.output.<field> }}` / `{{ nodes.<node_id>.input.<field> }}`.
 
 ---
 
@@ -169,7 +170,7 @@ When a Workflow Designer selects a node on the canvas:
    - Every field in the node's `input_contract` is rendered directly in the sidebar under **Input Parameters (`input_contract`)** (and in the full-screen `FieldMapperModal`).
    - Each field supports two modes via a **[Fixed | Map `{}`]** toggle:
      - **Fixed Value Mode**: The user enters a static constant directly in the typed input control (a `<select>` dropdown when `allowed_values` is defined, a boolean toggle, number input, SQL/multiline textarea, JSON input, or text input—e.g. `query_type = "select"`, `table_name = "users"`).
-     - **Map `{}` Mode (Upstream `output_contract` / `state` Picker)**: The user clicks `{}` to open the **Source Fields Popover**, populated by the connected upstream node's `output_contract` fields and shared workflow `state` variables. Selecting a source field inserts a Jinja2 expression (e.g., `{{ user_id }}` or `{{ state.tenant_id }}`).
+     - **Map `{}` Mode (Ancestor Nodes & `state` Picker — `PRD-EXEC-001 / FE-9`)**: The user clicks `{}` to open the **Source Fields Popover** (or opens the full-screen `FieldMapperModal`), populated with the **entire upstream ancestor tree** grouped by node display label. Each ancestor node exposes both its `Output` (`output_contract`) and `Input` (`input_contract`) fields, inserting node-scoped Jinja2 expressions (`{{ nodes.<node_id>.output.<field> }}` or `{{ nodes.<node_id>.input.<field> }}`), alongside shared workflow `state` variables (`{{ state.<field> }}`).
 2. **Persistence**:
    - Both Fixed values and `{{ ... }}` mapped expressions are persisted in the workflow node's `properties.mapping_template` dictionary via `PUT /workflows/{workflow_id}/nodes/{agent_node_id}/properties`.
 
@@ -178,8 +179,153 @@ When a Workflow Designer selects a node on the canvas:
 During execution of a node:
 
 1. The backend loads the node's properties, including `mapping_template` (a JSON dictionary/string defining Fixed values and Jinja mappings for `input_contract` fields).
-2. The backend constructs a `render_context` dictionary containing upstream `input_data` keys (both at top-level and under `input_data`/`data`), shared `state`, `context`, and `metadata`.
+2. The backend constructs a `render_context` dictionary containing:
+   - `nodes`: read-only per-node I/O map derived from `state.agents_executed` (`nodes.<node_id>.input.<field>`, `nodes.<node_id>.output.<field>`; unexecuted conditional branch lookups resolve to `None`/configured default).
+   - Immediate upstream payload keys at top-level (for shorthand `{{ <field> }}`).
+   - Shared `state`, `context`, and `metadata`.
 3. The backend resolves `mapping_template`:
    - Static/fixed values remain intact.
    - String values containing `{{ ... }}` are compiled and rendered using `Jinja2` against `render_context`.
-4. When `input_data` is a dictionary and `resolved_mapping` is a dictionary, the backend merges `{ **input_data, **resolved_mapping }` (and applies any `input_contract` rule `default` values for missing keys) so unmapped upstream fields pass through while configured Fixed and Mapped `input_contract` values take precedence before `validate_input()` and `execute()` run.
+4. The resolved input payload is serialized directly as flat JSON (applying any `input_contract` rule `default` values for missing/null keys) before `validate_input_contract()` and `execute()` run. On output, `BaseNode.set_output_data()` serializes only the node's own output directly as JSON without wrapping in `{"data": ...}` or merging upstream fields.
+
+---
+
+## 6. Generic Trigger Payload Contracts & API Webhook Metadata (`STORY-TRIGGER-CONTRACT-001`)
+
+**Status:** Approved for Implementation Planning  
+**Applies To:** All `TRIGGER` nodes (`node_type == "TRIGGER"`), with primary reference implementation on `api_webhook_agent`.  
+**Deferred / Out-of-Scope:** Admin Node Copy/Clone presets (`POST /customer/clone`) remain parked under `EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001` and will be addressed separately if reusable tenant-level presets are needed later.
+
+### 6.1 Problem Statement & Design Principle
+
+Unlike standard processing nodes (`NODE`) whose input/output schemas are fixed in `manifest.json`, external trigger nodes—especially `api_webhook_agent`—receive arbitrary workflow-specific JSON payloads from external systems. Hardcoding `"input_contract": {"message": "string"}` forces every external integration into a single `message` field and hides HTTP request context (`client_ip`, `method`, `url`, `query_params`, `auth_verified`, etc.) from downstream `{}` field mappers.
+
+To keep `manifest.json` as the single Source of Truth while supporting arbitrary per-workflow trigger payloads:
+
+1. **Trigger-Only Gating (`node_type == "TRIGGER"`)**: Instance-level contract editing is gated strictly on `node_type == "TRIGGER"` across frontend and backend (replacing legacy `"webhook" in agent_name.lower()` checks). All non-trigger `NODE` types remain strictly read-only on both UI and backend write paths.
+2. **Per-Workflow Isolation (`workflow_node_properties`)**: Custom trigger contracts are persisted exclusively in `workflow_node_properties` (`WorkflowNodePropertyDB.input_contract` and `WorkflowNodePropertyDB.output_contract`) keyed by `(workflow_id, agent_node_id)`. Global catalog `nodes` (`NodeDB`) and `customer_nodes` (`CustomerNodeDB`) are never mutated by canvas edits.
+3. **Baseline + Custom Output Merge**: `build_node_output_contract()` merges the trigger's manifest baseline `output_contract` (`request.*` metadata) with the workflow instance's saved custom payload rules (`preserve_saved_custom_rules=is_trigger_node`), ensuring baseline metadata is never lost while user-defined payload fields stay visible to all downstream nodes.
+
+---
+
+### 6.2 `api_webhook_agent` Manifest Specification (`manifest.json`)
+
+#### A. `user_properties`
+| Key | Type | Default | Required | Description |
+| --- | --- | --- | --- | --- |
+| `base_path` | `string` | `""` | Yes | Custom route slug mounted under `/webhooks/run/{base_path}`. |
+| `allowed_methods` | `choice` (multi) | `["POST"]` | No | Permitted HTTP methods (`POST`, `PUT`, `PATCH`, `GET`). Unsupported methods return `405 Method Not Allowed`. `GET` maps masked query params as payload. |
+| `auth_mode` | `choice` | `"gateway_only"` | No | Header authentication mode: `gateway_only` (Gateway `X-API-Key` or `Authorization: Bearer <JWT>` validated via `dynamic_api_guard`) or `custom_header` (Gateway auth plus dedicated webhook header `<auth_header_name>: <token>`). |
+| `auth_header_name` | `string` | `"X-Webhook-Secret"` | No | Non-conflicting HTTP header name checked when `auth_mode == "custom_header"` (must not be `Authorization`, which is reserved for Gateway JWT / `gw_live_` API key). |
+| `auth_token` | `password` | `""` | No | Expected shared secret for `custom_header` mode, stored in `workflow_node_properties`. Masked as `"••••••••"` on read for non-admin roles and never overwritten by mask placeholders. |
+| `strict_schema` | `boolean` | `false` | No | When `true`, rejects undeclared top-level keys (`additionalProperties: false`) during `validate_input_contract()`. |
+
+#### B. `input_contract` (Manifest Default)
+- Defaults to `{}` (open JSON object) rather than hardcoded `{"message": "string"}`.
+- Once a user defines fields via **Define from JSON** in `PropertiesPanel`, `WorkflowNodePropertyDB.input_contract` enforces incoming payload validation (400 on violation) at runtime.
+
+#### C. `output_contract` (Manifest Baseline — Nested under `request`)
+Nesting HTTP metadata under `request` prevents collisions if an external webhook body contains top-level keys such as `url`, `method`, or `request_id`. User-defined payload fields sit flat at the top level alongside `request`.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "request": {
+      "type": "object",
+      "description": "Sanitized inbound HTTP request metadata (never contains raw credentials or tokens).",
+      "properties": {
+        "client_ip": { "type": "string", "description": "Socket peer IP address of the caller." },
+        "forwarded_ip": { "type": "string", "nullable": true, "description": "First hop from X-Forwarded-For proxy header, if present." },
+        "method": { "type": "string", "description": "Inbound HTTP method (POST, PUT, PATCH, GET)." },
+        "url": { "type": "string", "description": "Sanitized request path and masked query string (never includes unmasked secret query values)." },
+        "webhook_path": { "type": "string", "description": "Matched webhook base_path slug." },
+        "query_params": { "type": "object", "description": "Sanitized query parameters with sensitive keys masked." },
+        "request_id": { "type": "string", "description": "Correlation / request identifier." },
+        "received_at": { "type": "string", "format": "datetime", "description": "ISO-8601 UTC timestamp when the webhook was received." },
+        "auth_scheme": { "type": "string", "description": "Detected authentication scheme (bearer, api_key, custom_header, none)." },
+        "auth_verified": { "type": "boolean", "description": "Whether header authentication succeeded (execution halts with 401 on false)." }
+      },
+      "required": ["method", "url", "webhook_path", "request_id", "received_at", "auth_verified"]
+    }
+  },
+  "required": ["request"],
+  "additionalProperties": true
+}
+```
+
+---
+
+### 6.3 Authentication & Token Isolation Rules
+
+- **Two-Layer Header-Only Authentication**:
+  - **Layer 1 (Gateway Auth — always enforced)**: `/webhooks/run/{webhook_path}` runs `Depends(dynamic_api_guard)` (`get_current_user`), verifying `X-API-Key: gw_live_...` against the `api_keys` table or `Authorization: Bearer <JWT>` against the JWT signing key / `users` table, plus tenant ownership and `allowed_workflow_ids`.
+  - **Layer 2 (Optional Node-Level `custom_header`)**: When `auth_mode == "custom_header"` and `auth_token` is configured on the node instance, `WebhookAgent.validate_request()` verifies the configured non-conflicting header (default `X-Webhook-Secret`, never `Authorization`) against `workflow_node_properties.properties["auth_token"]` using constant-time `hmac.compare_digest`.
+- **Fail-Closed Execution**: If either layer fails (`auth_verified == false`), `/webhooks/run/{webhook_path}` immediately returns `401 Unauthorized` (or `403 Forbidden`) and halts before invoking `execute_dynamic_agent()`.
+- **Zero Token Propagation**: Raw token values from headers or `auth_token` node properties are never placed into `NodeOutput.data`, `output_contract`, `context["request"]`, or `state`. Downstream nodes receive only `request.auth_verified: true` and `request.auth_scheme`.
+- **Sanitized URL**: `request.url` is assembled from `request.url.path` plus the already-masked `query_params` from `extract_request_info()` (`request_utils._mask_query_params`), never raw `str(request.url)`.
+
+---
+
+### 6.4 Persona Matrix & Responsive Canvas UX (`PropertiesPanel.tsx`)
+
+| Persona | `TRIGGER` Contract Editing (`Define from JSON`) | `TRIGGER` `required` / `stateable` Toggles | Non-Trigger `NODE` Contracts | `auth_token` Property Visibility |
+| --- | --- | --- | --- | --- |
+| **System Admin** (`system_admin`) | Allowed (reads & writes `workflow_node_properties`) | Allowed | Read-only (Manifest SOT) | Visible / Editable |
+| **Tenant Admin** (`admin`) | Allowed (within tenant workflows) | Allowed | Read-only (Manifest SOT) | Visible / Editable |
+| **Workflow Designer** (`user`) | Allowed (within own/tenant workflows) | Allowed | Read-only (Manifest SOT) | Masked (`"••••••••"`) on read |
+
+#### Click-Through & UI Behavior
+1. User selects a `TRIGGER` node on the workflow canvas and opens the **Data Contracts** tab in `PropertiesPanel.tsx`.
+2. In **Input Structure**, a responsive **Define from JSON** button is shown **only** when `node_type === "TRIGGER"` (non-trigger nodes continue to show the `Read-only` lock badge).
+3. Clicking **Define from JSON** opens `JsonSchemaGeneratorModal` pre-seeded with the trigger's current custom `input_contract` (excluding reserved `request.*` baseline metadata so the user edits only the incoming payload body).
+4. The modal blocks defining a top-level custom key named `request` (reserved for baseline HTTP metadata) and displays an inline validation hint if attempted.
+5. Clicking **Generate & Apply Schema**:
+   - Updates `input_contract` with the user's custom payload rules (respecting `strict_schema`).
+   - Syncs `output_contract` = locked manifest baseline `request.*` rules + user's custom payload rules (preserving `required` and `stateable` flags).
+   - Immediately persists `input_contract` and `output_contract` to `workflow_node_properties` via `PUT /workflows/{workflow_id}/nodes/{agent_node_id}/properties` (with loading/error toast feedback) and updates ReactFlow `node.data` via `onUpdateNode`.
+6. Selecting any downstream node and clicking `{}` (Inline Source Fields Popover or `FieldMapperModal`) immediately lists both the trigger's custom payload fields (`{{ nodes.<trigger_id>.output.<field> }}`) and its baseline request metadata (`{{ nodes.<trigger_id>.output.request.client_ip }}`, `request.method`, `request.url`, `request.auth_verified`, etc.).
+
+---
+
+### 6.5 End-to-End Sequence Diagram (Canvas Edit -> Downstream Mapping -> Runtime)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Designer as Tenant Admin / Workflow Designer
+    participant UI as PropertiesPanel & JsonSchemaModal
+    participant API as Workflows Router (/workflows/.../properties)
+    participant DB as workflow_node_properties
+    participant WH as Webhook Router (/webhooks/run/{path})
+    participant Engine as LangGraph Engine & BaseWebhookAgent
+
+    Note over Designer, DB: Phase 1 — Define Trigger Payload Contract on Canvas
+    Designer->>UI: Select TRIGGER node -> Data Contracts -> "Define from JSON"
+    Designer->>UI: Paste sample JSON, set types/required/stateable, click Apply
+    UI->>UI: Sync custom payload -> input_contract & merge baseline request.* -> output_contract
+    UI->>API: PUT /workflows/{wf_id}/nodes/{node_id}/properties (input_contract, output_contract)
+    API->>API: Verify node_type == "TRIGGER" (reject contract writes for NODE)
+    API->>DB: Upsert input_contract & output_contract on WorkflowNodePropertyDB
+    API-->>UI: 200 OK (hydrated contracts)
+    UI->>UI: Update ReactFlow node.data -> downstream {} mappers update immediately
+
+    Note over WH, Engine: Phase 2 — Runtime Webhook Execution
+    WH->>WH: Match base_path, check allowed_methods (405 if disallowed)
+    WH->>WH: Run WebhookAgent.validate_request() on HTTP headers (401 & halt if false)
+    WH->>Engine: execute_dynamic_agent(raw_payload, context={request: {...auth_verified: true}})
+    Engine->>DB: Load WorkflowNodePropertyDB.input_contract & output_contract
+    Engine->>Engine: validate_input_contract() -> 400 on schema violation
+    Engine->>Engine: BaseWebhookAgent.execute() emits { ...payload, request: { client_ip, method, url, auth_verified, ... } }
+    Engine->>Engine: Downstream nodes resolve {{ nodes.<trigger_id>.output.<field> }} & request.*
+```
+
+---
+
+### 6.6 Verification Criteria (Definition of Done)
+
+- **Manifest & Hydration**: `api_webhook_agent/manifest.json` declares `base_path`, `allowed_methods`, `auth_mode`, `auth_header_name`, `auth_token`, `strict_schema`, empty default `input_contract`, and baseline `request.*` `output_contract`.
+- **Trigger-Only Gate**: Non-trigger `NODE` contracts cannot be modified via UI or `PUT /workflows/{workflow_id}/nodes/{agent_node_id}/properties`; `TRIGGER` nodes persist custom contracts strictly in `workflow_node_properties`.
+- **Downstream Visibility**: Applying a JSON schema on a `TRIGGER` node immediately surfaces custom fields and `request.*` fields in downstream `{}` Field Mappers before and after page reload.
+- **Header Auth & Token Safety**: Invalid header token returns `401` and stops execution; valid execution emits `request.auth_verified: true` and sanitized `request.url`/`request.query_params` with zero raw token leakage in node output, `context`, or downstream mappings.
+- **Automated Tests**: Backend unit tests cover trigger-only write enforcement, header auth modes (`gateway_only`, `custom_header`), `allowed_methods` (`405` + `GET` query payload), `BaseWebhookAgent.execute()` output envelope + URL sanitization, and `build_node_output_contract()` merging baseline `request.*` + custom fields.

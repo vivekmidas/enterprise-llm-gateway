@@ -30,6 +30,7 @@ _FILE_ERROR_MESSAGES = {
     PermissionError: "Permission denied: {exc}. The server process cannot read this file.",
 }
 
+
 class StateVariableMissingError(KeyError):
     """Raised when a Jinja template references a missing variable from state."""
     def __init__(self, key: str):
@@ -885,11 +886,14 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
                 if resolved is not None:
                     return resolved
 
-        # Otherwise, fall back to standard Jinja NativeTemplate render
+        # Otherwise, fall back to standard Jinja NativeEnvironment with ChainableUndefined
+        # so skipped conditional branches (e.g. nodes.skipped.output.field) resolve
+        # cleanly to None or their Jinja `| default(...)` value without raising.
         try:
-            from jinja2.nativetypes import NativeTemplate
-            from jinja2 import Undefined
-            tpl = NativeTemplate(f"{{{{ {expr} }}}}")
+            from jinja2.nativetypes import NativeEnvironment
+            from jinja2 import ChainableUndefined, Undefined
+            env = NativeEnvironment(undefined=ChainableUndefined)
+            tpl = env.from_string(f"{{{{ {expr} }}}}")
             rendered = tpl.render(**context)
             if isinstance(rendered, Undefined):
                 return None
@@ -1075,6 +1079,11 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
                 resolved = self._resolve_single_expression(expr, render_context)
                 if resolved is not None:
                     return resolved
+                # Node-scoped references (PRD-EXEC-001 / FE-9) to a skipped conditional
+                # branch or null field resolve to None (JSON null) rather than leaking
+                # raw "{{ nodes... }}" template text.
+                if expr.lstrip().startswith(("nodes.", "nodes[")):
+                    return None
                 return template
 
             # Match mixed strings
@@ -1086,6 +1095,8 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
                     if isinstance(resolved, (list, dict)):
                         return json.dumps(resolved)
                     return str(resolved)
+                if expr.lstrip().startswith(("nodes.", "nodes[")):
+                    return ""
                 return m.group(0)
             try:
                 return pattern.sub(replace_match, template)
@@ -1123,13 +1134,55 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
 
         return None
 
+    # ==========================================================================
+    # BLOCK COMMENT: NODE OUTPUT CONTRACT RESOLUTION HELPER
+    # Reference: PRD-EXEC-001 / FE-9
+    # Description:
+    #     Computes the effective `output_contract` for THIS node strictly from
+    #     its own manifest/dynamic contract and saved `stateable`/`required`
+    #     flags (no upstream field inheritance), leaving `get_node_definition()`
+    #     unmutated.
+    # ==========================================================================
+    def get_effective_output_contract(
+        self,
+        config: Optional[Dict[str, Any]] = None,
+        upstream_output_contract: Optional[Dict[str, Any]] = None,
+        saved_output_contract: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        from app.nodes.contracts import (
+            build_node_output_contract,
+            contract_from_expected_output,
+        )
+
+        cfg = config or self.properties or {}
+        dynamic_out = None
+        base_out: Optional[Dict[str, Any]] = self.output_contract
+
+        if cfg.get("expected_output"):
+            dynamic_out = contract_from_expected_output(cfg.get("expected_output"))
+            if dynamic_out is not None:
+                base_out = None
+
+        is_webhook = self.name == "api_webhook_agent" or "webhook" in (self.name or "").lower()
+        return build_node_output_contract(
+            base_output_contract=base_out,
+            dynamic_output_contract=dynamic_out,
+            saved_output_contract=saved_output_contract,
+            preserve_saved_custom_rules=is_webhook,
+        )
+
     async def validate_output_contract(self, inp: NodeInput, output: NodeOutput) -> Optional[NodeOutput]:
         """
         Validates if the output matches the defined output_contract.
         Checks mandatory fields and data types in the JSON body returned by the node.
         """
         self.logger.info("starting validate_output_contract", trace_id=inp.trace_id, name=self.name)
-        schema = inp.output_schema if getattr(inp, "output_schema", None) is not None else self.output_contract
+        if getattr(inp, "output_schema", None) is not None:
+            schema = inp.output_schema
+        elif self.output_contract or (inp.config or {}).get("expected_output"):
+            schema = self.get_effective_output_contract(config=inp.config)
+        else:
+            schema = {}
         if not schema:
             self.logger.debug("No output schema found",  trace_id=inp.trace_id,name=self.name, schema=schema)
             return None
@@ -1227,10 +1280,7 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
         if not isinstance(data_obj, dict):
             return  # non-dict payload — nothing to inject
 
-        # Unwrap one "data" envelope if present
-        payload = data_obj.get("data", data_obj) if "data" in data_obj else data_obj
-        if not isinstance(payload, dict):
-            return
+        payload = data_obj
 
         changed = False
         for rule in self._iter_contract_rules(inp):
@@ -1299,12 +1349,8 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
             )
 
         if changed:
-            # Write enriched payload back into inp.data preserving the envelope
-            if "data" in data_obj:
-                data_obj["data"] = payload
-                inp.data = json.dumps(data_obj)
-            else:
-                inp.data = json.dumps(payload)
+            # Write enriched payload back directly as flat JSON
+            inp.data = json.dumps(payload)
 
     # -------------------------------------------------------------------------
     # BLOCK COMMENT: SHARED STATE (context.state) <-> CONTRACT `stateable` FIELDS
@@ -1321,12 +1367,10 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
     # -------------------------------------------------------------------------
     @staticmethod
     def _state_key(field_name: str) -> str:
-        """Normalizes a contract field path to its state key ("data.a.b" -> "a.b")."""
+        """Normalizes a contract field path to its state key ("$.a.b" -> "a.b")."""
         key = str(field_name or "").strip()
         if key.startswith("$."):
             key = key[2:]
-        if key.startswith("data.") and key != "data.":
-            key = key[5:]
         return key
 
     @staticmethod
@@ -1368,11 +1412,7 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
             key = self._state_key(raw_name)
             if not key:
                 continue
-            found, value = self._get_path(body, raw_name.lstrip("$."))
-            if not found and isinstance(body, dict) and isinstance(body.get("data"), dict):
-                found, value = self._get_path(body["data"], key)
-            if not found:
-                found, value = self._get_path(body, key)
+            found, value = self._get_path(body, key)
             if found:
                 self._set_path(published, key, value)
         return published
@@ -1388,9 +1428,8 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
         except Exception:
             data_obj = {}
         if not isinstance(data_obj, dict):
-            data_obj = {"data": data_obj}
-        has_envelope = isinstance(data_obj.get("data"), dict)
-        payload = data_obj["data"] if has_envelope else data_obj
+            data_obj = {}
+        payload = data_obj
 
         missing: List[str] = []
         changed = False
@@ -1420,32 +1459,24 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
 
     def get_input_data(self, inp: NodeInput) -> Any:
         """
-        Extracts the inner value of the 'data' parameter from the incoming payload.
-        Handles both wrapped JSON structures and raw inputs gracefully.
+        Parses the incoming JSON payload directly (no outer "data" envelope).
+        Falls back to raw string when inp.data is not valid JSON.
         """
         if not inp.data:
             return None
         try:
-            parsed = json.loads(inp.data)
-            if isinstance(parsed, dict) and "data" in parsed:
-                return parsed["data"]
-            return parsed
+            return json.loads(inp.data)
         except Exception:
             return inp.data
 
-    def set_output_data(self, inp: NodeInput, new_data: Any) -> str:
+    def set_output_data(self, inp: Optional[NodeInput] = None, new_data: Any = None) -> str:
         """
-        Wraps the output value inside the 'data' parameter key, preserving
-        any other top-level keys in the envelope if they exist.
+        Concrete output serializer on BaseNode (PRD-EXEC-001 / FE-9).
+
+        Serializes the node's own output payload directly as JSON without copying
+        inp.data and without wrapping in an outer {"data": ...} envelope.
         """
-        try:
-            parsed = json.loads(inp.data)
-            if isinstance(parsed, dict) and "data" in parsed:
-                parsed["data"] = new_data
-                return json.dumps(parsed)
-        except Exception:
-            pass
-        return json.dumps({"data": new_data})
+        return json.dumps(new_data, default=str)
 
     def transform_strings(self, val: Any, func) -> Any:
         """
@@ -1658,14 +1689,15 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
             inp.config = {**self.properties, **inp.config}
 
             input_data: Any = {}
+            raw_malformed_json = False
             if inp.data:
                 try:
                     input_data = json.loads(inp.data)
                 except Exception:
                     input_data = inp.data
-            # Extract the actual input values inside "data" key if present
-            if isinstance(input_data, dict) and "data" in input_data and "query_type" not in input_data:
-                input_data = input_data.get("data")
+                    stripped_in = inp.data.strip() if isinstance(inp.data, str) else ""
+                    if stripped_in.startswith("{") or stripped_in.startswith("["):
+                        raw_malformed_json = True
 
             mapping_config = inp.config.get("mapping_template") or inp.config.get("input_mappings")
             if isinstance(mapping_config, str):
@@ -1679,42 +1711,36 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
             # Render jinja templates in data (mapping_config is the data source if present) and config
             try:
                 render_context: Dict[str, Any] = dict(inp.context)
+                reserved_ctx_keys = {"nodes", "state", "input_data", "user_data", "context", "metadata"}
                 if isinstance(input_data, dict):
-                    render_context.update(input_data)
-                render_context["data"] = input_data
+                    for ik, iv in input_data.items():
+                        if ik not in reserved_ctx_keys:
+                            render_context[ik] = iv
                 render_context["input_data"] = input_data
-                # DESIGN CHANGE (shared state refactor): `nodes` namespace removed;
-                # shared variables are read from `state` ({{ state.<field> }}).
+                # PRD-EXEC-001 / FE-9: read-only per-node I/O map keyed by node_id:
+                # nodes.<node_id>.input.<field> and nodes.<node_id>.output.<field>
+                render_context["nodes"] = inp.context.get("nodes") or {}
                 raw_state = inp.context.get("state") or {}
                 render_context["state"] = StateDict(raw_state) if isinstance(raw_state, dict) else raw_state
                 render_context["user_data"] = inp.context.get("user_data", {})
                 self.logger.debug("running_node:resolve_jinja_template", render_context=render_context, trace_id=inp.trace_id)
 
                 # ==================================================================
-                # BLOCK COMMENT: INPUT CONTRACT MAPPING & FIXED VALUE MERGE
-                # Reference: EPIC-PROPS-CONTRACT-001 / STORY-CONTRACT-003
+                # BLOCK COMMENT: ISOLATED INPUT CONTRACT MAPPING RESOLUTION
+                # Reference: PRD-EXEC-001 / FE-9 & EPIC-PROPS-CONTRACT-001
                 # Description:
-                #     Resolves both Fixed values and Jinja {{ ... }} expressions in
-                #     `mapping_config` (`mapping_template`), merges them over
-                #     upstream `input_data` when both are dicts, coerces JSON strings
-                #     for object/array input_contract fields, and applies rule defaults.
+                #     When mapping_template is configured, resolves ONLY the mapped
+                #     fields (Fixed values and Jinja {{ ... }} expressions against
+                #     nodes.*, immediate upstream, or state.*) without bleeding
+                #     unmapped upstream keys into this node's input payload.
                 # ==================================================================
                 if isinstance(mapping_config, dict) and mapping_config:
-                    resolved_mapping = self._resolve_jinja_templates(mapping_config, render_context)
-                    if isinstance(input_data, dict) and isinstance(resolved_mapping, dict):
-                        merged_input = dict(input_data)
-                        for mk, mv in resolved_mapping.items():
-                            if mv is not None and mv != "":
-                                merged_input[mk] = mv
-                            elif mk not in merged_input:
-                                merged_input[mk] = mv
-                        resolved_data = merged_input
-                    else:
-                        resolved_data = resolved_mapping
+                    resolved_data = self._resolve_jinja_templates(mapping_config, render_context)
                 else:
                     resolved_data = self._resolve_jinja_templates(mapping_config or input_data, render_context)
 
-                # Apply input_contract rule defaults and coerce JSON string literals for object/array fields
+                # Apply input_contract rule defaults (including when a skipped conditional
+                # branch resolved to None) and coerce JSON string literals for object/array fields.
                 active_contract = inp.input_schema if isinstance(inp.input_schema, dict) and inp.input_schema else (
                     self.input_contract if isinstance(self.input_contract, dict) else {}
                 )
@@ -1727,7 +1753,7 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
                         ftype = str(r.get("field_type") or r.get("type") or "").lower()
                         if not fname:
                             continue
-                        if (fname not in resolved_data or resolved_data[fname] in (None, "")) and r.get("default") not in (None, ""):
+                        if (fname not in resolved_data or resolved_data[fname] in (None, "")) and r.get("default") is not None and r.get("default") != "":
                             resolved_data[fname] = r.get("default")
                         if fname in resolved_data and isinstance(resolved_data[fname], str) and ftype in ("object", "array", "json"):
                             raw_str = resolved_data[fname].strip()
@@ -1736,11 +1762,16 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
                                     resolved_data[fname] = json.loads(raw_str)
                                 except Exception:
                                     pass
+                elif isinstance(resolved_data, dict) and isinstance(active_contract.get("properties"), dict):
+                    for fname, fdef in active_contract["properties"].items():
+                        if not isinstance(fdef, dict):
+                            continue
+                        if (fname not in resolved_data or resolved_data[fname] in (None, "")) and fdef.get("default") is not None and fdef.get("default") != "":
+                            resolved_data[fname] = fdef.get("default")
 
-                if isinstance(resolved_data, (dict, list)):
-                    inp.data = json.dumps(resolved_data)
-                else:
-                    inp.data = str(resolved_data) if resolved_data is not None else ""
+                # Store resolved input directly as flat JSON (unless raw input was malformed JSON)
+                if not (raw_malformed_json and not (isinstance(mapping_config, dict) and mapping_config)):
+                    inp.data = json.dumps(resolved_data, default=str) if not isinstance(resolved_data, str) else resolved_data
                 inp.config = self._resolve_jinja_templates(inp.config, render_context)
             except StateVariableMissingError as sve:
                 self.logger.error("missing_state_variable", trace_id=inp.trace_id, error=str(sve))
@@ -1774,7 +1805,7 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
             if output is None:
                 self.logger.info(f"Node execution started {self.name}", trace_id=inp.trace_id)
                 output = await self.execute(inp)
-                if not output.error_message and not output.violations:
+                if not output.error_message and not output.violations and output.status != "failure":
                     await self.validate_output_contract(inp, output)
                 output.status = "failure" if output.error_message or output.violations else "success"
                 # Publish stateable output fields (consumed by workflows.service -> context.state)
@@ -1886,26 +1917,8 @@ class TriggerNode(BaseNode, abc.ABC):
 
             executor = WorkflowExecutor(workflow_config)
 
-            # Ensure payload is wrapped under the "data" key to conform to standard input envelope
-            wrapped_payload = None
-            if isinstance(payload, str):
-                try:
-                    parsed = json.loads(payload)
-                    if isinstance(parsed, dict) and "data" in parsed:
-                        wrapped_payload = parsed
-                    else:
-                        wrapped_payload = {"data": parsed}
-                except Exception:
-                    wrapped_payload = {"data": payload}
-            elif isinstance(payload, dict):
-                if "data" in payload:
-                    wrapped_payload = payload
-                else:
-                    wrapped_payload = {"data": payload}
-            else:
-                wrapped_payload = {"data": payload}
-
-            content = json.dumps(wrapped_payload)
+            # Serialize trigger payload directly as JSON (no "data" envelope wrapper)
+            content = payload if isinstance(payload, str) else json.dumps(payload, default=str)
             self.logger.debug("WorkflowExecutor ended",
                           name=self.name,trace_id=t_id,
                           workflow_id=workflow_config.get("id"))

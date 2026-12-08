@@ -30,6 +30,18 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES:int = 3600          # Short-lived
     REFRESH_TOKEN_EXPIRE_DAYS:int = 7
     KNOWLEDGE_STORAGE_PATH: str = "./data/knowledge"
+    # ==========================================================================
+    # BLOCK COMMENT: LOCAL NLP MODEL DISK CACHE & SYSTEM PLUGIN DIRECTORY
+    # Reference: EPIC-NLP-001 / STORY-NLP-PROVIDER-002
+    # Description:
+    #   - NLP_MODEL_CACHE_DIR: Local filesystem path where pre-staged NER models
+    #     are stored (e.g. `./data/models/nlp/en_core_web_sm`). Configurable via
+    #     `.env` to `/tmp/models/nlp` or EFS mount paths for AWS Lambda.
+    #   - NLP_CUSTOM_PLUGIN_DIR: System-level approved directory from which
+    #     custom `engine="custom"` NER provider classes may be loaded.
+    # ==========================================================================
+    NLP_MODEL_CACHE_DIR: str = "./data/models/nlp"
+    NLP_CUSTOM_PLUGIN_DIR: str = "./plugins/nlp"
     KNOWLEDGE_MAX_FILE_SIZE_MB: int = 25
     KNOWLEDGE_CHUNK_SIZE: int = 1000
     KNOWLEDGE_CHUNK_OVERLAP: int = 200

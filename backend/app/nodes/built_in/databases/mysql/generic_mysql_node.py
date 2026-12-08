@@ -33,22 +33,21 @@ class GenericMySQLDBExecutor(DBExecutor):
     #     {"key": "database", "label": "Database Name", "type": "string", "default": "test", "required": True}
     # ]
 
-    # Input contract defining the payload structure for the execute step (flat rules format)
-    # input_contract: Dict[str, Any] = {
-    #     "version": "1.0",
-    #     "rules": [
-    #         {"field_name": "query_type", "field_type": "string", "required": False},
-    #         {"field_name": "query", "field_type": "string", "required": False},
-    #         {"field_name": "table_name", "field_type": "string", "required": False},
-    #         {"field_name": "fields", "field_type": "object", "required": False},
-    #         {"field_name": "field_names", "field_type": "array", "required": False},
-    #         {"field_name": "field_values", "field_type": "array", "required": False},
-    #         {"field_name": "condition", "field_type": "string", "required": False},
-    #         {"field_name": "condition_params", "field_type": "array", "required": False},
-    #         {"field_name": "params", "field_type": "object", "required": False}
-    #     ],
-    #     "additional_fields": True
-    # }
+    input_contract: Dict[str, Any] = {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "query_type", "field_type": "string", "required": False, "allowed_values": ["select", "insert", "update", "delete", "raw"], "default": "select", "description": "SQL operation type (select, insert, update, delete, raw)"},
+            {"field_name": "query", "field_type": "string", "required": False, "description": "Raw SQL query string (used when query_type is raw)", "placeholder": "SELECT * FROM users WHERE status = %s"},
+            {"field_name": "table_name", "field_type": "string", "required": False, "description": "Target database table name", "placeholder": "e.g. users"},
+            {"field_name": "fields", "field_type": "object", "required": False, "description": "Key-value column map for insert/update", "placeholder": '{"name": "John", "status": "active"}'},
+            {"field_name": "field_names", "field_type": "array", "required": False, "description": "Column names to select or insert", "placeholder": '["id", "name", "email"]'},
+            {"field_name": "field_values", "field_type": "array", "required": False, "description": "Values corresponding to field_names", "placeholder": '["John", "active"]'},
+            {"field_name": "condition", "field_type": "string", "required": False, "description": "SQL WHERE clause condition (e.g. customer_id = %s AND priority = %s)", "placeholder": "e.g. customer_id = %s AND priority = %s"},
+            {"field_name": "condition_params", "field_type": "array", "required": False, "description": "Parameters for WHERE clause placeholders in order", "placeholder": '["cust_123", "high"]'},
+            {"field_name": "params", "field_type": "object", "required": False, "description": "Named parameters for raw SQL query", "placeholder": '{"id": 10, "status": "active"}'}
+        ],
+        "additional_fields": True
+    }
 
     # Output contract defining the response format (flat rules format)
     # output_contract: Dict[str, Any] = {

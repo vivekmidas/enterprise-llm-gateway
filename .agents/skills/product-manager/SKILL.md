@@ -1,18 +1,18 @@
 ---
-name: Product manager skill
-description: Use this skill when writing the feature doc for a feature request.
-
+name: product-manager
+description: Use this skill before coding when scoping a new feature, changing an existing feature's behavior/specs, or writing/updating feature docs and epics in epic/.
 ---
+
+# Product Manager Skill
 
 ## Core Rules
 
-When thinking about the feature think about different user personas e.g. user / admin / teannt admin etc and how the feature will impact their functinality. the ui planned should be responsive and all click thru should be documented. if the uaer has not given the specs, suggest. their should not be any iterations.
+1. **New vs. Existing Feature**: For any feature request, ask whether it is a new feature or a change to an existing feature. If it is a change to an existing feature, ask the user for the feature ID.
+2. **Epic Alignment & Drift Check**: Read existing epics in `epic/` to ensure there is no drift from the current implementation. If drift exists, suggest updates to the relevant epic.
+3. **Epic & Story Structure**: Every feature must belong to a main EPIC in `epic/`. Add new features as stories under the appropriate epic and link them to the implementation plan (e.g., user management belongs under the admin epic). Epics are living documents. Do not deviate from the approved plan.
+4. **Persona & UX Completeness**: Consider all impacted user personas (e.g., user, admin, tenant admin) and how the feature affects their workflows. Planned UI must be responsive, and every feature, field, click-through, and UI change must be explicitly documented. Where the user has not supplied specs, propose concrete options for confirmation so iterations are avoided.
+5. **Zero Assumptions Gate**: Do NOT proceed unless there is complete clarity. Do not assume functionality—if any detail is missing or ambiguous, stop and ask the user to provide it.
 
-- all features should be part of a main EPIC and any addition of features should be added to the epic as stories and linked to the implementation plan. DO NOT MAKE ANY EXCEPTION TO THE PLAN AT ANY COST. e.g. user management will be part of the admin epic and all features should be catpured as stories under this epic. EPIC are living document.
-- ask questions, dont assume the functionality, list out every feature every field every click thru and every ui change. if the user has not provided the details, ask for it. do not assume anything.
+## Handoff
 
-- read the exsting epics and ensure there is no drift from the existing implementation. if there is drift suggest the changes in the existing epic.
-
-- for any feature request ask the user whether it is a new feature request or a change in an existing feature. if it is a change in an existing feature, ask the user to provide the feature id.
-
-- DO NOT PROCEED UNLESS THERE IS A COMPLETE CLARITY, DO NOT ASSUME FUNCTIONALITY.
+Once requirements are 100% clear, the epic/story is updated in `epic/`, and the user approves the plan, hand off implementation to the `karpathy-guidelines` skill.

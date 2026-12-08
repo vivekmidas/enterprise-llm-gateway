@@ -278,8 +278,15 @@ class NodesRegistry:
         # 3. Discover customer-specific plugins from CustomerDB paths
         await cls._load_customer_custom_plugins()
 
+        # ======================================================================
+        # BLOCK COMMENT: PARKED CLONED NODE HYDRATION (MANIFEST SOT ENFORCEMENT)
+        # Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
+        # Description:
+        #     UI/DB node cloning is parked/disabled; node extensions use shared
+        #     plugin directories with co-located manifest.json definitions.
+        # ======================================================================
         # 4. Discover cloned / configured tenant nodes from NodeDB (EPIC-PROPS-CONTRACT-001 / STORY-PROPS-002)
-        await cls._load_cloned_nodes_from_db()
+        # await cls._load_cloned_nodes_from_db()
 
         # Log the "output" of the discovery process
         cls.logger.info(

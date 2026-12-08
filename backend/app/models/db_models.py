@@ -859,20 +859,24 @@ LegalAuditLogDB = KnowledgeAuditLogDB
 
 
 # ===============================================================================
-# BLOCK COMMENT: TENANT-SCOPED API KEY MANAGEMENT MODEL (EPIC-AUTH-001 / STORY-1.1)
+# BLOCK COMMENT: TENANT-SCOPED API KEY MANAGEMENT MODEL
+# Reference: EPIC-AUTH-001 / STORY-1.1 & STORY-TENANT-KEY-OWNERSHIP-001
 # Module: backend/app/models/db_models.py
 # Description:
 #     Multi-tenant API keys with cryptographic SHA-256 hash storage.
-#     Raw keys are never persisted. Bound to customer_id and user_id.
-#     Supports granular permission scopes, workflow restrictions, and rate limits.
-#     Includes TODO for future IP CIDR allowlisting.
+#     Raw keys are never persisted.
+#     DESIGN CHANGE (STORY-TENANT-KEY-OWNERSHIP-001):
+#       - `customer_id` is the true owner of the API key (1 tenant -> N keys).
+#       - `user_id` records the audit creator only (nullable, ON DELETE SET NULL)
+#         so deleting an offboarded admin or system_admin never deletes live
+#         tenant M2M keys, and runtime identity never inherits creator privileges.
 # ===============================================================================
 class APIKeyDB(Base):
     __tablename__ = "api_keys"
 
     id = Column(String(36), primary_key=True, default=generate_uuid7, index=True)
     customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
-    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     role_id = Column(String(36), ForeignKey("roles.id", ondelete="SET NULL"), nullable=True, index=True)
     name = Column(String(255), nullable=False)
     key_prefix = Column(String(16), nullable=False)
