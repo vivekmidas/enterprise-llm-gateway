@@ -44,4 +44,5 @@ class WorkflowExecutionResponse(BaseModel):
     latency_ms: Optional[float] = None
     result: Optional[Any] = None
     violations: Optional[List[Any]] = None
+    error_code: Optional[int] = None
     error_message: Optional[str] = None

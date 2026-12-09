@@ -689,21 +689,46 @@ def create_node_execution_wrapper(
                     "error": result.error_message,
                 }
 
+                # Violations are merged by LangGraph reducers.
+                node_violations = list(result.violations or [])
+                if result.status == "failure":
+                    node_violations.append(f"node_failure:{node_id}")
+                    logger.error("agent_execution_failed", agent=agent_name, error_message=result.error_message, node_id=node_id, violations=result.violations, trace_id=state.trace_id)
+
+                # Every node replaces WorkflowState.final_response with its canonical response
+                # (parsed output on success; structured error details on failure) so whichever
+                # path completes always holds the workflow's final response.
+                if result.status == "failure":
+                    err_code = result.error_code if (result.error_code and result.error_code != 200) else 500
+                    err_msg = result.error_message or (
+                        f"Node '{node_id}' failed with violations: {', '.join(str(v) for v in node_violations)}"
+                        if node_violations else "Node execution failed"
+                    )
+                    node_response: Any = {
+                        "error": err_msg,
+                        "error_code": err_code,
+                        "node_id": node_id,
+                        "agent_name": agent_name,
+                        "violations": list(node_violations),
+                    }
+                else:
+                    node_response = result.response if result.response is not None else node_output_data
+
                 # Return ONLY the fields that changed.
                 updates = {
                     "content": result.data,
                     "masked_content": result.data,
+                    "final_response": node_response,
+                    "violations": node_violations,
                 }
+                if result.status == "failure":
+                    updates["status"] = "failure"
+                    updates["error_message"] = err_msg
+                    updates["error_code"] = err_code
 
                 published_state = node_metadata.get("state_published")
                 if isinstance(published_state, dict) and published_state:
                     updates["context"] = {"state": published_state}
-
-                # Violations are merged by LangGraph reducers.
-                updates["violations"] = list(result.violations or [])
-                if result.status == "failure":
-                    updates["violations"].append(f"node_failure:{node_id}")
-                    logger.error("agent_execution_failed", agent=agent_name, error_message=result.error_message, node_id=node_id, violations=result.violations, trace_id=state.trace_id)
                
                 # Append this node's isolated execution record with direct input & output JSON fields (PRD-EXEC-001 / FE-9)
                 updates["agents_executed"] = [{
@@ -730,12 +755,21 @@ def create_node_execution_wrapper(
                 logger.error("agent_execution_failed", agent=agent_name, node_id=node_id, error=str(e), trace_id=state.trace_id)
                 
                 # DESIGN CHANGE (shared state refactor): exception record appended to
-                # agents_executed with direct input & output JSON fields.
+                # agents_executed with direct input & output JSON fields; final_response
+                # is replaced with structured error details so stale upstream output never leaks.
+                err_violations = [f"node_exception:{node_id}"]
                 return {
                     "status": "failure",
                     "error_message": str(e),
                     "error_code": 500,
-                    "violations": [f"node_exception:{node_id}"],
+                    "final_response": {
+                        "error": str(e),
+                        "error_code": 500,
+                        "node_id": node_id,
+                        "agent_name": agent_name,
+                        "violations": err_violations,
+                    },
+                    "violations": err_violations,
                     "agents_executed": [{
                         "node_id": node_id,
                         "agent_name": agent_name,

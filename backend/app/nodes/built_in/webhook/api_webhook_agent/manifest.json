@@ -3,7 +3,7 @@
     "label": "API Webhook",
     "node_type": "TRIGGER",
     "description": "Generic HTTP Webhook Trigger accepting workflow-defined JSON payloads and exposing sanitized request metadata downstream",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "category": "cloud",
     "group": "Custom",
     "icon": "bot",
@@ -14,55 +14,14 @@
     "class_name": "WebhookAgent",
     "user_properties": [
         {
-            "key": "base_path",
-            "type": "string",
-            "label": "Webhook Path",
-            "default": "",
-            "required": true,
-            "description": "Custom route slug mounted under /webhooks/run/{base_path}."
-        },
-        {
             "key": "allowed_methods",
             "type": "choice",
-            "label": "Allowed HTTP Methods",
+            "label": "HTTP Method",
             "options": ["POST", "PUT", "PATCH", "GET"],
             "multiple": true,
             "default": ["POST"],
-            "required": false,
+            "required": true,
             "description": "Permitted HTTP methods for this webhook trigger. Disallowed methods return 405."
-        },
-        {
-            "key": "auth_mode",
-            "type": "choice",
-            "label": "Authentication Mode",
-            "options": ["gateway_only", "custom_header"],
-            "default": "gateway_only",
-            "required": false,
-            "description": "gateway_only uses Gateway X-API-Key / JWT; custom_header additionally verifies a dedicated header against auth_token."
-        },
-        {
-            "key": "auth_header_name",
-            "type": "string",
-            "label": "Custom Auth Header",
-            "default": "X-Webhook-Secret",
-            "required": false,
-            "description": "HTTP header checked when auth_mode is custom_header (must not be Authorization, which is reserved for Gateway JWT)."
-        },
-        {
-            "key": "auth_token",
-            "type": "password",
-            "label": "Webhook Secret Token",
-            "default": "",
-            "required": false,
-            "description": "Shared secret verified against Custom Auth Header when auth_mode is custom_header. Never passed to downstream nodes."
-        },
-        {
-            "key": "strict_schema",
-            "type": "boolean",
-            "label": "Strict Payload Schema",
-            "default": false,
-            "required": false,
-            "description": "When enabled, rejects incoming payloads containing top-level keys not declared in this trigger's input contract."
         }
     ],
     "system_properties": [],

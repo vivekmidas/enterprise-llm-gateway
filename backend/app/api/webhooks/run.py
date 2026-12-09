@@ -1,12 +1,11 @@
 import json
-import time
-import uuid
 import structlog
 from typing import Any, Dict
 from fastapi import APIRouter, Request, HTTPException, status, Path, Depends
 from app.core.database import AsyncSessionLocal
 from app.models.db_models import WorkflowDB, WorkflowNodePropertyDB
-from app.workflows.executor import execute_dynamic_agent
+from app.workflows.executor import execute_dynamic_agent, run_workflow_execution
+from app.api.workflows.schemas import WorkflowExecutionResponse
 from sqlalchemy import select
 from app.core.types.users import User
 from app.api.auth.dependencies import dynamic_api_guard
@@ -30,7 +29,7 @@ def _resolve_allowed_methods(properties: Dict[str, Any]) -> list[str]:
 # BLOCK COMMENT: UNIFIED WEBHOOK WORKFLOW TRIGGER (JWT & X-API-KEY SAFE)
 # Reference: EPIC-AUTH-001 / STORY-1.3 & STORY-TRIGGER-CONTRACT-001
 # ==============================================================================
-@router.api_route("/{webhook_path:path}", methods=["GET", "POST", "PUT", "PATCH"])
+@router.api_route("/{webhook_path:path}", methods=["GET", "POST", "PUT", "PATCH"], response_model=WorkflowExecutionResponse)
 async def execute_webhook_workflow(
     webhook_path: str = Path(..., description="The configured base path of the webhook"),
     request: Request = None,
@@ -108,7 +107,7 @@ async def execute_webhook_workflow(
         raise HTTPException(status_code=500, detail="Failed to load workflow configuration")
 
     # 1. Parse payload (GET maps sanitized query params; body methods parse JSON or raw text)
-    from app.utils.request_utils import _mask_query_params, extract_request_info
+    from app.utils.request_utils import _mask_query_params
     try:
         if request.method.upper() == "GET":
             raw_payload = json.dumps(_mask_query_params(request))
@@ -140,68 +139,29 @@ async def execute_webhook_workflow(
             logger.warning("webhook_unauthorized", path=normalized_path, agent_node_id=agent_node_id)
             raise HTTPException(status_code=401, detail="Invalid webhook signature or token validation failed")
 
-    # 3. Execute workflow
-    logger.info("starting_webhook_workflow_execution", path=normalized_path, workflow_id=workflow_def.get("id"))
-    try:
-        # DESIGN CHANGE: trace_id is a plain uuid4 (old "{agent_name}-{epoch_sec}" collided within the same second)
-        trace_id = str(uuid.uuid4())
-        
         # Ensure registry has the workflow config mapping
-        if node_instance:
-            node_instance._workflows[agent_node_id] = workflow_def
+        node_instance._workflows[agent_node_id] = workflow_def
 
-        user_data = {
-            "user_id": current_user.id,
-            "customer_id": current_user.customer_id,
-            "role": current_user.role,
-            "status": current_user.status,
-            "api_key_id": current_user.api_key_id,
-        }
-        # ======================================================================
-        # DESIGN CHANGE (webhook request capture): sanitized inbound request
-        # snapshot (both socket + forwarded IPs, HTTP, client, payload hash, auth
-        # scheme w/o secrets, routing) stored at WORKFLOW level in
-        # context["request"]; readable by all nodes and persisted with the trace.
-        # ======================================================================
-        auth_mode = str(properties.get("auth_mode") or "gateway_only").strip().lower()
-        request_extra: Dict[str, Any] = {
+    # 3. Delegate execution and universal response formatting to the single core runner
+    #    (PRD-EXEC-001 / FE-9). Returns only final_response; full trace stays in Redis.
+    logger.info("starting_webhook_workflow_execution", path=normalized_path, workflow_id=workflow_def.get("id"))
+    return await run_workflow_execution(
+        workflow_dict=workflow_def,
+        workflow_id=workflow_id,
+        workflow_name=workflow_name,
+        workflow_customer_id=workflow_def_obj.customer_id,
+        workflow_is_enabled=workflow_def_obj.is_enabled,
+        input_data=raw_payload,
+        current_user=current_user,
+        http_request=request,
+        execution_mode="sync",
+        source="webhook",
+        request_extra={
             "webhook_path": normalized_path,
-            "workflow_id": workflow_id,
             "agent_node_id": agent_node_id,
             "trigger_agent_name": agent_name,
-            "user_id": user_data.get("user_id"),
-            "tenant_id": user_data.get("customer_id"),
-            "role": user_data.get("role"),
-            "api_key_id": current_user.api_key_id,
-            # Both Layer 1 (dynamic_api_guard) and Layer 2 (validate_request) passed if we reach here.
+            # Gateway dynamic_api_guard + Bearer header check passed if we reach here.
             "auth_verified": True,
-        }
-        if auth_mode == "custom_header":
-            request_extra["auth_scheme"] = "custom_header"
-
-        request_info = extract_request_info(
-            request,
-            body=await request.body(),  # cached by Starlette after json()/body()
-            source="webhook",
-            trace_id=trace_id,
-            extra=request_extra,
-        )
-        context = {"user_data": user_data, "request": request_info}
-
-        # THIS IS THE ENTRY POINT FOR THE WORKFLOW EXECUTION PROCESS
-        logger.info("starting_workflow execution", workflow_id=workflow_id,tenant_id=tenant,user_id=user_id,raw_payload=raw_payload, trace_id=trace_id, context=context)
-        workflow_result = await execute_dynamic_agent(
-            workflow_def,
-            raw_payload,
-            trace_id,
-            context=context
-        )
-        logger.info("workflow_execution_completed", workflow_id=workflow_id,tenant_id=tenant,user_id=user_id,trace_id=trace_id, result=workflow_result)
-        return {
-            "status": "completed",
-            "agent_node_id": agent_node_id,
-            "result": workflow_result,
-        }
-    except Exception as e:
-        logger.error("webhook_workflow_execution_failed", tenant_id=user_data.get("customer_id"), workflow_def=workflow_def.get("name"),user_id=user_data.get("user_id"), error=str(e))
-        raise HTTPException(status_code=500, detail=str(e))
+        },
+        executor_fn=execute_dynamic_agent,
+    )

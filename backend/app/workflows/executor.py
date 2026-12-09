@@ -1,9 +1,11 @@
 # backend/app/workflows/executor.py
+import asyncio
 import json
 import time
+import uuid
 import structlog
 from opentelemetry import trace
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 from langgraph.types import RetryPolicy
 from langgraph.graph import StateGraph, END, START
 
@@ -265,7 +267,7 @@ class WorkflowExecutor:
             metadata={},
             violations=[],
             llm_response="",
-            final_response="",
+            final_response=None,
             agents_executed=[]
         )
         
@@ -303,8 +305,13 @@ class WorkflowExecutor:
             result_dict = state.model_dump()
             result_dict.update({
                 "status": "stopped",
+                "error_code": 499,
                 "error_message": "Execution stopped by user",
-                "final_response": "Workflow stopped by user",
+                "final_response": {
+                    "error": "Execution stopped by user",
+                    "error_code": 499,
+                    "violations": [],
+                },
                 "trace_id": trace_id,
                 "workflow_id": self.agent_id,
                 "workflow_name": self.agent_config.get("name") if self.agent_config else None,
@@ -321,8 +328,13 @@ class WorkflowExecutor:
             result_dict = state.model_dump()
             result_dict.update({
                 "status": "failure",
+                "error_code": 500,
                 "error_message": str(e),
-                "final_response": f"Workflow failed: {str(e)}",
+                "final_response": {
+                    "error": str(e),
+                    "error_code": 500,
+                    "violations": [],
+                },
                 "trace_id": trace_id,
                 "workflow_id": self.agent_id,
                 "workflow_name": self.agent_config.get("name") if self.agent_config else None,
@@ -349,16 +361,41 @@ class WorkflowExecutor:
         else:
             result_dict = {}
 
-        if result_dict.get("violations"):
-            result_dict["status"] = "failure"
-
-        result_dict["final_response"] = result_dict.get("llm_response") or result_dict.get("content", input_content)
         executed_records = result_dict.get("agents_executed") or []
         result_dict["final_node_id"] = (
             executed_records[-1].get("node_id")
             if executed_records and isinstance(executed_records[-1], dict)
             else None
         )
+
+        if result_dict.get("violations"):
+            result_dict["status"] = "failure"
+
+        # Keep WorkflowState.final_response set by each node's replacement (last-node-wins);
+        # fall back only when no node populated final_response (e.g. empty workflow).
+        if result_dict.get("final_response") is None:
+            if executed_records and isinstance(executed_records[-1], dict):
+                result_dict["final_response"] = executed_records[-1].get("output")
+            else:
+                raw_fallback = result_dict.get("content", input_content)
+                if isinstance(raw_fallback, str) and (raw_fallback.startswith("{") or raw_fallback.startswith("[")):
+                    try:
+                        raw_fallback = json.loads(raw_fallback)
+                    except Exception:
+                        pass
+                result_dict["final_response"] = raw_fallback
+
+        if result_dict.get("status") == "failure":
+            if not result_dict.get("error_message"):
+                if isinstance(result_dict.get("final_response"), dict) and result_dict["final_response"].get("error"):
+                    result_dict["error_message"] = result_dict["final_response"]["error"]
+                elif executed_records and isinstance(executed_records[-1], dict):
+                    result_dict["error_message"] = (executed_records[-1].get("metadata") or {}).get("error")
+            if not result_dict.get("error_code"):
+                if isinstance(result_dict.get("final_response"), dict) and result_dict["final_response"].get("error_code"):
+                    result_dict["error_code"] = result_dict["final_response"]["error_code"]
+                else:
+                    result_dict["error_code"] = 500
         result_dict["trace_id"] = trace_id
         result_dict["workflow_id"] = self.agent_id
         result_dict["workflow_name"] = self.agent_config.get("name") if self.agent_config else None
@@ -402,3 +439,226 @@ async def execute_dynamic_agent(
     """Helper function to execute a workflow using the WorkflowExecutor."""
     executor = WorkflowExecutor(agent_config)
     return await executor.execute_async(input_content, trace_id, context)
+
+
+def _parse_final_response_value(value: Any) -> Any:
+    """Normalizes a JSON-encoded string response to native Python types while preserving any other type."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        if (stripped.startswith("{") and stripped.endswith("}")) or (
+            stripped.startswith("[") and stripped.endswith("]")
+        ):
+            try:
+                return json.loads(stripped)
+            except Exception:
+                return value
+    return value
+
+
+def build_workflow_execution_response(
+    workflow_id: str,
+    trace_id: str,
+    execution_res: Dict[str, Any],
+):
+    """
+    Universal API response builder for all workflow execution entrypoints (PRD-EXEC-001 / FE-9).
+    Returns only the terminal node's final_response (or structured error payload on failure);
+    full per-node execution history remains in Redis trace_store via GET /workflows/traces/{trace_id}.
+    """
+    from app.api.workflows.schemas import WorkflowExecutionResponse
+
+    exec_status = execution_res.get("status", "completed")
+    violations = execution_res.get("violations") or []
+    error_message = execution_res.get("error_message") or None
+    raw_error_code = execution_res.get("error_code")
+    error_code = raw_error_code if (raw_error_code and raw_error_code != 200) else None
+
+    raw_final = execution_res.get("final_response")
+    if raw_final is None:
+        executed_records = execution_res.get("agents_executed") or []
+        if executed_records and isinstance(executed_records[-1], dict):
+            raw_final = executed_records[-1].get("output")
+
+    parsed_result = _parse_final_response_value(raw_final)
+
+    if exec_status == "failure":
+        if error_code is None:
+            if isinstance(parsed_result, dict) and parsed_result.get("error_code"):
+                error_code = parsed_result["error_code"]
+            else:
+                error_code = 500
+        if not error_message:
+            if isinstance(parsed_result, dict) and parsed_result.get("error"):
+                error_message = str(parsed_result["error"])
+            else:
+                error_message = "Workflow execution failed"
+        # Ensure failure responses always include a structured error object in `result`.
+        if not (isinstance(parsed_result, dict) and "error" in parsed_result):
+            executed_records = execution_res.get("agents_executed") or []
+            last_rec = executed_records[-1] if executed_records and isinstance(executed_records[-1], dict) else {}
+            parsed_result = {
+                "error": error_message,
+                "error_code": error_code,
+                **({"node_id": last_rec.get("node_id")} if last_rec.get("node_id") else {}),
+                **({"agent_name": last_rec.get("agent_name")} if last_rec.get("agent_name") else {}),
+                "violations": list(violations),
+            }
+
+    return WorkflowExecutionResponse(
+        status=exec_status,
+        workflow_id=workflow_id,
+        trace_id=trace_id,
+        latency_ms=execution_res.get("latency_ms"),
+        result=parsed_result,
+        violations=violations,
+        error_code=error_code,
+        error_message=error_message,
+    )
+
+
+async def run_workflow_execution(
+    *,
+    workflow_dict: Dict[str, Any],
+    workflow_id: str,
+    workflow_name: Optional[str],
+    workflow_customer_id: Optional[Any],
+    workflow_is_enabled: bool,
+    input_data: Any,
+    current_user: Any,
+    http_request: Any = None,
+    execution_mode: str = "sync",
+    trace_id: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+    source: str = "api",
+    request_extra: Optional[Dict[str, Any]] = None,
+    executor_fn: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
+):
+    """
+    Single core workflow execution runner shared by all HTTP entrypoints
+    (/workflows/{id}/execute, /run/workflows/{customer_id}/{workflow_id},
+    /webhooks/run/{webhook_path}, and deprecated alias /workflows/run/{slug}).
+
+    Centralizes tenant/API-key authorization, input serialization, sanitized
+    request context capture, sync/async dispatch, and universal response shaping.
+    """
+    from fastapi import HTTPException
+    from app.api.workflows.schemas import WorkflowExecutionResponse
+    from app.utils.request_utils import extract_request_info
+
+    # 1. Strict 1:1 tenant authorization (all non-system_admin callers and all M2M API keys)
+    caller_api_key_id = getattr(current_user, "api_key_id", None)
+    is_sysadmin = (
+        (current_user.role == "system_admin" or getattr(current_user, "role_type", None) == "system_admin")
+        and not caller_api_key_id
+    )
+    if not is_sysadmin:
+        if (
+            not current_user.customer_id
+            or workflow_customer_id is None
+            or str(workflow_customer_id) != str(current_user.customer_id)
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Access denied: workflow belongs to another tenant or is not assigned to your tenant",
+            )
+
+    # 2. Enforce API key workflow restrictions if configured
+    allowed_wf_ids = getattr(current_user, "allowed_workflow_ids", None)
+    if allowed_wf_ids is not None:
+        if (
+            workflow_id not in allowed_wf_ids
+            and (workflow_name is None or workflow_name not in allowed_wf_ids)
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail=f"API Key is not authorized to execute workflow '{workflow_id}'",
+            )
+
+    # 3. Check enabled status
+    if not workflow_is_enabled:
+        raise HTTPException(status_code=400, detail=f"Workflow '{workflow_id}' is disabled")
+
+    # 4. Serialize input payload
+    if isinstance(input_data, (dict, list)):
+        input_payload_str = json.dumps(input_data)
+    elif isinstance(input_data, str):
+        input_payload_str = input_data
+    else:
+        input_payload_str = str(input_data or "")
+
+    resolved_trace_id = trace_id or str(uuid.uuid4())
+    meta = metadata or {}
+
+    raw_user_status = getattr(current_user, "status", None)
+    user_data = {
+        "user_id": str(current_user.id),
+        "customer_id": current_user.customer_id,
+        "role": current_user.role,
+        "status": raw_user_status == "active" if isinstance(raw_user_status, str) else bool(raw_user_status if raw_user_status is not None else True),
+        "api_key_id": caller_api_key_id,
+    }
+    context: Dict[str, Any] = {
+        "user_data": user_data,
+        "metadata": meta,
+        "caller_domain": meta.get("caller_domain", "external"),
+    }
+
+    if http_request is not None:
+        extra: Dict[str, Any] = {
+            "workflow_id": workflow_id,
+            "execution_mode": execution_mode,
+            "user_id": user_data["user_id"],
+            "tenant_id": current_user.customer_id,
+            "role": current_user.role,
+            "api_key_id": caller_api_key_id,
+        }
+        if request_extra:
+            extra.update(request_extra)
+        context["request"] = extract_request_info(
+            http_request,
+            body=await http_request.body(),  # cached by Starlette after json()/body()
+            source=source,
+            trace_id=resolved_trace_id,
+            extra=extra,
+        )
+
+    runner = executor_fn or execute_dynamic_agent
+
+    # 5. Async execution mode
+    if str(execution_mode or "sync").lower() == "async":
+        asyncio.create_task(
+            runner(
+                workflow_dict,
+                input_payload_str,
+                resolved_trace_id,
+                context=context,
+            )
+        )
+        return WorkflowExecutionResponse(
+            status="accepted",
+            workflow_id=workflow_id,
+            trace_id=resolved_trace_id,
+            result={"message": "Workflow execution scheduled in background", "trace_id": resolved_trace_id},
+        )
+
+    # 6. Sync execution mode
+    try:
+        execution_res = await runner(
+            workflow_dict,
+            input_payload_str,
+            resolved_trace_id,
+            context=context,
+        )
+        return build_workflow_execution_response(
+            workflow_id=workflow_id,
+            trace_id=resolved_trace_id,
+            execution_res=execution_res,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("workflow_execution_failed", workflow_id=workflow_id, trace_id=resolved_trace_id, error=str(exc))
+        raise HTTPException(
+            status_code=500,
+            detail=f"Execution failed for workflow '{workflow_id}': {str(exc)}",
+        )

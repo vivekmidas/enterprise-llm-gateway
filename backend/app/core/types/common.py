@@ -17,6 +17,9 @@ class NodeOutput(BaseModel):
     trace_id: str
     #todo- need to change to accept any kind of data. e.g. binary, json, docs, pdfs etc...
     data: str
+    # Canonical parsed/typed node response (dict, list, primitive, binary, or error object)
+    # populated by BaseNode.run() and used by the workflow engine to replace final_response.
+    response: Any = None
     status: str = "success"  # "success" or "failure"
     error_message: Optional[str] = None
     error_code: int = 200  # Default to 2000 for successful node execution, can be overridden by specific nodes

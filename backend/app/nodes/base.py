@@ -1817,7 +1817,28 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
             self.logger.error("node_run_exception", name=self.name, error=str(e), trace_id=inp.trace_id, input=inp.model_dump())
             output = NodeOutput(trace_id=inp.trace_id, data=inp.data, error_code=500, status="failure", error_message=str(e))
 
-        # 6. Stamp timing metadata (authoritative: overrides any node-provided timing keys)
+        # 6. Populate canonical typed response (Any) returned to the workflow for replacement.
+        # On failure, emit structured error details; on success, preserve an explicit
+        # subclass-provided output.response or parse output.data into native Python types.
+        if output.status == "failure":
+            err_code = output.error_code if (output.error_code and output.error_code != 200) else 500
+            output.response = {
+                "error": output.error_message or "Node execution failed",
+                "error_code": err_code,
+                "agent_name": self.name,
+                "violations": list(output.violations or []),
+            }
+        elif output.response is None:
+            raw_data = output.data
+            if isinstance(raw_data, str) and raw_data:
+                try:
+                    output.response = json.loads(raw_data)
+                except Exception:
+                    output.response = raw_data
+            else:
+                output.response = raw_data
+
+        # 7. Stamp timing metadata (authoritative: overrides any node-provided timing keys)
         output.metadata = {**(output.metadata or {}), **build_timing_metadata(start_ts, perf_start=perf_start)}
         self.logger.info(
             "node_run_completed",

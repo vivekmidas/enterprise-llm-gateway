@@ -2,7 +2,6 @@ from fastapi import APIRouter, HTTPException, Response, status, Depends, Request
 from typing import Optional, List, Tuple, Any, Dict
 import json
 import time
-import asyncio
 import uuid
 import re
 from datetime import datetime, timezone
@@ -28,9 +27,8 @@ from app.workflows.store import (
 from sqlalchemy import select
 
 from app.workflows.service import save_workflow, delete_workflow, get_workflow, get_workflow_by_identifier, get_workflow_user_customer_id
-from app.workflows.executor import execute_dynamic_agent
+from app.workflows.executor import execute_dynamic_agent, run_workflow_execution
 from app.core.cache import trace_store
-from app.utils.request_utils import extract_request_info
 from app.workflows.class_models import WorkflowDefinition
 from app.api.auth.dependencies import get_current_user, require_resource_access, dynamic_api_guard
 
@@ -135,9 +133,6 @@ def _build_workflow_invocation_spec(workflow: WorkflowDefinition, fallback_custo
         base_path = str(e_props.get("base_path") or "").strip("/")
         if base_path:
             webhook_path = f"/webhooks/run/{base_path}"
-        if str(e_props.get("auth_mode") or "gateway_only").strip().lower() == "custom_header" and e_props.get("auth_token"):
-            hdr_name = str(e_props.get("auth_header_name") or "X-Webhook-Secret").strip() or "X-Webhook-Secret"
-            custom_auth_header_hint = f"{hdr_name}: <WEBHOOK_SECRET_TOKEN>"
 
         in_c = e_data.get("input_contract") or entry_node_dict.get("input_contract") or {}
         out_c = e_data.get("output_contract") or entry_node_dict.get("output_contract") or {}
@@ -311,165 +306,30 @@ async def execute_workflow_by_id(
     # 1. Resolve workflow by ID, name, or slug
     workflow = await get_workflow_by_identifier(workflow_id)
 
-    # ==========================================================================
-    # BLOCK COMMENT: STRICT 1:1 TENANT WORKFLOW AUTHORIZATION & KEY ATTRIBUTION
-    # Reference: EPIC-AUTH-001 / STORY-TENANT-KEY-OWNERSHIP-001
-    # Description:
-    #   Enforces strict 1:1 matching between `current_user.customer_id` and
-    #   `workflow.customer_id` for all non-system_admin callers (including all
-    #   tenant M2M API keys). Unassigned (`customer_id=None`) or cross-tenant
-    #   workflows fail closed with 403 Forbidden. Records `api_key_id` in trace
-    #   and request context for per-key usage tracking.
-    # ==========================================================================
-    # 2. Enforce tenant authorization
-    is_sysadmin = (
-        (current_user.role == "system_admin" or current_user.role_type == "system_admin")
-        and not current_user.api_key_id
+    # 2. Delegate authorization, context capture, execution, and universal response
+    #    formatting to the single core runner (PRD-EXEC-001 / FE-9).
+    return await run_workflow_execution(
+        workflow_dict=workflow.model_dump(),
+        workflow_id=workflow.id,
+        workflow_name=getattr(workflow, "name", None),
+        workflow_customer_id=workflow.customer_id,
+        workflow_is_enabled=workflow.is_enabled,
+        input_data=request.input_data,
+        current_user=current_user,
+        http_request=http_request,
+        execution_mode=request.execution_mode,
+        trace_id=request.trace_id,
+        metadata=request.metadata,
+        source="api",
+        executor_fn=execute_dynamic_agent,
     )
-    if not is_sysadmin:
-        if (
-            not current_user.customer_id
-            or workflow.customer_id is None
-            or str(workflow.customer_id) != str(current_user.customer_id)
-        ):
-            raise HTTPException(
-                status_code=403,
-                detail="Access denied: workflow belongs to another tenant or is not assigned to your tenant",
-            )
-
-    # 2b. Enforce API key workflow restrictions if configured
-    if current_user.allowed_workflow_ids is not None:
-        if workflow.id not in current_user.allowed_workflow_ids and getattr(workflow, "name", None) not in current_user.allowed_workflow_ids:
-            raise HTTPException(status_code=403, detail=f"API Key is not authorized to execute workflow '{workflow.id}'")
-
-    # 3. Check enabled status
-    if not workflow.is_enabled:
-        raise HTTPException(status_code=400, detail=f"Workflow '{workflow.id}' is disabled")
-
-    # 4. Serialize input payload
-    if isinstance(request.input_data, (dict, list)):
-        input_payload_str = json.dumps(request.input_data)
-    elif isinstance(request.input_data, str):
-        input_payload_str = request.input_data
-    else:
-        input_payload_str = str(request.input_data or "")
-
-    # DESIGN CHANGE: trace_id defaults to a plain uuid4 (collision-free) unless caller supplies one.
-    trace_id = request.trace_id or str(uuid.uuid4())
-
-    context = {
-        "user_data": {
-            "user_id": str(current_user.id),
-            "customer_id": current_user.customer_id,
-            "role": current_user.role,
-            "status": True,
-            "api_key_id": current_user.api_key_id,
-        },
-        "metadata": request.metadata or {},
-        "caller_domain": (request.metadata or {}).get("caller_domain", "external"),
-    }
-    # ==========================================================================
-    # DESIGN CHANGE (inbound request capture, all endpoints): sanitized request
-    # snapshot (socket + forwarded IPs, HTTP, client, payload hash, auth scheme
-    # w/o secrets) stored at workflow level in context["request"].
-    # ==========================================================================
-    if http_request is not None:
-        context["request"] = extract_request_info(
-            http_request,
-            body=await http_request.body(),  # cached by Starlette after body parsing
-            source="api",  # endpoint distinguished by "path"
-            trace_id=trace_id,
-            extra={
-                "workflow_id": workflow.id,
-                "execution_mode": request.execution_mode,
-                "user_id": str(current_user.id),
-                "tenant_id": current_user.customer_id,
-                "role": current_user.role,
-                "api_key_id": current_user.api_key_id,
-            },
-        )
-
-    workflow_dict = workflow.model_dump()
-
-    # 5. Handle Async Execution
-    if request.execution_mode.lower() == "async":
-        asyncio.create_task(
-            execute_dynamic_agent(
-                workflow_dict,
-                input_payload_str,
-                trace_id,
-                context=context,
-            )
-        )
-        return WorkflowExecutionResponse(
-            status="accepted",
-            workflow_id=workflow.id,
-            trace_id=trace_id,
-            result={"message": "Workflow execution scheduled in background", "trace_id": trace_id},
-        )
-
-    # 6. Handle Sync Execution
-    try:
-        execution_res = await execute_dynamic_agent(
-            workflow_dict,
-            input_payload_str,
-            trace_id,
-            context=context,
-        )
-
-        # PRD-EXEC-001 / FE-9: Return zero-duplication structured per-node I/O result
-        # ({final_node_id, nodes: [{node_id, agent_name, label, status, input, output}]})
-        # with direct flat JSON input and output payloads (no "data" wrapper envelope).
-        executed_records = execution_res.get("agents_executed") or []
-        nodes_result = []
-        for rec in executed_records:
-            if not isinstance(rec, dict):
-                continue
-            rec_meta = rec.get("metadata") or {}
-            nodes_result.append({
-                "node_id": rec.get("node_id"),
-                "agent_name": rec.get("agent_name"),
-                "label": rec.get("label") or rec_meta.get("label") or rec.get("agent_name"),
-                "status": rec.get("status") or rec_meta.get("status") or "success",
-                "input": rec.get("input"),
-                "output": rec.get("output"),
-            })
-
-        if nodes_result:
-            parsed_result: Any = {
-                "final_node_id": execution_res.get("final_node_id") or nodes_result[-1]["node_id"],
-                "nodes": nodes_result,
-            }
-        else:
-            final_response = execution_res.get("final_response")
-            parsed_result = final_response
-            if isinstance(final_response, str) and (final_response.startswith("{") or final_response.startswith("[")):
-                try:
-                    parsed_result = json.loads(final_response)
-                except Exception:
-                    parsed_result = final_response
-
-        return WorkflowExecutionResponse(
-            status=execution_res.get("status", "completed"),
-            workflow_id=workflow.id,
-            trace_id=trace_id,
-            latency_ms=execution_res.get("latency_ms"),
-            result=parsed_result,
-            violations=execution_res.get("violations", []),
-            error_message=execution_res.get("error_message") or None,
-        )
-    except Exception as exc:
-        logger.error("workflow_execution_failed", workflow_id=workflow.id, trace_id=trace_id, error=str(exc))
-        raise HTTPException(
-            status_code=500,
-            detail=f"Execution failed for workflow '{workflow.id}': {str(exc)}"
-        )
 
 
 @router.post(
     "/run/{workflow_slug:path}",
     response_model=WorkflowExecutionResponse,
-    summary="Alias to execute workflow by slug/name [EPIC-ARCH-001]"
+    deprecated=True,
+    summary="[Deprecated] Alias to execute workflow by slug/name [EPIC-ARCH-001]"
 )
 async def execute_workflow_by_slug(
     workflow_slug: str = Path(..., description="Workflow slug or identifier"),

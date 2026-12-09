@@ -80,7 +80,11 @@ class WorkflowState(BaseModel):
     metadata: Annotated[Dict[str, Any], merge_metadata] = {}
     violations: Annotated[List[str], operator.add] = []
     llm_response: Annotated[str, overwrite] = ""
-    final_response: Annotated[str, overwrite] = ""
+    # Replaced after every node execution (last-node-wins across whichever path executes).
+    # Typed as Any so nodes can return dicts, lists, primitives, or structured error objects.
+    final_response: Annotated[Any, overwrite] = None
+    error_message: Annotated[Optional[str], overwrite] = None
+    error_code: Annotated[Optional[int], overwrite] = None
     status: Annotated[str, overwrite] = "in_progress"
     # DESIGN CHANGE (shared state refactor): ordered execution log, one record per node run:
     # {"node_id", "agent_name", "label", "status", "input": {...}, "output": {...}, "metadata": {...timing, status, error...}}
