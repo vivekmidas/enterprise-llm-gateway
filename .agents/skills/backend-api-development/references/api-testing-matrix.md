@@ -18,6 +18,7 @@ Every new or modified endpoint under `backend/app/api/` must have pytest tests c
 ## 2. Test Architecture & Isolation Rules
 
 - **Never mutate the shared dev/production database:** Use an isolated SQLite async test engine (`sqlite+aiosqlite:///:memory:` or per-session test DB) or wrap each test in a transaction that rolls back after the test, injected via `app.dependency_overrides[get_db]`.
+- **Take a database checkpoint** Take a checkppint of the database beore every test and rollback after the test.
 - **Clean up `app.dependency_overrides`** in fixture teardown (`try ... finally: app.dependency_overrides.clear()`).
 - **Reset global caches between tests:** Clear `workflow_cache`, `_CACHED_ROUTE_RULES`, or mock Redis (`fakeredis` / stub) so tests never leak state across files.
 - **Test through the real ASGI stack:** Use `httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test")` so middleware, CORS headers, FastAPI dependencies, validation, and response serialization are all exercised together.
