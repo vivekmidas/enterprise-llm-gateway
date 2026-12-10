@@ -1,4 +1,5 @@
 import json
+import random
 import time
 import logging
 from typing import Any, Optional, Dict, ClassVar
@@ -172,14 +173,14 @@ class TraceStore:
             return None
 
     async def get_traces_in_range(
-        self, 
-        start_time: float, 
+        self,
+        start_time: float,
         limit: int = 100,
-        customer_id: Optional[int] = None,
+        customer_id: Optional[str] = None,
         user_id: Optional[str] = None,
-        workflow_id: Optional[str] = None
+        workflow_id: Optional[str] = None,
     ):
-        """Retrieve traces within a specific timestamp range, filtered by tenant/user and workflow."""
+        """Retrieve traces within a timestamp range using batched Redis MGET (no N+1 GET loop)."""
         try:
             # Determine which index to query based on role boundaries
             if customer_id is not None:
@@ -188,22 +189,89 @@ class TraceStore:
                 index_key = f"user:{user_id}:traces:index"
             else:
                 index_key = "traces:index"
-                
-            trace_ids = await self.client.zrevrangebyscore(index_key, "+inf", start_time, start=0, num=limit)
+
+            # When filtering by workflow_id in memory, fetch a slightly wider bounded window
+            fetch_count = min(max(limit * 4, 200), 1000) if workflow_id else min(max(limit, 1), 1000)
+            trace_ids = await self.client.zrevrangebyscore(index_key, "+inf", start_time, start=0, num=fetch_count)
+            if not trace_ids:
+                return []
+
+            keys = [f"trace:{tid}" for tid in trace_ids]
+            raw_payloads = await self.client.mget(keys)
             traces = []
-            for tid in trace_ids:
-                data = await self.client.get(f"trace:{tid}")
-                if data:
-                    trace_dict = json.loads(data)
-                    # Filter by workflow_id in memory if specified
-                    if workflow_id and trace_dict.get("workflow_id") != workflow_id:
-                        continue
-                    traces.append(trace_dict)
+            for data in raw_payloads:
+                if not data:
+                    continue
+                try:
+                    trace_dict = json.loads(data) if isinstance(data, str) else data
+                except Exception:
+                    continue
+                if workflow_id and trace_dict.get("workflow_id") != workflow_id:
+                    continue
+                traces.append(trace_dict)
+                if len(traces) >= limit:
+                    break
             return traces
         except Exception as e:
             logger.error(f"Failed to get traces in range: {e}")
             return []
 
+
+class StudioCache:
+    """Tenant-scoped Studio read-cache with version-token invalidation (zero KEYS *) and TTL jitter."""
+
+    @property
+    def client(self) -> redis.Redis:
+        return get_redis_client()
+
+    async def _get_version(self, tenant_scope: str) -> str:
+        ver_key = f"gw:studio:ver:{tenant_scope}"
+        try:
+            ver = await self.client.get(ver_key)
+            return str(ver) if ver else "1"
+        except Exception:
+            return "1"
+
+    async def get_json(self, domain: str, tenant_scope: str, entity_id: str) -> Optional[dict]:
+        try:
+            ver = await self._get_version(tenant_scope)
+            key = f"gw:studio:{domain}:v{ver}:{tenant_scope}:{entity_id}"
+            raw = await self.client.get(key)
+            if raw:
+                return json.loads(raw) if isinstance(raw, str) else raw
+            return None
+        except Exception as e:
+            logger.debug(f"Studio cache get fallback ({domain}): {e}")
+            return None
+
+    async def set_json(self, domain: str, tenant_scope: str, entity_id: str, payload: dict, ttl_seconds: int = 30) -> None:
+        try:
+            ver = await self._get_version(tenant_scope)
+            key = f"gw:studio:{domain}:v{ver}:{tenant_scope}:{entity_id}"
+            # Apply ±10% jitter to avoid synchronized expiry storms
+            jitter = max(1, int(ttl_seconds * 0.1))
+            effective_ttl = max(5, ttl_seconds + random.randint(-jitter, jitter))
+            await self.client.setex(key, effective_ttl, json.dumps(payload, default=str))
+        except Exception as e:
+            logger.debug(f"Studio cache set ignored ({domain}): {e}")
+
+    async def invalidate_tenant(self, tenant_id: Optional[str]) -> None:
+        """Bump version token for the tenant scope (and 'all' for system_admin views)."""
+        scopes = ["all"]
+        if tenant_id is not None and str(tenant_id).strip():
+            scopes.append(str(tenant_id).strip())
+        try:
+            pipe = self.client.pipeline()
+            for scope in scopes:
+                ver_key = f"gw:studio:ver:{scope}"
+                pipe.incr(ver_key)
+                pipe.expire(ver_key, 86400)
+            await pipe.execute()
+        except Exception as e:
+            logger.debug(f"Studio cache invalidation ignored: {e}")
+
+
 # Singletons for application-wide use
 workflow_cache = WorkflowCache()
 trace_store = TraceStore()
+studio_cache = StudioCache()

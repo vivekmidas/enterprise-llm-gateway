@@ -28,7 +28,7 @@ from sqlalchemy import select
 
 from app.workflows.service import save_workflow, delete_workflow, get_workflow, get_workflow_by_identifier, get_workflow_user_customer_id
 from app.workflows.executor import execute_dynamic_agent, run_workflow_execution
-from app.core.cache import trace_store
+from app.core.cache import trace_store, studio_cache
 from app.workflows.class_models import WorkflowDefinition
 from app.api.auth.dependencies import get_current_user, require_resource_access, dynamic_api_guard
 
@@ -674,11 +674,123 @@ async def import_workflows(
                 "status": "failed",
             })
 
+    await studio_cache.invalidate_tenant(target_customer_id)
     return {
         "status": "success",
         "imported_count": len([r for r in imported_results if r["status"] == "imported"]),
         "failed_count": len([r for r in imported_results if r["status"] == "failed"]),
         "workflows": imported_results,
+    }
+
+
+# ==============================================================================
+# BLOCK COMMENT: WORKFLOW / AGENT DUPLICATE (CLONE) ENDPOINT (STORY-AGENT-001)
+# Clones an existing workflow or agent within strict tenant scope with a fresh
+# ID, non-colliding "(Copy)" name, and suffixed webhook base_path.
+# ==============================================================================
+@router.post("/{workflow_id}/duplicate", response_model=dict, status_code=status.HTTP_201_CREATED)
+async def duplicate_workflow(
+    workflow_id: str,
+    current_user: User = Depends(dynamic_api_guard),
+):
+    from app.core.database import AsyncSessionLocal
+    from app.models.db_models import WorkflowDB, WorkflowNodePropertyDB
+
+    is_sysadmin = (
+        (current_user.role == "system_admin" or current_user.role_type == "system_admin")
+        and not current_user.api_key_id
+    )
+    source = await get_workflow(workflow_id)
+    if not is_sysadmin and (
+        source.customer_id is None
+        or str(source.customer_id) != str(current_user.customer_id)
+    ):
+        raise HTTPException(status_code=403, detail="Access denied to this workflow")
+
+    target_customer_id = source.customer_id if is_sysadmin else current_user.customer_id
+
+    async with AsyncSessionLocal() as session:
+        # Explicit column projection for collision check
+        name_res = await session.execute(
+            select(WorkflowDB.name).where(WorkflowDB.customer_id == target_customer_id)
+        )
+        existing_names = {str(row[0]).strip().lower() for row in name_res.fetchall() if row[0]}
+
+        # Load per-node saved properties to copy cleanly
+        prop_res = await session.execute(
+            select(
+                WorkflowNodePropertyDB.agent_node_id,
+                WorkflowNodePropertyDB.properties,
+            ).where(WorkflowNodePropertyDB.workflow_id == workflow_id)
+        )
+        saved_props_map = {
+            row[0]: dict(row[1]) if isinstance(row[1], dict) else {}
+            for row in prop_res.fetchall()
+            if row[0]
+        }
+
+    base_name = (source.name or "Untitled Workflow").strip()
+    candidate_name = f"{base_name} (Copy)"
+    counter = 2
+    while candidate_name.lower() in existing_names:
+        candidate_name = f"{base_name} (Copy {counter})"
+        counter += 1
+
+    slug = re.sub(r"[^a-zA-Z0-9]+", "_", candidate_name.lower()).strip("_") or "workflow"
+    new_workflow_id = f"{slug}_{uuid.uuid4().hex[:8]}"
+
+    # Suffix trigger webhook base_path on both properties bag and node data to prevent webhook collision
+    cloned_properties: Dict[str, Dict[str, Any]] = {}
+    for nid, nprops in {**(source.properties or {}), **saved_props_map}.items():
+        copied = dict(nprops) if isinstance(nprops, dict) else {}
+        if "base_path" in copied:
+            bp = str(copied.get("base_path") or "").strip("/")
+            if bp:
+                copied["base_path"] = f"{bp}_{uuid.uuid4().hex[:4]}"
+        cloned_properties[nid] = copied
+
+    cloned_nodes = []
+    for n in (source.nodes_structure or []):
+        nd = n.model_dump(mode="json") if hasattr(n, "model_dump") else dict(n)
+        nid = nd.get("id")
+        if nid in cloned_properties and "base_path" in cloned_properties[nid]:
+            if isinstance(nd.get("data"), dict) and isinstance(nd["data"].get("properties"), dict):
+                nd["data"]["properties"]["base_path"] = cloned_properties[nid]["base_path"]
+        cloned_nodes.append(nd)
+
+    cloned_def = WorkflowDefinition(
+        id=new_workflow_id,
+        name=candidate_name,
+        description=source.description or "",
+        category=source.category or "default",
+        entry_point=source.entry_point or "input_guard",
+        is_enabled=source.is_enabled,
+        is_runnable=source.is_runnable,
+        asset_type=getattr(source, "asset_type", "workflow") or "workflow",
+        tags=list(getattr(source, "tags", None) or []),
+        nodes_structure=cloned_nodes,
+        edges=list(source.edges or []),
+        properties=cloned_properties,
+        user_id=current_user.id,
+        customer_id=target_customer_id,
+        version="1",
+    )
+
+    saved = await save_workflow(cloned_def, customer_id=target_customer_id)
+    await studio_cache.invalidate_tenant(target_customer_id)
+    logger.info(
+        "duplicate_workflow_success",
+        source_workflow_id=workflow_id,
+        new_workflow_id=new_workflow_id,
+        tenant_id=target_customer_id,
+    )
+    return {
+        "id": saved.get("id", new_workflow_id),
+        "name": candidate_name,
+        "asset_type": cloned_def.asset_type,
+        "version": saved.get("version", 1),
+        "customer_id": target_customer_id,
+        "source_workflow_id": workflow_id,
     }
 
 
@@ -1117,7 +1229,9 @@ async def toggle_workflow_status(workflow_id: str, current_user: User = Depends(
     if current_user.role != "system_admin" and workflow.customer_id is not None and workflow.customer_id != current_user.customer_id:
         raise HTTPException(status_code=403, detail="Access denied to this workflow")
     try:
-        return await toggle_workflow_in_store(workflow_id)
+        res = await toggle_workflow_in_store(workflow_id)
+        await studio_cache.invalidate_tenant(workflow.customer_id)
+        return res
     except HTTPException:
         raise
     except Exception as e:
@@ -1182,6 +1296,7 @@ async def create_workflow(request: WorkflowSaveRequest, current_user: User = Dep
 
     try:
         saved_workflow = await save_workflow(workflow, customer_id=target_customer_id)
+        await studio_cache.invalidate_tenant(target_customer_id)
         hydrated_wf = workflow
         try:
             hydrated_wf = await get_workflow(request.id)
@@ -1215,6 +1330,7 @@ async def remove_workflow(workflow_id: str, request: Request, current_user: User
     if not success:
         logger.warning("remove_workflow_not_found", workflow_id=workflow_id, version=version)
         raise HTTPException(status_code=404, detail="Workflow not found")
+    await studio_cache.invalidate_tenant(current_user.customer_id)
     logger.info("remove_workflow_response", workflow_id=workflow_id, version=version, status="success")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

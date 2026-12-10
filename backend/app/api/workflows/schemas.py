@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -14,6 +14,8 @@ class WorkflowSaveRequest(BaseModel):
     edges: List[Dict[str, Any]] = Field(default_factory=list)
     category: Optional[str] = "default"
     customer_id: Optional[str] = None
+    asset_type: Literal["workflow", "agent"] = "workflow"
+    tags: List[str] = Field(default_factory=list)
 
 
 class WorkflowResponse(WorkflowSaveRequest):

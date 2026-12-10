@@ -161,6 +161,8 @@ def _build_workflow_definition_from_db(db_workflow: WorkflowDB) -> WorkflowDefin
         "category": db_workflow.category,
         "is_enabled": db_workflow.is_enabled,
         "is_runnable": getattr(db_workflow, "is_runnable", True),
+        "asset_type": getattr(db_workflow, "asset_type", None) or "workflow",
+        "tags": getattr(db_workflow, "tags", None) or [],
         "user_id": db_workflow.user_id,
         "customer_id": db_workflow.customer_id,
         "updated_at": db_workflow.updated_at,
@@ -844,10 +846,25 @@ async def save_workflow_to_store(
                     
                     sanitized_definition = _sanitize_workflow_definition(definition)
 
+                    # Auto-promote to 'agent' if graph contains an Autonomous Agent node (forward-compatible with STORY-AGENT-003)
+                    resolved_asset_type = getattr(sanitized_definition, "asset_type", "workflow") or "workflow"
+                    for n in (sanitized_definition.nodes_structure or []):
+                        nd = _node_to_dict(n)
+                        ndata = nd.get("data") or {}
+                        nprops = ndata.get("properties") or nd.get("properties") or {}
+                        ntype = str(ndata.get("node_type") or nprops.get("node_type") or nd.get("type") or "").upper()
+                        if ntype == "AGENT":
+                            resolved_asset_type = "agent"
+                            break
+
                     db_workflow.name = sanitized_definition.name
                     db_workflow.description = sanitized_definition.description or ""
                     db_workflow.version = int(sanitized_definition.version) if str(sanitized_definition.version).isdigit() else 1
                     db_workflow.is_enabled = sanitized_definition.is_enabled
+                    db_workflow.asset_type = resolved_asset_type
+                    db_workflow.tags = list(getattr(sanitized_definition, "tags", None) or [])
+                    if not getattr(db_workflow, "created_at", None):
+                        db_workflow.created_at = datetime.utcnow().isoformat()
                     db_workflow.is_runnable = sanitized_definition.is_runnable
                     db_workflow.category = sanitized_definition.category or "default"
                     

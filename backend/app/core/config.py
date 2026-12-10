@@ -10,6 +10,8 @@ class Settings(BaseSettings):
     REDIS_PASSWORD: str | None = None
     REDIS_CACHE_TTL: int = 3600 * 6  # 6 hours for compiled graphs
     ENVIRONMENT: str = "development"
+    # STORY-TENANT-PROTECT-001: Enables Select-All bulk tenant deletion ONLY when ENVIRONMENT is development/dev
+    ALLOW_BULK_TENANT_DELETE: bool = True
     # Changed default DATABASE_URL from SQLite to MySQL async connection string
     DATABASE_URL: str = "mysql+aiomysql://root:password@localhost:3306/enterprise_gateway"
     # ==========================================================================
@@ -70,6 +72,13 @@ class Settings(BaseSettings):
         "3. Do NOT use external training data, assumptions, or invented facts not present in Context.\n"
         "4. If no relevant information exists in the provided Context, reply: 'Information is not available in the provided document.'"
     )
+
+    @property
+    def is_bulk_tenant_delete_enabled(self) -> bool:
+        """Return True only in development environments when bulk tenant deletion is explicitly enabled."""
+        return self.ENVIRONMENT.strip().lower() in ("development", "dev") and bool(
+            self.ALLOW_BULK_TENANT_DELETE
+        )
 
     class Config:
         env_file = ".env"

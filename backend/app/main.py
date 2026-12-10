@@ -89,8 +89,10 @@ from app.api.admin.provider_presets import router as provider_presets_router
 from app.api.knowledge.ekp_router import router as ekp_router
 
 from app.api.roles.router import router as roles_router
+from app.api.studio.router import router as studio_router
 
 app.include_router(root_router)
+app.include_router(studio_router)
 app.include_router(agents_router)
 app.include_router(agents_router, prefix="/api")
 app.include_router(agents_router, prefix="/api/admin")

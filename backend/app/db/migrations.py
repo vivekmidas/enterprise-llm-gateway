@@ -63,6 +63,7 @@ DEFAULT_CUSTOMER = {
     "name": "Default Customer",
     "domain": "gateway.com",
     "status": "active",
+    "is_protected": True,
 }
 
 DEFAULT_USERS = [
@@ -249,7 +250,7 @@ MODULES_REGISTRY = [
         "display_order": 6,
         "actions": [
             {"action": "view", "is_route_guard": True, "label": "View Workflows", "description": "View workflow definitions", "api_path": "/workflows, /workflows/*, /workflows/*/invocation-spec, /workflows/*/nodes/*/properties, /workflows/traces/*, /admin/triggers, /api/admin/triggers, /api/workflows, /api/workflows/**, /api/admin/workflows, /api/admin/workflows/**", "http_methods": ["GET"]},
-            {"action": "create", "label": "Create / Import Workflow", "description": "Create or import workflows", "api_path": "/workflows, /workflows/import, /api/workflows, /api/workflows/import, /api/admin/workflows", "http_methods": ["POST"]},
+            {"action": "create", "label": "Create / Import Workflow", "description": "Create or import workflows", "api_path": "/workflows, /workflows/import, /workflows/*/duplicate, /api/workflows, /api/workflows/import, /api/workflows/*/duplicate, /api/admin/workflows", "http_methods": ["POST"]},
             {"action": "edit", "label": "Edit / Toggle Workflow", "description": "Modify workflow nodes, properties, or status", "api_path": "/workflows/*/nodes/*/properties, /workflows/*/toggle, /workflows/refresh-token, /api/workflows/**, /api/admin/workflows/**", "http_methods": ["PUT", "PATCH"]},
             {"action": "delete", "label": "Delete Workflow", "description": "Delete workflow definitions", "api_path": "/workflows/*, /api/workflows/*, /api/admin/workflows/*", "http_methods": ["DELETE"]},
             {"action": "execute", "label": "Execute Workflow", "description": "Trigger workflow execution runs", "api_path": "/workflows/*/execute, /workflows/run/**, /run/workflows/**, /webhooks/run/**, /api/workflows/*/execute", "http_methods": ["POST"]},
@@ -267,11 +268,50 @@ MODULES_REGISTRY = [
         "display_order": 22,
         "actions": [
             {"action": "view", "is_route_guard": True, "label": "Open Workflow Builder", "description": "Access visual workflow builder canvas", "api_path": "/workflows, /workflows/*, /workflows/*/invocation-spec, /workflows/*/nodes/*/properties, /workflows/traces/*, /api/workflows, /api/workflows/**", "http_methods": ["GET"]},
-            {"action": "create", "label": "Create Workflow Canvas", "description": "Create new workflows from builder", "api_path": "/workflows, /api/workflows", "http_methods": ["POST"]},
+            {"action": "create", "label": "Create Workflow Canvas", "description": "Create new workflows from builder", "api_path": "/workflows, /workflows/*/duplicate, /api/workflows, /api/workflows/*/duplicate", "http_methods": ["POST"]},
             {"action": "edit", "label": "Edit Workflow Canvas", "description": "Modify workflow canvas nodes and links", "api_path": "/workflows/*/nodes/*/properties, /workflows/*/toggle, /api/workflows/**", "http_methods": ["PUT", "PATCH"]},
             {"action": "delete", "label": "Delete Workflow Canvas", "description": "Delete workflows from builder", "api_path": "/workflows/*, /api/workflows/*", "http_methods": ["DELETE"]},
             {"action": "execute", "label": "Test / Execute Canvas", "description": "Run and test workflows in builder", "api_path": "/workflows/*/execute, /workflows/run/**, /run/workflows/**, /webhooks/run/**, /api/workflows/*/execute", "http_methods": ["POST"]},
             {"action": "manage", "label": "Full Builder Control", "description": "Full control over workflow builder", "api_path": "/workflows, /workflows/**, /api/workflows, /api/workflows/**", "http_methods": ["GET", "POST", "PUT", "PATCH", "DELETE"]},
+        ],
+    },
+    # =========================================================================
+    # BLOCK COMMENT: UNIFIED STUDIO CONTROL PANEL MODULE (STORY-AGENT-001)
+    # Grants post-login Studio hub navigation, overview/catalog reads,
+    # pin mutations, and user-scoped trace inspection/stop/replay.
+    # =========================================================================
+    {
+        "id": "studio_hub",
+        "module": "studio",
+        "submodule": "hub",
+        "label": "Studio Control Panel",
+        "description": "Unified post-login hub for Agents, Workflows, Tools, and Profiling",
+        "route_patterns": ["/studio", "/studio/**"],
+        "icon": "LayoutDashboard",
+        "display_order": 21,
+        "actions": [
+            {
+                "action": "view",
+                "is_route_guard": True,
+                "label": "Access Studio Control Panel",
+                "description": "View Studio overview, agents, workflows, tools, and execution profiling",
+                "api_path": "/api/studio, /api/studio/**, /api/observability/traces, /api/observability/traces/*",
+                "http_methods": ["GET"],
+            },
+            {
+                "action": "execute",
+                "label": "Interact & Pin in Studio",
+                "description": "Pin quick-launch assets and control active traces from Studio",
+                "api_path": "/api/studio/pins, /api/studio/pins/*, /api/observability/traces/*/stop, /api/observability/traces/*/restart",
+                "http_methods": ["POST", "DELETE"],
+            },
+            {
+                "action": "manage",
+                "label": "Full Studio Control",
+                "description": "Full control over Studio Control Panel APIs",
+                "api_path": "/api/studio, /api/studio/**",
+                "http_methods": ["GET", "POST", "PUT", "PATCH", "DELETE"],
+            },
         ],
     },
     {
@@ -459,6 +499,9 @@ ROLE_PRESETS = [
             "workflows:builder:delete",
             "workflows:builder:execute",
             "workflows:builder:manage",
+            "studio:hub:view",
+            "studio:hub:execute",
+            "studio:hub:manage",
             "admin:nodes:view",
             "admin:nodes:execute",
             # Disabled: `admin:nodes:clone` removed (EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001)
@@ -502,6 +545,8 @@ ROLE_PRESETS = [
             "workflows:builder:delete",
             "workflows:builder:execute",
             "workflows:builder:manage",
+            "studio:hub:view",
+            "studio:hub:execute",
             "admin:nodes:view",
             "admin:nodes:execute",
             # Disabled: Workflow Designer cannot mutate admin node configs (EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001)
@@ -1070,6 +1115,14 @@ def _refresh_customers_table(sync_conn):
         sync_conn.exec_driver_sql("ALTER TABLE customers ADD COLUMN settings JSON")
     if "allowed_domains" not in columns:
         sync_conn.exec_driver_sql("ALTER TABLE customers ADD COLUMN allowed_domains JSON")
+    if "is_protected" not in columns:
+        # STORY-TENANT-PROTECT-001: Default all existing tenants to unprotected (0), then protect built-in system/default tenants (1)
+        sync_conn.exec_driver_sql("ALTER TABLE customers ADD COLUMN is_protected BOOLEAN NOT NULL DEFAULT 0")
+        sync_conn.exec_driver_sql(
+            "UPDATE customers SET is_protected = 1 "
+            "WHERE LOWER(name) IN ('system', 'system account', 'system_account', 'default customer') "
+            "OR LOWER(domain) IN ('system', 'system_account')"
+        )
 
     indexes = inspector.get_indexes("customers")
     for idx in indexes:
@@ -1155,6 +1208,13 @@ def _refresh_workflows_table(sync_conn):
     columns = {column["name"] for column in inspector.get_columns("workflows")}
     if "is_runnable" not in columns:
         sync_conn.exec_driver_sql("ALTER TABLE workflows ADD COLUMN is_runnable BOOLEAN DEFAULT 1")
+    # STORY-AGENT-001: Add Studio classification, tags, and created_at columns idempotently
+    if "asset_type" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE workflows ADD COLUMN asset_type VARCHAR(32) NOT NULL DEFAULT 'workflow'")
+    if "tags" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE workflows ADD COLUMN tags JSON")
+    if "created_at" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE workflows ADD COLUMN created_at VARCHAR(100)")
 
 
 def _refresh_knowledge_documents_table(sync_conn):
@@ -1961,12 +2021,14 @@ async def seed_default_customer_and_admin(
                 name=DEFAULT_CUSTOMER["name"],
                 domain=DEFAULT_CUSTOMER["domain"],
                 status=DEFAULT_CUSTOMER["status"],
+                is_protected=DEFAULT_CUSTOMER.get("is_protected", True),
             )
             session.add(customer)
             await session.flush()
         elif force:
             customer.name = DEFAULT_CUSTOMER["name"]
             customer.status = DEFAULT_CUSTOMER["status"]
+            customer.is_protected = DEFAULT_CUSTOMER.get("is_protected", True)
             session.add(customer)
         else:
             if customer.name == "Gateway":

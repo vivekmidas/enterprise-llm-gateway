@@ -23,8 +23,9 @@ class WorkflowDefinition(BaseModel):
     entry_point: str = "input_guard"
     is_enabled: bool = True
     is_runnable: bool = True
-    #global_config: O[Dict[str, Any] = Field(default_factory=dict)  # profanity, PII thresholds, trace settings
-    #metadata: Dict[str, Any] = Field(default_factory=dict)
+    # STORY-AGENT-001: Studio classification ('workflow' | 'agent') and tags
+    asset_type: Literal["workflow", "agent"] = "workflow"
+    tags: List[str] = Field(default_factory=list)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
     model_config = ConfigDict(extra='allow')
     user_id: str

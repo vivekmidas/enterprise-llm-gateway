@@ -1,5 +1,6 @@
 # backend/app/api/admin/router.py
 from fastapi import APIRouter, HTTPException, status, Depends, Response
+from pydantic import BaseModel, ConfigDict, Field
 from typing import List, Dict, Any, Optional
 import structlog
 from sqlalchemy import select, delete, update, or_
@@ -7,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime
 
 import os
+from app.core.config import get_settings
 from app.nodes.registry import NodesRegistry
 from app.nodes.base import TriggerNode
 from app.nodes.built_in.webhook.base.base_webhook_agent import BaseWebhookAgent
@@ -138,248 +140,125 @@ async def stop_all_trigger_instances(node_name: str):
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to stop all instances for trigger node '{node_name}': {e}")
 
 
-@router.get("/customers", response_model=List[Dict[str, Any]])
-async def list_customers(
-     _: None = Depends(require_system_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    """Lists all customer tenants in the system (System Admin only)."""
-    result = await db.execute(select(CustomerDB))
-    customers = result.scalars().all()
-    return [
-        {
-            "id": c.id,
-            "name": c.name,
-            "domain": c.domain,
-            "allowed_domains": c.allowed_domains if c.allowed_domains is not None else [],
-            "status": c.status,
-            "icon": c.icon,
-            "color_schema": c.color_schema,
-            "custom_plugins_enabled": c.custom_plugins_enabled,
-            "plugin_storage_path": c.plugin_storage_path,
-            "email": c.email,
-            "address": c.address,
-            "contact_person": c.contact_person,
-            "settings": c.settings or {},
-            "dateadded": c.dateadded
-        } for c in customers
-    ]
+class CustomerSystemSettingsResponse(BaseModel):
+    """System-level configuration flags governing customer tenant administration."""
+
+    environment: str
+    allow_bulk_tenant_delete: bool
 
 
-@router.get("/customers/{customer_id}", response_model=Dict[str, Any])
-async def get_customer(
-    customer_id: str,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
-):
-    """Gets details for a specific customer tenant."""
-    is_sys_admin = (
-        (current_user.role or "").lower() == "system_admin"
-        or (current_user.role_type or "").lower() == "system_admin"
-        or "*:*:*" in (current_user.permissions or [])
-        or "admin:*:*" in (current_user.permissions or [])
+class BulkDeleteCustomersRequest(BaseModel):
+    """Strict request payload for development-only bulk tenant deletion."""
+
+    model_config = ConfigDict(extra="forbid")
+    customer_ids: List[str] = Field(..., min_length=1, max_length=200)
+
+
+class BulkDeleteSkippedItem(BaseModel):
+    """Details for a tenant exempted or skipped during bulk deletion."""
+
+    id: str
+    name: Optional[str] = None
+    reason: str
+
+
+class BulkDeleteCustomersResponse(BaseModel):
+    """Summary of deleted and exempted tenants from a bulk delete operation."""
+
+    deleted_ids: List[str]
+    skipped: List[BulkDeleteSkippedItem]
+
+
+def _parse_bool_flag(value: Any, field_name: str = "is_protected") -> bool:
+    """Coerce bool, 0/1 ints, or 'true'/'false'/'1'/'0' strings to a strict boolean."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in ("true", "1"):
+            return True
+        if normalized in ("false", "0"):
+            return False
+    raise HTTPException(
+        status_code=422,
+        detail=f"Invalid value for '{field_name}'. Expected true/false or 1/0.",
     )
-    if not is_sys_admin and str(current_user.customer_id) != str(customer_id):
+
+
+def _is_system_customer(name: Optional[str], domain: Optional[str]) -> bool:
+    """Return True if a tenant matches the built-in system account identifiers."""
+    norm_name = (name or "").strip().lower()
+    norm_domain = (domain or "").strip().lower()
+    return norm_name in ("system", "system account", "system_account") or norm_domain in (
+        "system",
+        "system_account",
+    )
+
+
+async def _validate_customer_deletable(
+    db: AsyncSession,
+    customer_id: str,
+) -> CustomerDB:
+    """
+    Validate that a customer tenant exists and is eligible for deletion.
+    Raises HTTPException (400/403/404) if deletion is disallowed.
+    """
+    if not customer_id or customer_id.strip() == "":
+        raise HTTPException(status_code=400, detail="System customer/account cannot be deleted")
+
+    result = await db.execute(
+        select(
+            CustomerDB.id,
+            CustomerDB.name,
+            CustomerDB.domain,
+            CustomerDB.is_protected,
+        ).where(CustomerDB.id == customer_id)
+    )
+    row = result.mappings().one_or_none()
+    if not row:
+        raise HTTPException(status_code=404, detail="Customer not found")
+
+    if _is_system_customer(row["name"], row["domain"]):
+        raise HTTPException(status_code=400, detail="System customer/account cannot be deleted")
+
+    # STORY-TENANT-PROTECT-001: Block deletion when tenant protection lock is active
+    if bool(row["is_protected"]):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access forbidden: cannot access another tenant's details",
+            detail="Protected tenant cannot be deleted. Unlock protection first.",
         )
-
-    result = await db.execute(select(CustomerDB).where(CustomerDB.id == customer_id))
-    customer = result.scalar_one_or_none()
-    if not customer:
-        raise HTTPException(status_code=404, detail="Customer not found")
-
-    return {
-        "id": customer.id,
-        "name": customer.name,
-        "domain": customer.domain,
-        "allowed_domains": customer.allowed_domains or [],
-        "status": customer.status,
-        "icon": customer.icon,
-        "color_schema": customer.color_schema,
-        "custom_plugins_enabled": customer.custom_plugins_enabled,
-        "plugin_storage_path": customer.plugin_storage_path,
-        "email": customer.email,
-        "address": customer.address,
-        "contact_person": customer.contact_person,
-        "settings": customer.settings or {},
-        "dateadded": customer.dateadded,
-    }
-
-
-@router.post("/customers", response_model=dict, status_code=201)
-async def create_customer(
-    customer_data: dict,
-    current_user: User = Depends(require_system_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    """Creates a new customer tenant (System Admin only)."""
-    name = customer_data.get("name")
-    raw_domain = customer_data.get("domain")
-    domain = raw_domain.strip().lower() if raw_domain and isinstance(raw_domain, str) and raw_domain.strip() else None
-    allowed_domains = customer_data.get("allowed_domains", [])
-    
-    if not name:
-        raise HTTPException(status_code=400, detail="Name is required")
-        
-    dup = await db.execute(select(CustomerDB).where(CustomerDB.name == name))
-    if dup.scalar_one_or_none():
-        raise HTTPException(status_code=400, detail="Customer with this name already exists")
-        
-    new_cust = CustomerDB(
-        name=name,
-        domain=domain,
-        allowed_domains=allowed_domains,
-        icon=customer_data.get("icon"),
-        color_schema=customer_data.get("color_schema"),
-        custom_plugins_enabled=customer_data.get("custom_plugins_enabled", False),
-        plugin_storage_path=customer_data.get("plugin_storage_path"),
-        email=customer_data.get("email"),
-        address=customer_data.get("address"),
-        contact_person=customer_data.get("contact_person"),
-        settings=customer_data.get("settings") or {},
-        status="active"
-    )
-    db.add(new_cust)
-    await db.commit()
-    await db.refresh(new_cust)
-    
-    # Explicitly assign all existing global nodes to the new customer
-    from app.models.db_models import NodeDB, CustomerNodeDB
-    nodes_result = await db.execute(select(NodeDB))
-    all_nodes = nodes_result.scalars().all()
-    for node in all_nodes:
-        cust_node = CustomerNodeDB(
-            customer_id=new_cust.id,
-            node_name=node.name,
-            properties={},
-            is_enabled=True
-        )
-        db.add(cust_node)
-    await db.commit()
-
-    return {
-        "id": new_cust.id,
-        "name": new_cust.name,
-        "domain": new_cust.domain,
-        "allowed_domains": new_cust.allowed_domains or [],
-        "icon": new_cust.icon,
-        "color_schema": new_cust.color_schema,
-        "custom_plugins_enabled": new_cust.custom_plugins_enabled,
-        "plugin_storage_path": new_cust.plugin_storage_path,
-        "email": new_cust.email,
-        "address": new_cust.address,
-        "contact_person": new_cust.contact_person,
-        "settings": new_cust.settings or {},
-    }
-
-
-@router.put("/customers/{customer_id}", response_model=dict)
-async def update_customer(
-    customer_id: str,
-    customer_data: dict,
-    current_user: User = Depends(require_system_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    """Updates customer details (System Admin only)."""
-    result = await db.execute(select(CustomerDB).where(CustomerDB.id == customer_id))
-    customer = result.scalar_one_or_none()
-    if not customer:
-        raise HTTPException(status_code=404, detail="Customer not found")
-        
-    if "name" in customer_data:
-        customer.name = customer_data["name"]
-    if "domain" in customer_data:
-        raw_domain = customer_data["domain"]
-        customer.domain = raw_domain.strip().lower() if raw_domain and isinstance(raw_domain, str) and raw_domain.strip() else None
-    if "allowed_domains" in customer_data:
-        customer.allowed_domains = customer_data["allowed_domains"]
-    if "icon" in customer_data:
-        customer.icon = customer_data["icon"]
-    if "color_schema" in customer_data:
-        customer.color_schema = customer_data["color_schema"]
-    if "status" in customer_data:
-        customer.status = customer_data["status"]
-    if "custom_plugins_enabled" in customer_data:
-        customer.custom_plugins_enabled = customer_data["custom_plugins_enabled"]
-    if "plugin_storage_path" in customer_data:
-        customer.plugin_storage_path = customer_data["plugin_storage_path"]
-    if "email" in customer_data:
-        customer.email = customer_data["email"]
-    if "address" in customer_data:
-        customer.address = customer_data["address"]
-    if "contact_person" in customer_data:
-        customer.contact_person = customer_data["contact_person"]
-    if "settings" in customer_data:
-        from sqlalchemy.orm.attributes import flag_modified
-        merged_settings = dict(customer.settings or {})
-        if isinstance(customer_data["settings"], dict):
-            merged_settings.update(customer_data["settings"])
-        customer.settings = merged_settings
-        flag_modified(customer, "settings")
-        
-    customer.dateupdated = datetime.utcnow().isoformat()
-    await db.commit()
-    await db.refresh(customer)
-    
-    return {
-        "id": customer.id,
-        "name": customer.name,
-        "domain": customer.domain,
-        "allowed_domains": customer.allowed_domains or [],
-        "icon": customer.icon,
-        "color_schema": customer.color_schema,
-        "status": customer.status,
-        "custom_plugins_enabled": customer.custom_plugins_enabled,
-        "plugin_storage_path": customer.plugin_storage_path,
-        "email": customer.email,
-        "address": customer.address,
-        "contact_person": customer.contact_person,
-        "settings": customer.settings or {},
-    }
-
-
-@router.delete("/customers/{customer_id}", status_code=204)
-async def delete_customer(
-    customer_id: str,
-    current_user: User = Depends(require_system_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    """Deletes a customer tenant (System Admin only)."""
-    if customer_id == "":
-        raise HTTPException(status_code=400, detail="System customer/account cannot be deleted")
-
-    result = await db.execute(select(CustomerDB).where(CustomerDB.id == customer_id))
-    customer = result.scalar_one_or_none()
-    if not customer:
-        raise HTTPException(status_code=404, detail="Customer not found")
-        
-    if customer.name.lower() in ("system", "system account", "system_account") or (customer.domain and customer.domain.lower() in ("system", "system_account")):
-        raise HTTPException(status_code=400, detail="System customer/account cannot be deleted")
 
     # Check if there are any system admin users under this customer
     sys_admin_check = await db.execute(
-        select(UserDB).where(UserDB.customer_id == customer_id, UserDB.role == "system_admin")
+        select(UserDB.id).where(UserDB.customer_id == customer_id, UserDB.role == "system_admin").limit(1)
     )
-    if sys_admin_check.scalars().first():
+    if sys_admin_check.scalar_one_or_none():
         raise HTTPException(status_code=400, detail="Customers with system admin users cannot be deleted")
 
+    return row
+
+
+async def _delete_customer_cascade(db: AsyncSession, customer_id: str) -> None:
+    """
+    Remove Qdrant vectors, uploaded files, child tables, roles, users, and the customer row
+    for a tenant that has already passed `_validate_customer_deletable`.
+    """
     # ==============================================================================
     # 1. QDRANT VECTOR DB CLEANUP
     # ==============================================================================
     try:
         logger.info(f"Deleting customer {customer_id} from Qdrant")
         col_res = await db.execute(
-            select(KnowledgeCollectionDB).where(KnowledgeCollectionDB.customer_id == customer_id)
+            select(KnowledgeCollectionDB.name).where(KnowledgeCollectionDB.customer_id == customer_id)
         )
-        collections = col_res.scalars().all()
-        for coll in collections:
-            if coll.name:
+        for coll_name in col_res.scalars().all():
+            if coll_name:
                 try:
-                    await vector_store.delete_collection(coll.name)
+                    await vector_store.delete_collection(coll_name)
                 except Exception as e:
-                    logger.error("qdrant_collection_delete_failed", extra={"collection": coll.name, "error": str(e)})
+                    logger.error("qdrant_collection_delete_failed", extra={"collection": coll_name, "error": str(e)})
 
         try:
             await vector_store.delete_customer_points(customer_id)
@@ -394,25 +273,24 @@ async def delete_customer(
     try:
         logger.info(f"Deleting customer {customer_id} files from KB")
         kb_docs_res = await db.execute(
-            select(KnowledgeDocumentDB).where(KnowledgeDocumentDB.customer_id == customer_id)
+            select(KnowledgeDocumentDB.file_path).where(KnowledgeDocumentDB.customer_id == customer_id)
         )
-        for kb_doc in kb_docs_res.scalars().all():
-            if kb_doc.file_path and os.path.exists(kb_doc.file_path):
+        for file_path in kb_docs_res.scalars().all():
+            if file_path and os.path.exists(file_path):
                 try:
-                    os.remove(kb_doc.file_path)
+                    os.remove(file_path)
                 except Exception as fe:
-                    logger.error("failed_to_delete_kb_file", extra={"file_path": kb_doc.file_path, "error": str(fe)})
+                    logger.error("failed_to_delete_kb_file", extra={"file_path": file_path, "error": str(fe)})
 
         ekp_docs_res = await db.execute(
-            select(EKPDocumentDB).where(EKPDocumentDB.tenant_id == customer_id)
+            select(EKPDocumentDB.file_path).where(EKPDocumentDB.tenant_id == customer_id)
         )
-        ekp_docs = ekp_docs_res.scalars().all()
-        for ekp_doc in ekp_docs:
-            if ekp_doc.file_path and os.path.exists(ekp_doc.file_path):
+        for file_path in ekp_docs_res.scalars().all():
+            if file_path and os.path.exists(file_path):
                 try:
-                    os.remove(ekp_doc.file_path)
+                    os.remove(file_path)
                 except Exception as fe:
-                    logger.error("failed_to_delete_ekp_file", extra={"file_path": ekp_doc.file_path, "error": str(fe)})
+                    logger.error("failed_to_delete_ekp_file", extra={"file_path": file_path, "error": str(fe)})
     except Exception as e:
         logger.error("file_cleanup_error", extra={"customer_id": customer_id, "error": str(e)})
 
@@ -430,9 +308,9 @@ async def delete_customer(
         await db.execute(delete(EKPApprovalHistoryDB).where(EKPApprovalHistoryDB.document_id.in_(ekp_doc_ids)))
         await db.execute(delete(EKPDocumentReviewDB).where(EKPDocumentReviewDB.document_id.in_(ekp_doc_ids)))
         await db.execute(delete(EKPAuditLogDB).where(EKPAuditLogDB.document_id.in_(ekp_doc_ids)))
-    else: 
+    else:
         logger.info(f"No EKP documents found for customer {customer_id} in EKP child tables. Skipping EKP child table cleanup.")
-        
+
     await db.execute(delete(EKPDocumentDB).where(EKPDocumentDB.tenant_id == customer_id))
 
     # ==============================================================================
@@ -475,12 +353,12 @@ async def delete_customer(
     await db.execute(delete(JobDB).where(JobDB.customer_id == customer_id))
     await db.execute(delete(SavedQueryDB).where(SavedQueryDB.customer_id == customer_id))
     await db.execute(delete(APIKeyDB).where(APIKeyDB.customer_id == customer_id))
-    
-    logger.info(f"Deleting customer users for customer id {customer_id}")
-    await db.execute(delete(UserDB).where(UserDB.customer_id == customer_id))
+
     # ==============================================================================
     # 8. ROLES & PERMISSIONS CLEANUP
     # ==============================================================================
+    logger.info(f"Deleting customer users for customer id {customer_id}")
+    await db.execute(delete(UserDB).where(UserDB.customer_id == customer_id))
     logger.info(f"Deleting customer roles and role permissions for customer id {customer_id}")
     role_res = await db.execute(select(RoleDB.id).where(RoleDB.customer_id == customer_id))
     role_ids = role_res.scalars().all()
@@ -495,12 +373,377 @@ async def delete_customer(
     await db.execute(update(AuditLogDB).where(AuditLogDB.customer_id == customer_id).values(customer_id=None))
 
     # ==============================================================================
-    # 10. USERS & CUSTOMER RECORD DELETION
+    # 10. CUSTOMER RECORD DELETION
     # ==============================================================================
-    logger.info(f"Deleting customer users for customer id {customer_id}")
-    await db.execute(delete(UserDB).where(UserDB.customer_id == customer_id))
     logger.info(f"Deleting customer record for customer id {customer_id}")
     await db.execute(delete(CustomerDB).where(CustomerDB.id == customer_id))
+
+
+@router.get("/customers/system-settings", response_model=CustomerSystemSettingsResponse)
+async def get_customer_system_settings(
+    _: None = Depends(require_system_admin),
+):
+    """
+    Returns config-backed customer administration flags (System Admin only).
+    Bulk deletion is active only when ENVIRONMENT is development/dev and ALLOW_BULK_TENANT_DELETE=True.
+    """
+    settings = get_settings()
+    return CustomerSystemSettingsResponse(
+        environment=settings.ENVIRONMENT,
+        allow_bulk_tenant_delete=settings.is_bulk_tenant_delete_enabled,
+    )
+
+
+@router.post("/customers/bulk-delete", response_model=BulkDeleteCustomersResponse)
+async def bulk_delete_customers(
+    payload: BulkDeleteCustomersRequest,
+    current_user: User = Depends(require_system_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Deletes multiple non-protected tenants in one request (System Admin only, dev environments only).
+    Protected tenants, built-in system accounts, and tenants with system_admin users are always exempted.
+    """
+    settings = get_settings()
+    if not settings.is_bulk_tenant_delete_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bulk tenant deletion is disabled in the current environment/configuration.",
+        )
+
+    # Deduplicate while preserving order
+    unique_ids = list(dict.fromkeys(cid.strip() for cid in payload.customer_ids if cid and cid.strip()))
+    if not unique_ids:
+        raise HTTPException(status_code=400, detail="At least one valid customer_id is required.")
+
+    # Project only needed columns in a single batch query
+    rows = (
+        await db.execute(
+            select(
+                CustomerDB.id,
+                CustomerDB.name,
+                CustomerDB.domain,
+                CustomerDB.is_protected,
+            ).where(CustomerDB.id.in_(unique_ids))
+        )
+    ).mappings().all()
+    rows_by_id = {row["id"]: row for row in rows}
+
+    # Pre-fetch any customer IDs containing system_admin users in one query
+    sys_admin_cust_ids = set(
+        (
+            await db.execute(
+                select(UserDB.customer_id)
+                .where(UserDB.customer_id.in_(unique_ids), UserDB.role == "system_admin")
+                .distinct()
+            )
+        ).scalars().all()
+    )
+
+    deleted_ids: List[str] = []
+    skipped: List[BulkDeleteSkippedItem] = []
+
+    for cid in unique_ids:
+        row = rows_by_id.get(cid)
+        if not row:
+            skipped.append(BulkDeleteSkippedItem(id=cid, reason="Customer not found"))
+            continue
+        if _is_system_customer(row["name"], row["domain"]):
+            skipped.append(
+                BulkDeleteSkippedItem(
+                    id=cid,
+                    name=row["name"],
+                    reason="System customer/account cannot be deleted",
+                )
+            )
+            continue
+        if bool(row["is_protected"]):
+            skipped.append(
+                BulkDeleteSkippedItem(
+                    id=cid,
+                    name=row["name"],
+                    reason="Protected tenant cannot be deleted",
+                )
+            )
+            continue
+        if cid in sys_admin_cust_ids:
+            skipped.append(
+                BulkDeleteSkippedItem(
+                    id=cid,
+                    name=row["name"],
+                    reason="Customers with system admin users cannot be deleted",
+                )
+            )
+            continue
+
+        await _delete_customer_cascade(db, cid)
+        deleted_ids.append(cid)
+
+    if deleted_ids:
+        await db.commit()
+
+    return BulkDeleteCustomersResponse(deleted_ids=deleted_ids, skipped=skipped)
+
+
+@router.get("/customers", response_model=List[Dict[str, Any]])
+async def list_customers(
+     _: None = Depends(require_system_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    """Lists all customer tenants in the system (System Admin only) using explicit column projection."""
+    result = await db.execute(
+        select(
+            CustomerDB.id,
+            CustomerDB.name,
+            CustomerDB.domain,
+            CustomerDB.allowed_domains,
+            CustomerDB.status,
+            CustomerDB.icon,
+            CustomerDB.color_schema,
+            CustomerDB.custom_plugins_enabled,
+            CustomerDB.plugin_storage_path,
+            CustomerDB.email,
+            CustomerDB.address,
+            CustomerDB.contact_person,
+            CustomerDB.settings,
+            CustomerDB.dateadded,
+            CustomerDB.is_protected,
+        )
+    )
+    customers = result.mappings().all()
+    return [
+        {
+            "id": c["id"],
+            "name": c["name"],
+            "domain": c["domain"],
+            "allowed_domains": c["allowed_domains"] if c["allowed_domains"] is not None else [],
+            "status": c["status"],
+            "icon": c["icon"],
+            "color_schema": c["color_schema"],
+            "custom_plugins_enabled": c["custom_plugins_enabled"],
+            "plugin_storage_path": c["plugin_storage_path"],
+            "email": c["email"],
+            "address": c["address"],
+            "contact_person": c["contact_person"],
+            "settings": c["settings"] or {},
+            "dateadded": c["dateadded"],
+            "is_protected": bool(c["is_protected"]),
+        } for c in customers
+    ]
+
+
+@router.get("/customers/{customer_id}", response_model=Dict[str, Any])
+async def get_customer(
+    customer_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Gets details for a specific customer tenant."""
+    is_sys_admin = (
+        (current_user.role or "").lower() == "system_admin"
+        or (current_user.role_type or "").lower() == "system_admin"
+        or "*:*:*" in (current_user.permissions or [])
+        or "admin:*:*" in (current_user.permissions or [])
+    )
+    if not is_sys_admin and str(current_user.customer_id) != str(customer_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access forbidden: cannot access another tenant's details",
+        )
+
+    result = await db.execute(
+        select(
+            CustomerDB.id,
+            CustomerDB.name,
+            CustomerDB.domain,
+            CustomerDB.allowed_domains,
+            CustomerDB.status,
+            CustomerDB.icon,
+            CustomerDB.color_schema,
+            CustomerDB.custom_plugins_enabled,
+            CustomerDB.plugin_storage_path,
+            CustomerDB.email,
+            CustomerDB.address,
+            CustomerDB.contact_person,
+            CustomerDB.settings,
+            CustomerDB.dateadded,
+            CustomerDB.is_protected,
+        ).where(CustomerDB.id == customer_id)
+    )
+    customer = result.mappings().one_or_none()
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found")
+
+    return {
+        "id": customer["id"],
+        "name": customer["name"],
+        "domain": customer["domain"],
+        "allowed_domains": customer["allowed_domains"] or [],
+        "status": customer["status"],
+        "icon": customer["icon"],
+        "color_schema": customer["color_schema"],
+        "custom_plugins_enabled": customer["custom_plugins_enabled"],
+        "plugin_storage_path": customer["plugin_storage_path"],
+        "email": customer["email"],
+        "address": customer["address"],
+        "contact_person": customer["contact_person"],
+        "settings": customer["settings"] or {},
+        "dateadded": customer["dateadded"],
+        "is_protected": bool(customer["is_protected"]),
+    }
+
+
+@router.post("/customers", response_model=dict, status_code=201)
+async def create_customer(
+    customer_data: dict,
+    current_user: User = Depends(require_system_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    """Creates a new customer tenant (System Admin only)."""
+    name = customer_data.get("name")
+    raw_domain = customer_data.get("domain")
+    domain = raw_domain.strip().lower() if raw_domain and isinstance(raw_domain, str) and raw_domain.strip() else None
+    allowed_domains = customer_data.get("allowed_domains", [])
+    # STORY-TENANT-PROTECT-001: Defaults to False (unprotected); accepts bool or 0/1
+    is_protected = (
+        _parse_bool_flag(customer_data["is_protected"], "is_protected")
+        if "is_protected" in customer_data and customer_data["is_protected"] is not None
+        else False
+    )
+
+    if not name:
+        raise HTTPException(status_code=400, detail="Name is required")
+
+    dup = await db.execute(select(CustomerDB.id).where(CustomerDB.name == name).limit(1))
+    if dup.scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="Customer with this name already exists")
+
+    new_cust = CustomerDB(
+        name=name,
+        domain=domain,
+        allowed_domains=allowed_domains,
+        icon=customer_data.get("icon"),
+        color_schema=customer_data.get("color_schema"),
+        custom_plugins_enabled=customer_data.get("custom_plugins_enabled", False),
+        plugin_storage_path=customer_data.get("plugin_storage_path"),
+        email=customer_data.get("email"),
+        address=customer_data.get("address"),
+        contact_person=customer_data.get("contact_person"),
+        settings=customer_data.get("settings") or {},
+        status="active",
+        is_protected=is_protected,
+    )
+    db.add(new_cust)
+    await db.commit()
+    await db.refresh(new_cust)
+
+    # Explicitly assign all existing global nodes to the new customer
+    from app.models.db_models import NodeDB, CustomerNodeDB
+    nodes_result = await db.execute(select(NodeDB.name))
+    for node_name in nodes_result.scalars().all():
+        cust_node = CustomerNodeDB(
+            customer_id=new_cust.id,
+            node_name=node_name,
+            properties={},
+            is_enabled=True
+        )
+        db.add(cust_node)
+    await db.commit()
+
+    return {
+        "id": new_cust.id,
+        "name": new_cust.name,
+        "domain": new_cust.domain,
+        "allowed_domains": new_cust.allowed_domains or [],
+        "icon": new_cust.icon,
+        "color_schema": new_cust.color_schema,
+        "custom_plugins_enabled": new_cust.custom_plugins_enabled,
+        "plugin_storage_path": new_cust.plugin_storage_path,
+        "email": new_cust.email,
+        "address": new_cust.address,
+        "contact_person": new_cust.contact_person,
+        "settings": new_cust.settings or {},
+        "is_protected": bool(new_cust.is_protected),
+    }
+
+
+@router.put("/customers/{customer_id}", response_model=dict)
+async def update_customer(
+    customer_id: str,
+    customer_data: dict,
+    current_user: User = Depends(require_system_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    """Updates customer details including is_protected lock state (System Admin only)."""
+    result = await db.execute(select(CustomerDB).where(CustomerDB.id == customer_id))
+    customer = result.scalar_one_or_none()
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found")
+
+    if "name" in customer_data:
+        customer.name = customer_data["name"]
+    if "domain" in customer_data:
+        raw_domain = customer_data["domain"]
+        customer.domain = raw_domain.strip().lower() if raw_domain and isinstance(raw_domain, str) and raw_domain.strip() else None
+    if "allowed_domains" in customer_data:
+        customer.allowed_domains = customer_data["allowed_domains"]
+    if "icon" in customer_data:
+        customer.icon = customer_data["icon"]
+    if "color_schema" in customer_data:
+        customer.color_schema = customer_data["color_schema"]
+    if "status" in customer_data:
+        customer.status = customer_data["status"]
+    if "custom_plugins_enabled" in customer_data:
+        customer.custom_plugins_enabled = customer_data["custom_plugins_enabled"]
+    if "plugin_storage_path" in customer_data:
+        customer.plugin_storage_path = customer_data["plugin_storage_path"]
+    if "email" in customer_data:
+        customer.email = customer_data["email"]
+    if "address" in customer_data:
+        customer.address = customer_data["address"]
+    if "contact_person" in customer_data:
+        customer.contact_person = customer_data["contact_person"]
+    if "is_protected" in customer_data and customer_data["is_protected"] is not None:
+        customer.is_protected = _parse_bool_flag(customer_data["is_protected"], "is_protected")
+    if "settings" in customer_data:
+        from sqlalchemy.orm.attributes import flag_modified
+        merged_settings = dict(customer.settings or {})
+        if isinstance(customer_data["settings"], dict):
+            merged_settings.update(customer_data["settings"])
+        customer.settings = merged_settings
+        flag_modified(customer, "settings")
+
+    customer.dateupdated = datetime.utcnow().isoformat()
+    await db.commit()
+    await db.refresh(customer)
+
+    return {
+        "id": customer.id,
+        "name": customer.name,
+        "domain": customer.domain,
+        "allowed_domains": customer.allowed_domains or [],
+        "icon": customer.icon,
+        "color_schema": customer.color_schema,
+        "status": customer.status,
+        "custom_plugins_enabled": customer.custom_plugins_enabled,
+        "plugin_storage_path": customer.plugin_storage_path,
+        "email": customer.email,
+        "address": customer.address,
+        "contact_person": customer.contact_person,
+        "settings": customer.settings or {},
+        "is_protected": bool(customer.is_protected),
+    }
+
+
+@router.delete("/customers/{customer_id}", status_code=204)
+async def delete_customer(
+    customer_id: str,
+    current_user: User = Depends(require_system_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    """Deletes an unprotected customer tenant (System Admin only)."""
+    await _validate_customer_deletable(db, customer_id)
+    await _delete_customer_cascade(db, customer_id)
     await db.commit()
     return Response(status_code=204)
 

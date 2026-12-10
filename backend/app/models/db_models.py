@@ -1,7 +1,7 @@
 import uuid
 import os
 import time
-from sqlalchemy import Column, String, JSON, Integer, Boolean, Float, ForeignKey, Text, DateTime, Enum
+from sqlalchemy import Column, String, JSON, Integer, Boolean, Float, ForeignKey, Text, DateTime, Enum, UniqueConstraint
 from app.core.database import Base
 from datetime import datetime
 from sqlalchemy.sql import func
@@ -55,6 +55,8 @@ class CustomerDB(Base):
     document_types = Column(JSON, nullable=True, default=list)
     settings = Column(JSON, nullable=True, default=dict)
     allowed_domains = Column(JSON, nullable=True, default=list)  # Allowed top-level modules e.g. ["legal"]
+    # STORY-TENANT-PROTECT-001: Guard tenants against accidental single or bulk deletion (defaults to unprotected)
+    is_protected = Column(Boolean, default=False, nullable=False)
 
 
 class UserDB(Base):
@@ -214,11 +216,29 @@ class WorkflowDB(Base):
     category = Column(String(255), nullable=True)
     nodes_structure = Column(Text, nullable=True)
     definition = Column(JSON, nullable=True)
+    created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
     updated_at = Column(String(100))
     is_enabled = Column(Boolean, default=True)
     is_runnable = Column(Boolean, default=True)
+    # STORY-AGENT-001: Explicit Studio classification ('workflow' | 'agent') + searchable tags
+    asset_type = Column(String(32), default="workflow", nullable=False, index=True)
+    tags = Column(JSON, nullable=True, default=list)
     customer_id = Column(String(36), ForeignKey("customers.id"), nullable=True, index=True)
     user_id = Column(String(36), nullable=True, index=True) # User ID of the creator
+
+
+class UserPinnedAssetDB(Base):
+    """Per-user pinned Agents/Workflows displayed in the Studio Overview Quick Launch row."""
+    __tablename__ = "user_pinned_assets"
+    __table_args__ = (
+        UniqueConstraint("user_id", "workflow_id", name="uq_user_pinned_asset"),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=True, index=True)
+    workflow_id = Column(String(255), ForeignKey("workflows.id", ondelete="CASCADE"), nullable=False, index=True)
+    pinned_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
     
 
 class WorkflowNodePropertyDB(Base):

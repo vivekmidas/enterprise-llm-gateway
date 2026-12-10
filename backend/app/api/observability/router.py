@@ -11,29 +11,39 @@ from app.core.types.users import User
 
 router = APIRouter(prefix="/api/observability", dependencies=[Depends(dynamic_api_guard)])
 
+def _is_sysadmin(user: User) -> bool:
+    return (user.role or "").lower() == "system_admin" or (getattr(user, "role_type", None) or "").lower() == "system_admin"
+
+
+def _is_tenant_admin(user: User) -> bool:
+    return (user.role or "").lower() in ("admin", "tenant_admin") or (getattr(user, "role_type", None) or "").lower() == "tenant_admin"
+
+
 @router.get("/traces")
 async def get_traces(
-    minutes: int = Query(default=30),
+    minutes: int = Query(default=30, ge=1, le=1440),
     workflow_id: Optional[str] = Query(None),
-    customer_id: Optional[int] = Query(None),
+    customer_id: Optional[str] = Query(None),
+    limit: int = Query(default=100, ge=1, le=200),
     current_user: User = Depends(get_current_user)
 ):
     """Fetch recent traces and calculate summary metrics for the dashboard, scoped by tenant/user and workflow."""
     start_time = time.time() - (minutes * 60)
-    
-    # Enforce role-based isolation scope
+
+    # Enforce role-based isolation scope (STORY-AGENT-001: UUID customer_id + tenant_admin support)
     target_customer_id = None
     user_id = None
-    
-    if current_user.role == "system_admin":
-        target_customer_id = customer_id  # Allow system admins to filter by customer_id if provided
-    elif current_user.role == "admin":
-        target_customer_id = current_user.customer_id  # Tenant visibility
+
+    if _is_sysadmin(current_user):
+        target_customer_id = customer_id if customer_id not in (None, "", "all", "null", "undefined") else None
+    elif _is_tenant_admin(current_user):
+        target_customer_id = str(current_user.customer_id) if current_user.customer_id is not None else None
     else:
         user_id = current_user.id  # Owner/Creator visibility
-        
+
     traces = await trace_store.get_traces_in_range(
         start_time=start_time,
+        limit=limit,
         customer_id=target_customer_id,
         user_id=user_id,
         workflow_id=workflow_id
@@ -78,11 +88,11 @@ async def get_trace_details(
     trace_dict = json.loads(trace_data)
     
     # Enforce role-based isolation scope
-    if current_user.role != "system_admin":
-        if current_user.role == "admin" and trace_dict.get("customer_id") != current_user.customer_id:
+    if not _is_sysadmin(current_user):
+        if _is_tenant_admin(current_user) and str(trace_dict.get("customer_id")) != str(current_user.customer_id):
             from fastapi import HTTPException
             raise HTTPException(status_code=403, detail="Forbidden: You cannot access execution logs of other tenants")
-        elif current_user.role not in ["system_admin", "admin"] and trace_dict.get("user_id") != current_user.id:
+        elif not _is_tenant_admin(current_user) and str(trace_dict.get("user_id")) != str(current_user.id):
             from fastapi import HTTPException
             raise HTTPException(status_code=403, detail="Forbidden: You cannot access other users' execution logs")
             
@@ -105,10 +115,10 @@ async def stop_trace(
     trace_dict = json.loads(trace_data)
     
     # Enforce role-based isolation scope
-    if current_user.role != "system_admin":
-        if current_user.role == "admin" and trace_dict.get("customer_id") != current_user.customer_id:
+    if not _is_sysadmin(current_user):
+        if _is_tenant_admin(current_user) and str(trace_dict.get("customer_id")) != str(current_user.customer_id):
             raise HTTPException(status_code=403, detail="Forbidden: You cannot stop executions of other tenants")
-        elif current_user.role not in ["system_admin", "admin"] and trace_dict.get("user_id") != current_user.id:
+        elif not _is_tenant_admin(current_user) and str(trace_dict.get("user_id")) != str(current_user.id):
             raise HTTPException(status_code=403, detail="Forbidden: You cannot stop other users' executions")
             
     # 2. Check if trace task is active in registry
@@ -140,10 +150,10 @@ async def restart_trace(
     trace_dict = json.loads(trace_data)
     
     # Enforce role-based isolation scope
-    if current_user.role != "system_admin":
-        if current_user.role == "admin" and trace_dict.get("customer_id") != current_user.customer_id:
+    if not _is_sysadmin(current_user):
+        if _is_tenant_admin(current_user) and str(trace_dict.get("customer_id")) != str(current_user.customer_id):
             raise HTTPException(status_code=403, detail="Forbidden: You cannot restart executions of other tenants")
-        elif current_user.role not in ["system_admin", "admin"] and trace_dict.get("user_id") != current_user.id:
+        elif not _is_tenant_admin(current_user) and str(trace_dict.get("user_id")) != str(current_user.id):
             raise HTTPException(status_code=403, detail="Forbidden: You cannot restart other users' executions")
             
     # 2. Extract inputs, workflow_id
@@ -211,15 +221,15 @@ async def restart_trace(
 
 @router.get("/knowledge-metrics")
 async def get_knowledge_metrics(
-    customer_id: Optional[int] = Query(None),
+    customer_id: Optional[str] = Query(None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     """Fetch counts and metadata statistics of knowledge bases, documents, chunks, and storage size."""
     # Enforce role-based isolation scope
     target_customer_id = None
-    if current_user.role == "system_admin":
-        target_customer_id = customer_id  # System admin can filter or view aggregate
+    if _is_sysadmin(current_user):
+        target_customer_id = customer_id if customer_id not in (None, "", "all", "null", "undefined") else None
     else:
         target_customer_id = current_user.customer_id # Admins & users are restricted to their tenant
         
