@@ -251,14 +251,20 @@ async def _load_workflow_enrichment_maps(
     for wf_id, props in prop_res.all():
         if not isinstance(props, dict) or wf_id in wf_profile_refs:
             continue
-        pid = props.get("llm_profile_id")
+        # Support canonical and legacy profile binding property keys
+        pid = (
+            props.get("llm_profile_id")
+            or props.get("llm_profile")
+            or props.get("profile_id")
+            or props.get("profile_name")
+        )
         if pid and str(pid).strip():
             wf_profile_refs[wf_id] = str(pid).strip()
         elif props.get("model") and str(props.get("model")).strip():
             wf_direct_models[wf_id] = str(props.get("model")).strip()
 
-    # Resolve LLMProfileDB names/models for referenced profile IDs
-    profile_label_map: Dict[str, Tuple[str, str]] = {}
+    # Resolve LLMProfileDB names/models for referenced profile IDs without leaking raw UUIDs
+    profile_label_map: Dict[str, Tuple[str, Optional[str]]] = {}
     if wf_profile_refs:
         prof_stmt = select(LLMProfileDB.id, LLMProfileDB.name, LLMProfileDB.settings)
         if target_tenant_id:
@@ -267,10 +273,16 @@ async def _load_workflow_enrichment_maps(
         for pid, pname, psettings in prof_res.all():
             model_name = None
             if isinstance(psettings, dict):
-                gen = psettings.get("generation") or {}
+                gen = psettings.get("generation")
+                llm_cfg = psettings.get("llm_config")
                 if isinstance(gen, dict) and gen.get("model"):
-                    model_name = str(gen.get("model"))
-            display = model_name or pname or str(pid)
+                    model_name = str(gen.get("model")).strip()
+                elif isinstance(llm_cfg, dict) and llm_cfg.get("model"):
+                    model_name = str(llm_cfg.get("model")).strip()
+                elif psettings.get("model"):
+                    model_name = str(psettings.get("model")).strip()
+            # Never fall back to raw profile UUID when both model_name and pname are absent
+            display = model_name or (str(pname).strip() if pname else None)
             profile_label_map[str(pid)] = (str(pid), display)
             if pname:
                 profile_label_map[str(pname)] = (str(pid), display)
@@ -281,7 +293,8 @@ async def _load_workflow_enrichment_maps(
             if ref in profile_label_map:
                 model_by_wf[wf_id] = profile_label_map[ref]
             else:
-                model_by_wf[wf_id] = (ref, ref)
+                # Keep bound_profile_id for internal reference, omit raw unresolved UUID from display
+                model_by_wf[wf_id] = (ref, None)
         elif wf_id in wf_direct_models:
             model_by_wf[wf_id] = (None, wf_direct_models[wf_id])
 
@@ -454,7 +467,13 @@ async def get_studio_overview(
         for r in sorted_rows
     ]
 
-    recent_runs = [_trace_to_run_summary(t, wf_meta_map) for t in traces[:10]]
+    # Sort strictly in reverse chronological order before taking top 10 recent executions
+    all_overview_runs = sorted(
+        (_trace_to_run_summary(t, wf_meta_map) for t in traces),
+        key=lambda r: r.timestamp or 0.0,
+        reverse=True,
+    )
+    recent_runs = all_overview_runs[:10]
 
     response = StudioOverviewResponse(
         tenant_id=target_tenant_id,
@@ -679,7 +698,12 @@ async def get_studio_asset_profile(
     )
 
     wf_meta_map = {workflow_id: (asset.name, asset.asset_type)}
-    page_runs = [_trace_to_run_summary(t, wf_meta_map) for t in traces[offset : offset + limit]]
+    sorted_profile_runs = sorted(
+        (_trace_to_run_summary(t, wf_meta_map) for t in traces),
+        key=lambda r: r.timestamp or 0.0,
+        reverse=True,
+    )
+    page_runs = sorted_profile_runs[offset : offset + limit]
 
     metrics = StudioAssetProfileMetrics(
         total_runs=total_runs,
@@ -892,6 +916,9 @@ async def list_studio_runs(
         runs = [r for r in runs if r.status == status_filter]
     if scope == "mine":
         runs = [r for r in runs if r.user_id == current_user.id]
+
+    # Enforce strict reverse chronological ordering across filtered runs
+    runs.sort(key=lambda r: r.timestamp or 0.0, reverse=True)
 
     total = len(runs)
     latencies = sorted(r.latency_ms for r in runs)

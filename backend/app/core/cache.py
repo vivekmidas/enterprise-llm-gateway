@@ -132,24 +132,26 @@ class TraceStore:
         customer_id = data.get("customer_id")
         user_id = data.get("user_id")
         now = time.time()
+        raw_ts = data.get("timestamp") or data.get("start_time")
+        score = float(raw_ts) if isinstance(raw_ts, (int, float)) else now
         try:
             # Store trace details as JSON string (decode_responses=True handles this)
             await self.client.setex(key, 86400, json.dumps(data))
             
-            # 1. Global index (for system admins)
-            await self.client.zadd("traces:index", {trace_id: now})
+            # 1. Global index (for system admins) — scored by trace timestamp for reverse-chronological retrieval
+            await self.client.zadd("traces:index", {trace_id: score})
             await self.client.zremrangebyscore("traces:index", 0, now - 86400)
             
             # 2. Customer/Tenant index
             if customer_id is not None:
                 cust_index_key = f"customer:{customer_id}:traces:index"
-                await self.client.zadd(cust_index_key, {trace_id: now})
+                await self.client.zadd(cust_index_key, {trace_id: score})
                 await self.client.zremrangebyscore(cust_index_key, 0, now - 86400)
                 
             # 3. User-specific index
             if user_id:
                 user_index_key = f"user:{user_id}:traces:index"
-                await self.client.zadd(user_index_key, {trace_id: now})
+                await self.client.zadd(user_index_key, {trace_id: score})
                 await self.client.zremrangebyscore(user_index_key, 0, now - 86400)
                 
         except Exception as e:
