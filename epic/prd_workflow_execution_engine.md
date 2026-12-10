@@ -42,7 +42,7 @@ The execution engine implementation coordinates several features defined in the 
 | **FE-6** | **In-Flight Redis Trace Store** | Logs real-time step transitions, inputs, outputs, and status to Redis trace keys. | Emits status transitions: `running` -> `success`, `failure`, `exception`, or `stopped`. TTL expires in 24 hours. |
 | **FE-7** | **Active Task Registry & Interruption** | Registers active coroutines in an in-memory dictionary to support immediate task cancellation. | Maps `trace_id -> asyncio.Task`. Handles `asyncio.CancelledError` and marks the trace as `Stopped`. |
 | **FE-8** | **Failed Task Replay** | Re-triggers failed workflows with identical inputs using lineage mapping. | Generates a new `trace_id` while linking to the original `parent_trace_id` in metadata. |
-| **FE-9** | **Per-Node Isolated I/O & Ancestor Mapping** | Passes direct flat JSON payloads for every node's input and output (no `"data"` wrapper envelope) via concrete `BaseNode.set_output_data()`, isolates each node's input/output without flat upstream merging, records per-node telemetry directly under `input` and `output`, exposes full ancestor node I/O (`nodes.<node_id>.output.*` / `nodes.<node_id>.input.*`), and returns `{final_node_id, nodes[]}` in workflow execution responses. | No `"data"` envelope wrapping/unwrapping. No upstream keys merged into downstream node outputs. Skipped conditional branches resolve to `null`/configured default. Workflow Builder picker displays full upstream ancestor tree (`Output` and `Input` contracts per node). |
+| **FE-9** | **Per-Node Isolated I/O, Ancestor Mapping & Universal Final Response** | Passes direct flat JSON payloads for every node's input and output (no `"data"` wrapper envelope) via concrete `BaseNode.set_output_data()`, isolates each node's input/output without flat upstream merging, records full per-node telemetry (`agents_executed`) in Redis trace storage, exposes full ancestor node I/O (`nodes.<node_id>.output.*` / `nodes.<node_id>.input.*`), replaces `WorkflowState.final_response: Any` on every node execution via `BaseNode.run()` -> `NodeOutput.response`, and returns only the final node's response (or structured error payload on failure) universally across all HTTP execution endpoints via a single core runner. | No `"data"` envelope wrapping/unwrapping. No upstream keys merged into downstream node outputs. Skipped conditional branches resolve to `null`/configured default. Full per-node `agents_executed` trace remains accessible via `GET /workflows/traces/{trace_id}` and `/observability/traces/{trace_id}`, never bloated into synchronous execution responses. Workflow Builder picker displays full upstream ancestor tree (`Output` and `Input` contracts per node). |
 
 ---
 
@@ -291,7 +291,9 @@ classDiagram
         +Dict metadata
         +List violations
         +str llm_response
-        +str final_response
+        +Any final_response
+        +Optional~str~ error_message
+        +Optional~int~ error_code
         +str status
         +List agents_executed
     }
@@ -390,6 +392,11 @@ Flat additive merging of upstream payloads into downstream node outputs causes s
    - Before executing any node or evaluating a conditional edge, the engine exposes a read-only `nodes` lookup view derived from `state.agents_executed` keyed by `node_id` (`nodes.<node_id>.input.<field>`, `nodes.<node_id>.output.<field>`).
    - Backward-compatible immediate-upstream shorthand (`{{ <field> }}`) and shared workflow state (`{{ state.<field> }}`) remain supported.
 6. **Skipped Conditional Branches:** When a downstream node references an ancestor node that did not execute on the active branch (e.g., `{{ nodes.branch_b.output.answer }}`), the lookup resolves cleanly to `None` (`null` in JSON) or any Jinja/contract `default` value configured by the workflow designer. Mandatory fields remain enforced by `input_contract`.
+7. **Universal Final Response Replacement & Single Core Execution Runner:**
+   - `NodeOutput` carries `response: Any` populated inside `BaseNode.run()` (parsed structured JSON or arbitrary value on `success`; structured error object `{ error, error_code, agent_name, violations }` on `failure`).
+   - On every node execution, the workflow wrapper replaces `WorkflowState.final_response` (`Annotated[Any, overwrite]`) with the node's returned `response` (enriched with `node_id` on failure) and propagates `status`, `error_message`, and `error_code`. Irrespective of which branch executes, `WorkflowState.final_response` always holds the terminal node's output (or failure details).
+   - Full per-node `agents_executed` records remain persisted in Redis `trace_store` for observability (`GET /workflows/traces/{trace_id}`, `/observability/traces/{trace_id}`) and are excluded from synchronous execution responses to minimize serialization overhead, response latency, and internal state leakage.
+   - All HTTP workflow execution endpoints (`/workflows/{workflow_id}/execute`, `/run/workflows/{customer_id}/{workflow_id}`, `/webhooks/run/{webhook_path}`, and deprecated alias `/workflows/run/{workflow_slug}`) act as thin adapters delegating to a single core runner (`run_workflow_execution`) that enforces tenant/API-key auth, constructs sanitized request context, executes the graph, and returns the standardized `WorkflowExecutionResponse`.
 
 ### 6.3 Canonical Input, Output & API Response Examples
 
@@ -452,7 +459,9 @@ Flat additive merging of upstream payloads into downstream node outputs causes s
   ```
 
 #### Workflow Execution API Response (`WorkflowExecutionResponse`)
-Returns a zero-duplication structured result containing `final_node_id` and the ordered `nodes` array:
+All HTTP workflow execution endpoints (`/workflows/{id}/execute`, `/run/workflows/{customer_id}/{workflow_id}`, `/webhooks/run/{webhook_path}`, and deprecated alias `/workflows/run/{slug}`) return the unified envelope containing only the final node's `result` (full per-node `agents_executed` history is retrieved on demand via `GET /workflows/traces/{trace_id}`):
+
+- **Success Response:**
 ```json
 {
   "status": "completed",
@@ -460,36 +469,35 @@ Returns a zero-duplication structured result containing `final_node_id` and the 
   "trace_id": "c0bb4257-bfe4-423d-941f-e9d3e1b9a15e",
   "latency_ms": 6672.63,
   "result": {
-    "final_node_id": "ollama_node_1796672698986",
-    "nodes": [
-      {
-        "node_id": "trigger_1",
-        "agent_name": "api_webhook_agent",
-        "label": "Webhook Trigger",
-        "status": "success",
-        "input": { "question": "biggest planet in solar system" },
-        "output": { "question": "biggest planet in solar system" }
-      },
-      {
-        "node_id": "nlp_node_1",
-        "agent_name": "nlp_query_analyzer",
-        "label": "NLP Analyzer",
-        "status": "success",
-        "input": { "message": "biggest planet in solar system" },
-        "output": { "person": "NA", "nlp_provider_used": "spacy_sm", "analysis_source": "local" }
-      },
-      {
-        "node_id": "ollama_node_1796672698986",
-        "agent_name": "ollama_node",
-        "label": "Ollama Chat",
-        "status": "success",
-        "input": { "context": "biggest planet in solar system" },
-        "output": { "answer": "Jupiter is the largest planet in our solar system.", "model": "llama3.2" }
-      }
-    ]
+    "answer": "Jupiter is the largest planet in our solar system.",
+    "usage": { "prompt_tokens": 65, "completion_tokens": 78, "total_tokens": 143 },
+    "model": "llama3.2",
+    "timestamp": "2026-12-07T19:46:24.492507Z",
+    "finish_reason": "stop"
   },
   "violations": [],
+  "error_code": null,
   "error_message": null
+}
+```
+
+- **Failure Response:**
+```json
+{
+  "status": "failure",
+  "workflow_id": "generatellmresponse_abe9cb44",
+  "trace_id": "c0bb4257-bfe4-423d-941f-e9d3e1b9a15e",
+  "latency_ms": 120.4,
+  "result": {
+    "error": "Missing required field 'message'",
+    "error_code": 400,
+    "node_id": "nlp_node_1",
+    "agent_name": "nlp_query_analyzer",
+    "violations": ["contract_violation", "node_failure:nlp_node_1"]
+  },
+  "violations": ["contract_violation", "node_failure:nlp_node_1"],
+  "error_code": 400,
+  "error_message": "Missing required field 'message'"
 }
 ```
 

@@ -213,12 +213,7 @@ To keep `manifest.json` as the single Source of Truth while supporting arbitrary
 #### A. `user_properties`
 | Key | Type | Default | Required | Description |
 | --- | --- | --- | --- | --- |
-| `base_path` | `string` | `""` | Yes | Custom route slug mounted under `/webhooks/run/{base_path}`. |
-| `allowed_methods` | `choice` (multi) | `["POST"]` | No | Permitted HTTP methods (`POST`, `PUT`, `PATCH`, `GET`). Unsupported methods return `405 Method Not Allowed`. `GET` maps masked query params as payload. |
-| `auth_mode` | `choice` | `"gateway_only"` | No | Header authentication mode: `gateway_only` (Gateway `X-API-Key` or `Authorization: Bearer <JWT>` validated via `dynamic_api_guard`) or `custom_header` (Gateway auth plus dedicated webhook header `<auth_header_name>: <token>`). |
-| `auth_header_name` | `string` | `"X-Webhook-Secret"` | No | Non-conflicting HTTP header name checked when `auth_mode == "custom_header"` (must not be `Authorization`, which is reserved for Gateway JWT / `gw_live_` API key). |
-| `auth_token` | `password` | `""` | No | Expected shared secret for `custom_header` mode, stored in `workflow_node_properties`. Masked as `"••••••••"` on read for non-admin roles and never overwritten by mask placeholders. |
-| `strict_schema` | `boolean` | `false` | No | When `true`, rejects undeclared top-level keys (`additionalProperties: false`) during `validate_input_contract()`. |
+| `allowed_methods` | `choice` (multi) | `["POST"]` | Yes | Permitted HTTP methods (`POST`, `PUT`, `PATCH`, `GET`). Disallowed methods return `405 Method Not Allowed`. `GET` maps masked query params as payload. |
 
 #### B. `input_contract` (Manifest Default)
 - Defaults to `{}` (open JSON object) rather than hardcoded `{"message": "string"}`.
@@ -258,11 +253,9 @@ Nesting HTTP metadata under `request` prevents collisions if an external webhook
 
 ### 6.3 Authentication & Token Isolation Rules
 
-- **Two-Layer Header-Only Authentication**:
-  - **Layer 1 (Gateway Auth — always enforced)**: `/webhooks/run/{webhook_path}` runs `Depends(dynamic_api_guard)` (`get_current_user`), verifying `X-API-Key: gw_live_...` against the `api_keys` table or `Authorization: Bearer <JWT>` against the JWT signing key / `users` table, plus tenant ownership and `allowed_workflow_ids`.
-  - **Layer 2 (Optional Node-Level `custom_header`)**: When `auth_mode == "custom_header"` and `auth_token` is configured on the node instance, `WebhookAgent.validate_request()` verifies the configured non-conflicting header (default `X-Webhook-Secret`, never `Authorization`) against `workflow_node_properties.properties["auth_token"]` using constant-time `hmac.compare_digest`.
-- **Fail-Closed Execution**: If either layer fails (`auth_verified == false`), `/webhooks/run/{webhook_path}` immediately returns `401 Unauthorized` (or `403 Forbidden`) and halts before invoking `execute_dynamic_agent()`.
-- **Zero Token Propagation**: Raw token values from headers or `auth_token` node properties are never placed into `NodeOutput.data`, `output_contract`, `context["request"]`, or `state`. Downstream nodes receive only `request.auth_verified: true` and `request.auth_scheme`.
+- **Gateway Bearer-Only Authentication**: Callers must authenticate strictly via the `Authorization: Bearer <JWT | gw_live_api_key>` HTTP header. `dynamic_api_guard` (`get_current_user`) verifies the token against the `api_keys` / `users` tables, tenant ownership, and `allowed_workflow_ids`, and `WebhookAgent.validate_request()` rejects requests missing a Bearer header (`401`).
+- **Fail-Closed Execution**: If authentication fails (`auth_verified == false`), the request immediately returns `401 Unauthorized` (or `403 Forbidden`) and halts before invoking `execute_dynamic_agent()`.
+- **Zero Token Propagation**: Raw Bearer token values are never placed into `NodeOutput.data`, `output_contract`, `context["request"]`, or `state`. Downstream nodes receive only `request.auth_verified: true` and `request.auth_scheme`.
 - **Sanitized URL**: `request.url` is assembled from `request.url.path` plus the already-masked `query_params` from `extract_request_info()` (`request_utils._mask_query_params`), never raw `str(request.url)`.
 
 ---

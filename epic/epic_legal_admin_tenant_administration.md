@@ -131,3 +131,87 @@ def require_permission(required_permission: str):
 ### Use Case UC-2: Submodule Wildcard Granting (`legal:case_management:*`)
 1. Customer Admin grants `legal:case_management:*` to Legal Analyst B.
 2. Legal Analyst B gets full access to view, edit, and upload case management documents, but no access to administrative setup.
+
+---
+
+## STORY-TENANT-PROTECT-001: Tenant Deletion Protection (`is_protected`), Dev Bulk Deletion & Action Icons
+
+### Overview
+Adds a persistent `is_protected` boolean flag to customer tenants (`customers` table) to guard important tenants from accidental deletion, exposes a lock/unlock toggle directly inside the **Details & Info** tab of `/admin/customers`, introduces an environment-gated development **Select All / Bulk Delete** workflow that always exempts protected tenants, and upgrades row action buttons (`Add User`, `Manage Nodes`, `Delete`) to accessible icon buttons.
+
+### User Stories & Acceptance Criteria
+
+1. **Tenant `is_protected` Field & Default Semantics**
+   - As a System Admin, I want every customer tenant to have an `is_protected` boolean field (`true`/`false`, stored as `1`/`0` in MySQL).
+   - **AC1.1**: All newly created tenants default to `is_protected = false` unless explicitly specified.
+   - **AC1.2**: Built-in system/default tenants (`Default Customer`, `System Account`, `system`) are marked `is_protected = true` during initial schema migration and seeding.
+   - **AC1.3**: `is_protected` is returned on `GET /admin/customers`, `GET /admin/customers/{id}`, `POST /admin/customers`, and `PUT /admin/customers/{id}` as a boolean (`true`/`false`), and write payloads accept boolean or `1`/`0` values.
+
+2. **Protected Tenant Deletion Guard (Backend + UI)**
+   - As a System Admin, I want protected tenants to be blocked from deletion both visually and at the API layer.
+   - **AC2.1**: `DELETE /admin/customers/{id}` returns HTTP `403 Forbidden` with a clear error message if `customer.is_protected` is `true`.
+   - **AC2.2**: On `/admin/customers`, protected tenant rows display a Lock icon badge next to the tenant name and keep the Delete (bin) icon **disabled** with tooltip `"Tenant is protected"`.
+   - **AC2.3**: Non-protected tenants (excluding built-in system accounts or tenants with `system_admin` users) can be deleted normally.
+
+3. **Lock / Unlock Tenant Protection in Details & Info Tab**
+   - As a System Admin, I want to lock or unlock any tenant's protection status from the **Details & Info** tab of `/admin/customers` without needing a separate page.
+   - **AC3.1**: Opening a tenant's **Details & Info** tab displays its current protection state (`Protected` / `Unprotected`) and a **Lock Tenant** / **Unlock Tenant** toggle button (as well as a checkbox in the Edit form).
+   - **AC3.2**: Toggling protection persists via `PUT /admin/customers/{id}` (`{ "is_protected": true|false }`) and immediately reflects in both the details view and the customer list table.
+   - **AC3.3**: The Delete button in the tenant detail header is also disabled when the tenant is protected.
+
+4. **Development-Only Bulk Delete with Select All (Protected Tenants Exempted)**
+   - As a System Admin working in a development environment, I want a Select All control to bulk-delete multiple unprotected test tenants quickly while keeping protected tenants safe.
+   - **AC4.1**: Controlled via `backend/app/core/config.py` (`ENVIRONMENT` + `ALLOW_BULK_TENANT_DELETE: bool = True`). Bulk deletion is active **only** when `ENVIRONMENT` is `development`/`dev` AND `ALLOW_BULK_TENANT_DELETE` is `True`.
+   - **AC4.2**: `GET /admin/customers/system-settings` (System Admin only) exposes `{ "environment": str, "allow_bulk_tenant_delete": bool }` so the UI conditionally renders bulk selection controls.
+   - **AC4.3**: When enabled, `/admin/customers` shows a header **Select All** checkbox and per-row selection checkboxes. Protected (and system) tenants have disabled checkboxes and are **never selected** when Select All is toggled.
+   - **AC4.4**: `POST /admin/customers/bulk-delete` deletes eligible unprotected tenants and always exempts/skips protected tenants, system accounts, or tenants containing `system_admin` users, returning `{ "deleted_ids": [...], "skipped": [{"id": ..., "reason": ...}] }`. When disabled by config/environment, the endpoint returns HTTP `403 Forbidden`.
+
+5. **Icon-Based Action Controls on `/admin/customers`**
+   - As a System Admin, I want the row Actions column to use clean, accessible icon buttons instead of text links.
+   - **AC5.1**: `Add User` renders a user icon (`UserPlus`), `Manage Nodes` renders a settings icon (`Settings`), and `Delete` renders a bin icon (`Trash2`), each with explicit `aria-label` and `title` tooltips.
+
+### UI Wireframe (`/admin/customers`)
+
+```
++----------------------------------------------------------------------------------------------------------+
+| Customer Management                              [ Delete Selected (2) ] (dev only)   [ + Add Customer ] |
++----------------------------------------------------------------------------------------------------------+
+| [ ] | Tenant Name          | Domain   | Custom Plugins | Storage Path | Status | Actions                 |
+|----------------------------------------------------------------------------------------------------------|
+| [x] | [Lock] Default Cust. | gateway  | [  o ]         | Default  [e] | ACTIVE | [User+] [Gear] [Bin*]   |
+|     | (checkbox disabled)  |          |                |              |        | (*disabled + tooltip)   |
+| [v] | Test Tenant A        | legal    | [  o ]         | Default  [e] | ACTIVE | [User+] [Gear] [Bin]    |
+| [v] | Test Tenant B        | None     | [  o ]         | Default  [e] | ACTIVE | [User+] [Gear] [Bin]    |
++----------------------------------------------------------------------------------------------------------+
+
+Inside Tenant Detail -> [ Details & Info ] tab:
++----------------------------------------------------------------------------------------------------------+
+| Tenant Protection                                                                                        |
+| Status: [Lock] Protected (Deletion Disabled)                                   [ Unlock Tenant ]         |
+|         (or [Unlock] Unprotected — Deletion Allowed)                           [ Lock Tenant ]           |
++----------------------------------------------------------------------------------------------------------+
+```
+
+### API Endpoints & Data Models
+
+- **Database Model (`CustomerDB`, table `customers`)**:
+  - `is_protected = Column(Boolean, default=False, nullable=False)`
+  - Migration in `backend/app/db/migrations.py` (`_refresh_customers_table`) adds `is_protected BOOLEAN NOT NULL DEFAULT 0` and backfills built-in system/default tenants to `1`.
+- **System Config (`backend/app/core/config.py`)**:
+  - `ALLOW_BULK_TENANT_DELETE: bool = True`
+  - Effective helper: `settings.ENVIRONMENT.lower() in ("development", "dev") and settings.ALLOW_BULK_TENANT_DELETE`
+- **Endpoints (System Admin only, guarded by `dynamic_api_guard` + `require_system_admin`)**:
+  - `GET /admin/customers/system-settings` -> `CustomerSystemSettingsResponse` (`environment`, `allow_bulk_tenant_delete`)
+  - `POST /admin/customers/bulk-delete` -> Request `BulkDeleteCustomersRequest(customer_ids: List[str], extra="forbid")` -> Response `BulkDeleteCustomersResponse(deleted_ids, skipped)`
+  - `GET /admin/customers`, `GET /admin/customers/{id}`, `POST /admin/customers`, `PUT /admin/customers/{id}`, `DELETE /admin/customers/{id}` updated to include `is_protected` and enforce HTTP `403` when deleting protected tenants.
+
+### Edge Cases & Error Handling
+- Attempting to delete a protected tenant directly via API (`DELETE /admin/customers/{id}`) returns `403 Forbidden` even if UI protections are bypassed.
+- Submitting a protected tenant ID inside `POST /admin/customers/bulk-delete` skips that ID with reason `"Protected tenant cannot be deleted"` while deleting eligible unprotected IDs cleanly.
+- Calling `POST /admin/customers/bulk-delete` when `ENVIRONMENT != "development"` or `ALLOW_BULK_TENANT_DELETE=False` returns `403 Forbidden`.
+- Sending non-`system_admin` credentials to any customer management, lock/unlock, system-settings, or bulk-delete endpoint returns `403 Forbidden`; unauthenticated requests return `401 Unauthorized`.
+- Providing `is_protected` as `1`, `0`, `true`, or `false` is coerced cleanly into a strict boolean; invalid values or unexpected extra fields on strict DTOs return `422 Unprocessable Entity`.
+
+### Testing & Validation
+- **Backend Pytest** (`backend/tests/test_tenant_protection.py`): Positive & negative coverage (401, 403, 404, 422) for `is_protected` defaults, lock/unlock persistence, protected single-delete rejection, dev bulk-delete with protected exemption, and non-dev/disabled bulk-delete rejection.
+- **Frontend E2E Playwright** (`e2e/specs/system-admin/admin-customers.spec.ts`): Verify icon buttons, Lock badge + disabled Delete icon on protected tenants, lock/unlock toggle in Details & Info tab, and Select All bulk delete exempting protected tenants; plus Major User Journeys (`@journey`) regression run.
