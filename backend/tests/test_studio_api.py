@@ -300,6 +300,16 @@ async def studio_env(monkeypatch):
                 properties={"llm_profile_id": "prof-gpt4o", "base_path": "support-triage"},
             )
         )
+        # Stale/unresolvable UUID profile reference on wf-det-alpha must NOT leak raw UUID as bound_model
+        session.add(
+            WorkflowNodePropertyDB(
+                id="wnp-2",
+                workflow_id="wf-det-alpha",
+                agent_node_id="node-2",
+                agent_name="openai_llm",
+                properties={"llm_profile_id": "11111111-2222-3333-4444-555555555555"},
+            )
+        )
         await session.commit()
 
     # Seed traces in FakeAsyncRedis
@@ -467,10 +477,13 @@ async def test_studio_assets_filters_pagination_and_validation(studio_env):
     assert r_mine.status_code == 200
     assert [i["id"] for i in r_mine.json()["items"]] == ["wf-agent-alpha"]
 
-    # Status=disabled returns Invoice Parser Flow
+    # Status=disabled returns Invoice Parser Flow; unresolved profile UUID must NOT appear as bound_model
     r_dis = await client.get("/api/studio/assets?status=disabled", headers=h["alpha_admin"])
     assert r_dis.status_code == 200
-    assert [i["id"] for i in r_dis.json()["items"]] == ["wf-det-alpha"]
+    dis_items = r_dis.json()["items"]
+    assert [i["id"] for i in dis_items] == ["wf-det-alpha"]
+    assert dis_items[0]["bound_profile_id"] == "11111111-2222-3333-4444-555555555555"
+    assert dis_items[0]["bound_model"] is None
 
     # Validation negative: limit bounds & invalid asset_type
     assert (await client.get("/api/studio/assets?limit=0", headers=h["alpha_admin"])).status_code == 422
@@ -582,6 +595,25 @@ async def test_studio_pins_search_runs_and_cache_invalidation(studio_env):
     assert r_runs.status_code == 200
     assert r_runs.json()["total"] == 1
     assert r_runs.json()["items"][0]["trace_id"] == "trace-alpha-2"
+
+    # Save an older trace AFTER newer ones -> /api/studio/runs must still return strict reverse chronological order
+    older_saved_late = {
+        "trace_id": "trace-alpha-0-oldest",
+        "workflow_id": "wf-det-alpha",
+        "workflow_name": "Invoice Parser Flow",
+        "customer_id": "tenant-alpha",
+        "user_id": "u-alpha-admin",
+        "status": "completed",
+        "latency_ms": 95.0,
+        "timestamp": time.time() - 600,
+        "agents_executed": [],
+    }
+    await trace_store.save_trace(older_saved_late["trace_id"], older_saved_late)
+
+    r_all_runs = await client.get("/api/studio/runs", headers=h["alpha_admin"])
+    assert r_all_runs.status_code == 200
+    ordered_ids = [item["trace_id"] for item in r_all_runs.json()["items"]]
+    assert ordered_ids == ["trace-alpha-2", "trace-alpha-1", "trace-alpha-0-oldest"]
 
 
 @pytest.mark.asyncio
