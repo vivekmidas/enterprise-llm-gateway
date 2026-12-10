@@ -143,11 +143,11 @@ flowchart TB
 * **Disable / Archive Semantics:** Maps to existing `is_enabled` (`Active` / `Disabled`) toggle with status filter.
 
 **Routes & Deep-Linkable CTR Map:**
-* `/studio` — Overview (Home): 4 KPI summary cards, Quick Launch row (pinned via `user_pinned_assets` + recent backfill), Recent Executions feed (24h).
-* `/studio/agents` & `/studio/workflows` — Filterable Grid/Table catalogs (`All Tenant` / `My Created`, `Active` / `Disabled`, Model Profile, Search, Import/Export), with card actions **Run** (Studio Quick Runner Drawer: JSON Payload + Chat Input modes), **Edit** (`/workflow-builder?workflowId=:id`), **Profile** (`/studio/profile/:id`), and overflow menu (**Duplicate**, **API & Webhook Integration Details Modal**, **Export JSON**, **Enable/Disable**, **Delete Confirmation Modal**).
-* `/studio/tools` — Two sub-tabs (`?subtab=configured|base-mcp`) showing Configured Single-Purpose Tools (contract-ready empty state pre-`002`), Platform-Entitled Base Tools with usage counts & contract drawer, and MCP Servers (contract-ready empty state pre-`005`).
-* `/studio/runs` — Unified filterable Runs & Profiling table with live `refetchInterval` polling, Stop, Replay, and `RunVisualizerModal` trace inspection.
-* `/studio/profile/[workflowId]` — Asset Profiling View with Total Runs, Success Rate %, Avg & P95 Latency, Token totals, per-node/tool utilization breakdown, and run history.
+* `/studio` — Overview (Home): 4 KPI summary cards, Quick Launch row (pinned via `user_pinned_assets` + recent backfill), Recent Executions feed (24h, reverse chronological order, permission-gated Stop/Replay tooltips).
+* `/studio/agents` & `/studio/workflows` — Filterable Grid/Table catalogs (`All Tenant` / `My Created`, `Active` / `Disabled`, Model Profile, Search, Import/Export), with resolved bound model/profile info shown subtly beneath the asset **Name** (omitting a separate `Model` column/badge and never falling back to raw profile UUIDs), card actions **Run** (Studio Quick Runner Drawer: wide ~`760px` desktop slide-over in JSON Payload mode with expanded input editor and sticky bottom-aligned **Run Execution** button; Chat Mode hidden for Phase 1 simplicity), **Edit** (`/workflow-builder?workflowId=:id`), **Profile** (`/studio/profile/:id`), and overflow menu (**Duplicate**, **API & Webhook Integration Details Modal**, **Export JSON**, **Enable/Disable**, **Delete Confirmation Modal**).
+* `/studio/tools` — Two sub-tabs (`?subtab=configured|base-mcp`) showing Configured Single-Purpose Tools (contract-ready empty state pre-`002`), Platform-Entitled Base Tools with **List (default) / Grid** view toggle, usage counts & contract drawer, and MCP Servers (contract-ready empty state pre-`005`).
+* `/studio/runs` — Unified filterable Runs & Profiling table sorted strictly in **reverse chronological order** with **Ran At** timestamp column, Run/Trace ID rendered beneath the **Asset** name with a 1-click copy-to-clipboard icon, live `refetchInterval` polling, **Stop** / **Replay** (disabled with explanatory tooltip when a non-admin user lacks ownership permission to replay/stop another user's run), and `RunVisualizerModal` trace inspection.
+* `/studio/profile/[workflowId]` — Asset Profiling View with Total Runs, Success Rate %, Avg & P95 Latency, Token totals, per-node/tool utilization breakdown, and reverse-chronological run history with permission-aware Stop/Replay tooltips.
 * `/workflow-builder` — Deep-link support for `?workflowId=:id` and `?mode=new&type=agent|workflow`, plus `← Studio` back navigation.
 
 **Backend API & Data Requirements:**
@@ -166,19 +166,19 @@ flowchart TB
      * *Recent Executions* feed with status badges (`Completed`, `Failed`, `Running`), latency, and 1-click trace inspection (`RunVisualizerModal`), Stop, and Replay.
    * **Agents:**
      * Filterable grid/table of Agent assets (filter by *My Created*, *All Tenant*, *Status: Active / Disabled*, *Model Profile*).
-     * Each **Agent Card** displays: Name, Description, Status toggle, Bound Model badge, Attached Tools count (hover/expand to see tool pills), Last Run status, Avg Latency, and 3 primary action buttons:
-       * **Run** → Opens the interactive **Studio Quick Runner Drawer** (test & execute immediately without opening the canvas).
+     * Each **Agent Card / Row** displays: Name (with version and resolved bound Model/Profile shown subtly beneath Name), Description, Status toggle, Attached Tools count (hover/expand to see tool pills), Last Run status, Avg Latency, and 3 primary action buttons:
+       * **Run** → Opens the wide (~`760px` desktop) **Studio Quick Runner Drawer** in JSON Payload mode with a spacious input payload editor and sticky bottom-aligned **Run Execution** button (*Chat Mode* hidden to keep the runner simple until multi-turn Agent chat is introduced).
        * **Edit** → Opens the Agent directly in the Visual Workflow Builder (`/workflow-builder?workflowId=:id`).
        * **Profile** → Opens the **Asset Profiling View** (`/studio/profile/:id`).
        * Overflow menu (`...`): *Duplicate / Clone*, *API & Webhook Integration Details*, *Export JSON*, *Disable / Enable*, *Delete*.
    * **Workflows:**
-     * Same clean card/table management experience for deterministic workflows with **Run**, **Edit**, **Profile**, *Duplicate*, *API Details*, *Export JSON*, *Status Toggle*, and *Delete*.
+     * Same clean card/table management experience for deterministic workflows (resolved bound model info shown subtly under **Name** without a separate `Model` column/badge) with **Run**, **Edit**, **Profile**, *Duplicate*, *API Details*, *Export JSON*, *Status Toggle*, and *Delete*.
    * **Tools & MCP Catalog:**
      * Two clear sub-tabs:
        * **Configured Single-Purpose Tools:** Lists all named, single-purpose tools created by the team (e.g., *Get Customer Tickets*, *Update Slack*, *Reply to Email*) showing Parent Base Tool, Description, Exposed Dynamic Inputs count, Used By (*N* Agents/Workflows), and actions (**Test Tool**, **Edit Config**, **Clone**, **Disable**).
-       * **Base Tools & MCP Servers:** Lists platform-entitled Base Tools (with `+ Create Single-Purpose Tool` CTA and contract viewer on each) and connected **MCP Servers** (showing connection health, discovered tool count, and enabled/disabled status).
+       * **Base Tools & MCP Servers:** Lists platform-entitled Base Tools in a **List (default) or Grid** view toggle (with `+ Create Single-Purpose Tool` CTA and contract viewer on each) and connected **MCP Servers** (showing connection health, discovered tool count, and enabled/disabled status).
    * **Runs & Profiling:**
-     * Unified execution log and profiling dashboard filterable by Asset (Agent vs. Workflow), Status, Date Range, and User — clicking any run opens the full step-by-step execution & reasoning timeline.
+     * Unified execution log and profiling dashboard sorted in **reverse chronological order**, filterable by Asset (Agent vs. Workflow), Status, Date Range, and User. Displays Run/Trace ID beneath the **Asset** name with a 1-click copy-to-clipboard button, **Ran At** timestamp, and permission-aware **Stop** / **Replay** buttons (disabled with tooltip `"Not allowed to replay another user's workflow"` when a non-admin views another user's execution) — clicking Inspect opens the full step-by-step execution & reasoning timeline.
 3. **Tenant Admin Quick Access:**
    * Tenant Admins see an inline **Workspace Governance** section in the sidebar linking directly to *Model Profiles*, *Tool Entitlements*, *API Keys*, and *Team Users* without losing Studio context.
 
