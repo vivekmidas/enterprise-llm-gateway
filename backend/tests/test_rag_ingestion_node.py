@@ -576,8 +576,9 @@ async def test_rag_ingestion_workflow_execution_integration(setup_testdb, mock_e
                         assert result["status"] == "completed"
                         assert not result.get("violations")
 
-                        # Parse final response
-                        response_json = json.loads(result["final_response"])
+                        # Final response is already native Python dict/Any (or JSON string fallback)
+                        raw_final = result["final_response"]
+                        response_json = json.loads(raw_final) if isinstance(raw_final, str) else raw_final
                         inner_data = response_json.get("data", response_json)
                         assert inner_data["status"] == "indexed"
                         assert inner_data["external_document_id"] == "wf_ext_doc_77"

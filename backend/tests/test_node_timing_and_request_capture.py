@@ -188,7 +188,7 @@ class _PublisherNode(_OkNode):
     output_contract: dict = {
         "rules": [
             {"field_name": "customer_id", "field_type": "string", "stateable": True},
-            {"field_name": "data.profile.tier", "field_type": "string", "stateable": True},
+            {"field_name": "profile.tier", "field_type": "string", "stateable": True},
             {"field_name": "not_shared", "field_type": "string"},
         ]
     }
@@ -222,23 +222,22 @@ def test_merge_context_state_deep_merge_last_writer_wins():
 
 @pytest.mark.asyncio
 async def test_stateable_output_fields_are_published():
-    out = await _PublisherNode().run(NodeInput(data=json.dumps({"data": {}})))
+    out = await _PublisherNode().run(NodeInput(data=json.dumps({})))
     assert out.status == "success"
     assert out.metadata["state_published"] == {"customer_id": "c-1", "profile": {"tier": "gold"}}
 
 
 @pytest.mark.asyncio
 async def test_stateable_input_fields_filled_from_state():
-    inp = NodeInput(data=json.dumps({"data": {}}), context={"state": {"customer_id": "c-9", "region": "eu"}})
+    inp = NodeInput(data=json.dumps({}), context={"state": {"customer_id": "c-9", "region": "eu"}})
     out = await _ConsumerNode().run(inp)
     assert out.status == "success", out.error_message
-    # run() step 1 unwraps the {"data": ...} envelope before state is applied
     assert json.loads(out.data) == {"customer_id": "c-9", "region": "eu"}
 
 
 @pytest.mark.asyncio
 async def test_state_required_missing_is_violation():
-    inp = NodeInput(data=json.dumps({"data": {"customer_id": "c-1"}}), context={"state": {}})
+    inp = NodeInput(data=json.dumps({"customer_id": "c-1"}), context={"state": {}})
     out = await _ConsumerNode().run(inp)
     assert out.status == "failure" and out.error_code == 400
     assert "region is required from state" in out.error_message

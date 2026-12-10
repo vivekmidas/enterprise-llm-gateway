@@ -81,8 +81,8 @@ async def test_direct_mapping_resolution():
                 "name": "dummy_target_node",
                 "config": {
                     "mapping_template": {
-                        "query": "{{ data.user_question }}",
-                        "limit": "{{ data.max_results }}"
+                        "query": "{{ user_question }}",
+                        "limit": "{{ max_results }}"
                     }
                 }
             }
@@ -110,16 +110,16 @@ async def test_direct_mapping_resolution():
     context = result.get("context", {})
     nodes_state = {r["node_id"]: r for r in result.get("agents_executed", [])}
     
-    # Check that state.context contains correct nodes history structure
+    # Check that agents_executed telemetry exposes flat input & output JSON fields directly
     assert "node-source" in nodes_state
     assert "node-target" in nodes_state
-    assert nodes_state["node-source"]["data"]["output_data"] == {
+    assert nodes_state["node-source"]["output"] == {
         "user_question": "what is AI?",
         "max_results": 10
     }
     
-    # Target node received the mapped inputs (query and limit resolved to proper types)
-    assert nodes_state["node-target"]["data"]["input_data"] == {
+    # Target node received the mapped inputs directly as flat JSON
+    assert nodes_state["node-target"]["input"] == {
         "query": "what is AI?",
         "limit": 10
     }
@@ -171,7 +171,7 @@ async def test_mapping_via_shared_state():
     assert node_history["target-1"]["metadata"]["status"] == "success"
     
     nodes_state = {r["node_id"]: r for r in result.get("agents_executed", [])}
-    assert nodes_state["target-1"]["data"]["input_data"] == {
+    assert nodes_state["target-1"]["input"] == {
         "query": "what is AI?",
         "limit": 10
     }

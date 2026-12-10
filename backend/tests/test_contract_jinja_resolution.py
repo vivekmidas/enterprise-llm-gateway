@@ -89,7 +89,7 @@ async def test_validate_input_contract_jinja_resolution():
     output = await node.run(inp)
     assert output.status == "success"
 
-    # Verify that the input data was updated with resolved values
+    # Verify that the input data was updated directly as flat JSON (no "data" envelope)
     resolved_data = json.loads(inp.data)
     assert resolved_data["message"] == "Hello World"
     assert resolved_data["date_list"] == ["2026-07-01", "2026-07-02"]
@@ -197,7 +197,7 @@ async def test_end_to_end_contract_resolution_in_workflow():
     nodes_state = {r["node_id"]: r for r in result.get("agents_executed", [])}
     assert "target-1" in nodes_state
 
-    # Target node received the mapped and resolved field_values
-    target_input = nodes_state["target-1"]["data"]["input_data"]
+    # Target node received the mapped and resolved field_values directly in telemetry `input`
+    target_input = nodes_state["target-1"]["input"]
     assert target_input["query_type"] == "INSERT"
     assert target_input["field_values"] == [["2026-07-03", "2026-07-04"], [110, 120]]

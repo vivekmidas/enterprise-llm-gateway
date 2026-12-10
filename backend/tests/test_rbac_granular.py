@@ -76,7 +76,7 @@ async def test_rbac_db_seeding_and_cascading_deletion():
         await seed_rbac(db_session)
 
         # Verify preset roles exist
-        role_types = ["system_admin", "tenant_admin", "para_legal", "legal_analyst", "tenant_user"]
+        role_types = ["system_admin", "tenant_admin", "tenant_user", "workflow_designer"]
         for rt in role_types:
             from sqlalchemy import select
             stmt = select(RoleDB).where(RoleDB.role_type == rt, RoleDB.customer_id.is_(None))
@@ -137,13 +137,10 @@ async def test_require_permission_dependency():
     assert "Missing required permission 'workflow:create'" in exc_info.value.detail
 
 
-def test_canonical_1to1_aliases_and_workflows_access():
+def test_canonical_rbac_permissions_and_wildcards():
     """
-    Verifies 1-to-1 route-permission-API alias resolution:
-    - workflows:builder:view <-> admin:workflows:view <-> workflows:view
-    - admin:roles:view <-> admin:role_management:view
-    - admin:users:view <-> admin:user_management:read
-    - admin:nodes:view <-> nodes:catalog:view
+    Verifies strict canonical x:y:z permission evaluation (exact match, wildcards,
+    same-submodule :manage escalation) with no legacy alias cross-leaking.
     """
     from app.api.auth.dependencies import has_permission_scope
 
@@ -152,22 +149,24 @@ def test_canonical_1to1_aliases_and_workflows_access():
         email="designer@tenant.com",
         role="workflow_designer",
         role_type="workflow_designer",
-        permissions=["workflows:builder:view", "workflows:builder:create", "nodes:catalog:view"]
+        permissions=["workflows:builder:view", "workflows:builder:create", "admin:nodes:view"]
     )
-    assert wf_designer.has_permission("workflows:view", "GET") is True
-    assert wf_designer.has_permission("admin:workflows:view", "GET") is True
     assert wf_designer.has_permission("workflows:builder:view", "GET") is True
+    assert wf_designer.has_permission("workflows:builder:create", "POST") is True
     assert wf_designer.has_permission("admin:nodes:view", "GET") is True
-    assert has_permission_scope(wf_designer.permissions, "workflows:view") is True
-    assert has_permission_scope(wf_designer.permissions, "admin:workflows:view") is True
+    assert wf_designer.has_permission("admin:workflows:view", "GET") is False
+    assert wf_designer.has_permission("workflows:builder:delete", "DELETE") is False
+    assert has_permission_scope(wf_designer.permissions, "workflows:builder:view") is True
+    assert has_permission_scope(wf_designer.permissions, "admin:workflows:view") is False
 
-    role_viewer = User(
+    role_mgr = User(
         id="u_rv",
         email="rv@tenant.com",
         role="custom",
-        permissions=["admin:roles:view", "admin:users:view"]
+        permissions=["admin:roles:manage", "admin:users:view"]
     )
-    assert role_viewer.has_permission("admin:role_management:view", "GET") is True
-    assert role_viewer.has_permission("admin:user_management:read", "GET") is True
-    assert role_viewer.has_permission("admin:roles:edit", "PUT") is False
+    assert role_mgr.has_permission("admin:roles:view", "GET") is True
+    assert role_mgr.has_permission("admin:roles:edit", "PUT") is True
+    assert role_mgr.has_permission("admin:users:view", "GET") is True
+    assert role_mgr.has_permission("admin:users:edit", "PUT") is False
 

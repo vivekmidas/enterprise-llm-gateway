@@ -27,6 +27,13 @@ async def test_roles_and_permissions_api():
             session.add(user)
             await session.commit()
 
+        # Clean up prior test role if leftover
+        old_role = (await session.execute(select(RoleDB).where(RoleDB.role_name == "Test Workflow Auditor"))).scalar_one_or_none()
+        if old_role:
+            await session.execute(delete(RolePermissionDB).where(RolePermissionDB.role_id == old_role.id))
+            await session.delete(old_role)
+            await session.commit()
+
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         # 1. System Admin headers
         sys_admin_token = create_access_token({
@@ -43,7 +50,7 @@ async def test_roles_and_permissions_api():
         perm_data = perm_res.json()
         assert "permissions" in perm_data
         assert "grouped_by_module" in perm_data
-        assert "legal" in perm_data["grouped_by_module"] or "knowledge" in perm_data["grouped_by_module"]
+        assert "admin" in perm_data["grouped_by_module"] and "workflows" in perm_data["grouped_by_module"]
 
         # 3. GET /roles
         roles_res = await client.get("/roles", headers=sys_headers)
@@ -53,33 +60,33 @@ async def test_roles_and_permissions_api():
         role_types = [r["role_type"] for r in roles_list]
         assert "system_admin" in role_types
         assert "tenant_admin" in role_types
-        assert "para_legal" in role_types
+        assert "workflow_designer" in role_types
 
         # 4. POST /roles (Create custom role)
         create_payload = {
-            "role_name": "Test Senior Paralegal",
-            "role_type": "senior_paralegal",
-            "description": "Senior legal research and draft access",
+            "role_name": "Test Workflow Auditor",
+            "role_type": "workflow_auditor",
+            "description": "Read-only workflows, knowledge, and profiles",
             "permission_ids": [
-                "legal:research:query",
-                "legal:document:view",
-                "kb:base:view"
+                "admin:knowledge:view",
+                "admin:profiles:view",
+                "admin:logs:view",
             ]
         }
         create_res = await client.post("/roles", json=create_payload, headers=sys_headers)
         assert create_res.status_code == 201
         role_id = create_res.json()["id"]
-        assert create_res.json()["role_name"] == "Test Senior Paralegal"
+        assert create_res.json()["role_name"] == "Test Workflow Auditor"
         assert len(create_res.json()["permissions"]) == 3
 
         # 5. PUT /roles/{role_id} (Update custom role permissions)
         update_payload = {
-            "description": "Updated senior paralegal description",
+            "description": "Updated workflow auditor description",
             "permission_ids": [
-                "legal:research:query",
-                "legal:document:view",
-                "kb:base:view",
-                "workflow:view"
+                "admin:knowledge:view",
+                "admin:profiles:view",
+                "admin:logs:view",
+                "workflows:builder:view",
             ]
         }
         update_res = await client.put(f"/roles/{role_id}", json=update_payload, headers=sys_headers)
@@ -103,13 +110,20 @@ async def test_system_level_role_creation_and_tenant_user_resolution():
     # BLOCK COMMENT: TEST SYSTEM-LEVEL ROLE RESOLUTION ACROSS TENANTS WITHOUT NULLS
     await init_db()
     async with AsyncSessionLocal() as session:
+        # Clean up prior test leftovers if any
+        await session.execute(delete(UserDB).where(UserDB.email_id == "compliance_user@tenant100.com"))
+        old_gco = (await session.execute(select(RoleDB).where(RoleDB.role_name == "Global Compliance Officer"))).scalar_one_or_none()
+        if old_gco:
+            await session.execute(delete(RolePermissionDB).where(RolePermissionDB.role_id == old_gco.id))
+            await session.delete(old_gco)
+
         # Create customer tenants
         cust1 = await session.get(CustomerDB, "cust_test_100")
         if not cust1:
-            session.add(CustomerDB(id="cust_test_100", name="Tenant 100", domain="tenant100_law", allowed_domains=["legal"]))
+            session.add(CustomerDB(id="cust_test_100", name="Tenant 100", domain="tenant100_test"))
         cust2 = await session.get(CustomerDB, "cust_test_200")
         if not cust2:
-            session.add(CustomerDB(id="cust_test_200", name="Tenant 200", domain="tenant200_law", allowed_domains=["legal"]))
+            session.add(CustomerDB(id="cust_test_200", name="Tenant 200", domain="tenant200_test"))
 
         # Create system admin and tenant admin users
         sys_admin = await session.get(UserDB, "test_sys_admin_resolver")
@@ -132,10 +146,12 @@ async def test_system_level_role_creation_and_tenant_user_resolution():
                 email_id="tenant1_admin@gateway.com",
                 password="password",
                 name="Tenant 1 Admin",
-                role="admin",
+                role="tenant_admin",
                 customer_id="cust_test_100",
                 status="active"
             ))
+        else:
+            tenant1_admin.role = "tenant_admin"
         await session.commit()
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -150,7 +166,7 @@ async def test_system_level_role_creation_and_tenant_user_resolution():
         tenant1_token = create_access_token({
             "user_id": "test_tenant1_admin",
             "email": "tenant1_admin@gateway.com",
-            "role": "admin",
+            "role": "tenant_admin",
             "customer_id": "cust_test_100"
         })
         tenant1_headers = {"Authorization": f"Bearer {tenant1_token}"}
@@ -159,9 +175,9 @@ async def test_system_level_role_creation_and_tenant_user_resolution():
         create_res = await client.post("/roles", json={
             "role_name": "Global Compliance Officer",
             "description": "System-wide compliance auditor",
-            "permission_ids": ["admin:dashboard:view", "legal:case_management:view"]
+            "permission_ids": ["admin:dashboard:view", "admin:logs:view"]
         }, headers=sys_headers)
-        assert create_res.status_code == 201
+        assert create_res.status_code == 201, create_res.text
         created_role = create_res.json()
         role_id = created_role["id"]
         assert created_role["customer_id"] is None
@@ -199,7 +215,7 @@ async def test_system_level_role_creation_and_tenant_user_resolution():
         login_data = login_res.json()
         assert login_data["role"] == created_role["role_type"]
         assert "admin:dashboard:view" in login_data["permissions"]
-        assert "legal:case_management:view" in login_data["permissions"]
+        assert "admin:logs:view" in login_data["permissions"]
 
         user_token = login_data["token"]
         me_res = await client.get("/auth/me", headers={"Authorization": f"Bearer {user_token}"})

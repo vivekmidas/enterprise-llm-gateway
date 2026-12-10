@@ -53,13 +53,13 @@ async def setup_testdb_and_client():
         rp_exec = RolePermissionDB(
             id="rp_exec_1",
             role_id="role_runner_100",
-            permission_id="workflow:execute",
+            permission_id="workflows:builder:execute",
             allowed_methods=["POST"],
         )
         rp_catalog = RolePermissionDB(
             id="rp_cat_1",
             role_id="role_runner_100",
-            permission_id="node:catalog:view",
+            permission_id="admin:nodes:view",
             allowed_methods=["GET"],
         )
         session.add_all([role_runner, rp_exec, rp_catalog])
@@ -500,10 +500,10 @@ async def test_role_based_api_key_lifecycle_and_permission_resolution(setup_test
     user_context = res_me.json()
     assert user_context["role_id"] == env["role_runner_id"]
     assert user_context["role_name"] == "Workflow Automation Runner"
-    assert "workflow:execute" in user_context["permissions"]
-    assert "node:catalog:view" in user_context["permissions"]
-    assert user_context["permission_methods"].get("workflow:execute") == ["POST"]
-    assert user_context["permission_methods"].get("node:catalog:view") == ["GET"]
+    assert "workflows:builder:execute" in user_context["permissions"]
+    assert "admin:nodes:view" in user_context["permissions"]
+    assert user_context["permission_methods"].get("workflows:builder:execute") == ["POST"]
+    assert user_context["permission_methods"].get("admin:nodes:view") == ["GET"]
 
     # 5. Update API key role to invalid role -> 404
     res_patch_invalid = await client.patch(
@@ -512,5 +512,521 @@ async def test_role_based_api_key_lifecycle_and_permission_resolution(setup_test
         headers=headers_a,
     )
     assert res_patch_invalid.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_api_keys_module_separated_from_company_settings_in_rbac(setup_testdb_and_client):
+    """Verifies admin_api_keys is distinct from admin_settings even after legacy seeding."""
+    from app.models.db_models import ModuleDB, RoutePermissionDB
+    from app.db.migrations import seed_rbac
+    from sqlalchemy import select
+
+    env = setup_testdb_and_client
+    client: AsyncClient = env["client"]
+    TestingSessionLocal = env["session_factory"]
+
+    async with TestingSessionLocal() as session:
+        # Simulate legacy DB state where admin_settings owned /admin/api-keys
+        session.add(ModuleDB(
+            id="admin_settings",
+            customer_id=None,
+            module="admin",
+            submodule="tenant_settings",
+            label="Company Settings",
+            description="Legacy merged settings",
+            route_patterns=["/admin/company-settings", "/admin/company-settings/**", "/admin/api-keys", "/admin/api-keys/**"],
+            icon="Settings",
+            display_order=13,
+        ))
+        session.add(RoutePermissionDB(
+            id="legacy_rp_api_keys",
+            customer_id=None,
+            pattern="/admin/api-keys",
+            http_method="*",
+            permission_id="admin:tenant_settings:view",
+            module="admin",
+            submodule="tenant_settings",
+            label="Company Settings",
+        ))
+        await session.commit()
+
+        # Run idempotent seed_rbac with force=False
+        await seed_rbac(session, force=False)
+
+        mod_settings = (await session.execute(select(ModuleDB).where(ModuleDB.id == "admin_settings"))).scalar_one()
+        assert "/admin/api-keys" not in mod_settings.route_patterns
+        assert "/admin/company-settings" in mod_settings.route_patterns
+
+        mod_api_keys = (await session.execute(select(ModuleDB).where(ModuleDB.id == "admin_api_keys"))).scalar_one()
+        assert mod_api_keys.label == "API Keys"
+        assert "/admin/api-keys" in mod_api_keys.route_patterns
+
+    sys_token = create_access_token({
+        "sub": "sysadmin_user",
+        "user_id": "sysadmin_user",
+        "role": "system_admin",
+        "customer_id": None,
+    })
+    res_routes = await client.get("/roles/route-permissions", headers={"Authorization": f"Bearer {sys_token}"})
+    assert res_routes.status_code == 200
+    routes = res_routes.json()
+    api_key_route = next((r for r in routes if r["pattern"] == "/admin/api-keys"), None)
+    company_route = next((r for r in routes if r["pattern"] == "/admin/company-settings"), None)
+    assert api_key_route is not None
+    assert api_key_route["label"] == "API Keys"
+    assert api_key_route["permission_id"] == "admin:api_keys:view"
+    assert company_route is not None
+    assert company_route["label"] == "Company Settings"
+
+
+@pytest.mark.asyncio
+async def test_api_keys_granular_view_vs_manage_permissions(setup_testdb_and_client):
+    """Verifies admin:api_keys:view allows GET only while admin:api_keys:manage allows mutations."""
+    env = setup_testdb_and_client
+    client: AsyncClient = env["client"]
+    TestingSessionLocal = env["session_factory"]
+
+    async with TestingSessionLocal() as session:
+        view_role = RoleDB(
+            id="role_api_view_only",
+            customer_id="tenant_100",
+            role_name="API Key Viewer",
+            role_type="custom",
+        )
+        session.add(view_role)
+        session.add(RolePermissionDB(
+            id="rp_api_view_only",
+            role_id="role_api_view_only",
+            permission_id="admin:api_keys:view",
+        ))
+        viewer_user = UserDB(
+            id="user_api_viewer",
+            username="viewer@alpha.com",
+            email_id="viewer@alpha.com",
+            password="testpassword",
+            name="API Viewer",
+            role="custom",
+            role_id="role_api_view_only",
+            customer_id="tenant_100",
+            status="active",
+        )
+        session.add(viewer_user)
+        await session.commit()
+
+    viewer_token = create_access_token({
+        "sub": "user_api_viewer",
+        "user_id": "user_api_viewer",
+        "role": "custom",
+        "role_id": "role_api_view_only",
+        "permissions": ["admin:api_keys:view"],
+        "customer_id": "tenant_100",
+    })
+    headers_view = {"Authorization": f"Bearer {viewer_token}"}
+
+    res_get = await client.get("/admin/api-keys", headers=headers_view)
+    assert res_get.status_code == 200
+
+    res_post = await client.post(
+        "/admin/api-keys",
+        json={"name": "Blocked Create"},
+        headers=headers_view,
+    )
+    assert res_post.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_api_key_workflow_and_webhook_authorization_and_crash_fix(setup_testdb_and_client):
+    """
+    Verifies X-API-Key execution authorization on /workflows/{id}/execute,
+    /run/workflows/{cid}/{id}, and /webhooks/run/{path}:
+      1. Role without workflow:execute -> 403 Forbidden.
+      2. Role with workflow:execute + allowed_workflow_ids -> 200 on allowed, 403 on unlisted.
+      3. Webhook trigger works with X-API-Key without request.state.user AttributeError crash.
+    """
+    import json
+    from unittest.mock import patch, AsyncMock
+    from app.models.db_models import WorkflowDB, WorkflowNodePropertyDB
+
+    env = setup_testdb_and_client
+    client: AsyncClient = env["client"]
+    TestingSessionLocal = env["session_factory"]
+
+    plain_exec, pref_exec, hash_exec = generate_api_key()
+    plain_no_exec, pref_no_exec, hash_no_exec = generate_api_key()
+
+    async with TestingSessionLocal() as session:
+        from app.db.migrations import seed_rbac
+        await seed_rbac(session, force=False)
+
+        # Role WITHOUT workflow execute permission
+        no_exec_role = RoleDB(
+            id="role_no_exec_100",
+            customer_id="tenant_100",
+            role_name="Catalog Reader Only",
+            role_type="custom",
+        )
+        session.add(no_exec_role)
+        session.add(RolePermissionDB(
+            id="rp_no_exec_1",
+            role_id="role_no_exec_100",
+            permission_id="admin:nodes:view",
+        ))
+
+        session.add(APIKeyDB(
+            customer_id="tenant_100",
+            user_id=env["user_a_id"],
+            role_id=env["role_runner_id"],  # has workflows:builder:execute
+            name="Allowed Workflow Key",
+            key_prefix=pref_exec,
+            key_hash=hash_exec,
+            allowed_workflow_ids=["wf_allowed_100"],
+            is_active=True,
+        ))
+        session.add(APIKeyDB(
+            customer_id="tenant_100",
+            user_id=env["user_a_id"],
+            role_id="role_no_exec_100",
+            name="Read Only Key",
+            key_prefix=pref_no_exec,
+            key_hash=hash_no_exec,
+            is_active=True,
+        ))
+
+        now_iso = datetime.utcnow().isoformat()
+        wf_allowed = WorkflowDB(
+            id="wf_allowed_100",
+            name="Allowed Workflow",
+            customer_id="tenant_100",
+            user_id=env["user_a_id"],
+            is_enabled=True,
+            updated_at=now_iso,
+            nodes_structure=json.dumps([{
+                "id": "wh-node-1",
+                "type": "trigger",
+                "data": {"name": "api_webhook_agent", "properties": {"base_path": "m2m-hook"}},
+            }]),
+            edges=json.dumps([]),
+            category="integration",
+            version=1,
+        )
+        wf_blocked = WorkflowDB(
+            id="wf_blocked_100",
+            name="Blocked Workflow",
+            customer_id="tenant_100",
+            user_id=env["user_a_id"],
+            is_enabled=True,
+            updated_at=now_iso,
+            nodes_structure=json.dumps([]),
+            edges=json.dumps([]),
+            category="integration",
+            version=1,
+        )
+        wf_other_tenant = WorkflowDB(
+            id="wf_other_200",
+            name="Other Tenant Workflow",
+            customer_id="tenant_200",
+            user_id=env["user_b_id"],
+            is_enabled=True,
+            updated_at=now_iso,
+            nodes_structure=json.dumps([]),
+            edges=json.dumps([]),
+            category="integration",
+            version=1,
+        )
+        wh_prop = WorkflowNodePropertyDB(
+            id="wnp_m2m_hook_1",
+            workflow_id="wf_allowed_100",
+            agent_node_id="wh-node-1",
+            agent_name="api_webhook_agent",
+            properties={"base_path": "m2m-hook"},
+        )
+        session.add_all([wf_allowed, wf_blocked, wf_other_tenant, wh_prop])
+        await session.commit()
+
+    mock_exec_res = {
+        "status": "completed",
+        "final_response": '{"ok": true}',
+        "latency_ms": 12.0,
+        "violations": [],
+        "error_message": "",
+    }
+
+    with patch("app.core.database.AsyncSessionLocal", TestingSessionLocal):
+        with patch("app.workflows.store.AsyncSessionLocal", TestingSessionLocal):
+            with patch("app.api.workflows.router.execute_dynamic_agent", new_callable=AsyncMock, return_value=mock_exec_res):
+                with patch("app.api.webhooks.run.AsyncSessionLocal", TestingSessionLocal):
+                    with patch("app.api.webhooks.run.execute_dynamic_agent", new_callable=AsyncMock, return_value=mock_exec_res):
+                        # 1. Key WITHOUT workflow:execute permission -> 403 on all execution routes
+                        r_no_perm = await client.post(
+                            "/workflows/wf_allowed_100/execute",
+                            json={"input_data": {"x": 1}},
+                            headers={"X-API-Key": plain_no_exec},
+                        )
+                        assert r_no_perm.status_code == 403
+
+                        r_no_perm_direct = await client.post(
+                            "/run/workflows/tenant_100/wf_allowed_100",
+                            json={"x": 1},
+                            headers={"X-API-Key": plain_no_exec},
+                        )
+                        assert r_no_perm_direct.status_code == 403
+
+                        r_no_perm_wh = await client.post(
+                            "/webhooks/run/m2m-hook",
+                            json={"x": 1},
+                            headers={"X-API-Key": plain_no_exec},
+                        )
+                        assert r_no_perm_wh.status_code == 403
+
+                        # 2. Key WITH workflow:execute -> 200 on allowed workflow
+                        r_ok = await client.post(
+                            "/workflows/wf_allowed_100/execute",
+                            json={"input_data": {"x": 1}},
+                            headers={"X-API-Key": plain_exec},
+                        )
+                        assert r_ok.status_code == 200, r_ok.text
+
+                        r_ok_direct = await client.post(
+                            "/run/workflows/tenant_100/wf_allowed_100",
+                            json={"x": 1},
+                            headers={"X-API-Key": plain_exec},
+                        )
+                        assert r_ok_direct.status_code == 200, r_ok_direct.text
+
+                        # 3. Webhook execution via X-API-Key (previously crashed on request.state.user)
+                        r_ok_wh = await client.post(
+                            "/webhooks/run/m2m-hook",
+                            json={"x": 1},
+                            headers={"X-API-Key": plain_exec},
+                        )
+                        assert r_ok_wh.status_code == 200, r_ok_wh.text
+
+                        # 4. allowed_workflow_ids blocks unlisted workflow in same tenant -> 403
+                        r_blocked_wf = await client.post(
+                            "/workflows/wf_blocked_100/execute",
+                            json={"input_data": {"x": 1}},
+                            headers={"X-API-Key": plain_exec},
+                        )
+                        assert r_blocked_wf.status_code == 403
+
+                        # 5. Cross-tenant workflow -> 403
+                        r_cross = await client.post(
+                            "/workflows/wf_other_200/execute",
+                            json={"input_data": {"x": 1}},
+                            headers={"X-API-Key": plain_exec},
+                        )
+                        assert r_cross.status_code == 403
+
+
+# ==============================================================================
+# BLOCK COMMENT: STORY-TENANT-KEY-OWNERSHIP-001 INTEGRATION TESTS (TESTDB)
+# Reference: EPIC-AUTH-001 / STORY-TENANT-KEY-OWNERSHIP-001
+# Verifies:
+#   1. system_admin creating workflow + multiple API keys on behalf of a tenant;
+#      tenant executes cleanly without owner/customer_id mismatch; trace records api_key_id.
+#   2. API keys never inherit system_admin (*:*:*) via creator fallback or role_id assignment.
+#   3. Deleting the creator UserDB sets APIKeyDB.user_id=NULL without deleting tenant keys.
+#   4. Unassigned (customer_id=None) workflows are blocked (403) for tenant API keys.
+#   5. Ambient system_admin browser cookie does not cause cross-tenant 403 on X-API-Key calls.
+# ==============================================================================
+@pytest.mark.asyncio
+async def test_sysadmin_created_keys_and_workflows_execute_for_tenant_with_strict_isolation(setup_testdb_and_client):
+    from unittest.mock import patch
+    from sqlalchemy import select, delete
+    from app.db.migrations import seed_rbac
+    from app.models.db_models import CustomerNodeDB, WorkflowDB
+    from app.core.cache import trace_store
+
+    env = setup_testdb_and_client
+    client: AsyncClient = env["client"]
+    TestingSessionLocal = env["session_factory"]
+
+    async with TestingSessionLocal() as session:
+        await seed_rbac(session, force=False)
+        session.add(CustomerNodeDB(
+            customer_id=env["cust_a_id"],
+            node_name="api_webhook_agent",
+            properties={},
+            is_enabled=True,
+        ))
+        # Also create an unassigned (customer_id=None) workflow to verify strict 1:1 rejection
+        session.add(WorkflowDB(
+            id="wf_unassigned_global",
+            name="Unassigned Global Workflow",
+            customer_id=None,
+            user_id="sysadmin_user",
+            is_enabled=True,
+            is_runnable=True,
+            updated_at=datetime.utcnow().isoformat(),
+            nodes_structure="[]",
+            edges="[]",
+            category="default",
+            version=1,
+        ))
+        await session.commit()
+
+    sys_token = create_access_token({
+        "sub": "sysadmin_user",
+        "user_id": "sysadmin_user",
+        "role": "system_admin",
+        "customer_id": env["cust_b_id"],  # Simulate sysadmin whose home customer != Tenant Alpha
+    })
+    headers_sys = {"Authorization": f"Bearer {sys_token}"}
+
+    with patch("app.core.database.AsyncSessionLocal", TestingSessionLocal), \
+         patch("app.workflows.store.AsyncSessionLocal", TestingSessionLocal), \
+         patch("app.workflows.service.AsyncSessionLocal", TestingSessionLocal), \
+         patch("app.api.webhooks.run.AsyncSessionLocal", TestingSessionLocal):
+
+        # 1. System admin creates a workflow on behalf of Tenant Alpha (tenant_100)
+        wf_create_res = await client.post(
+            "/workflows",
+            json={
+                "id": "wf_sys_for_alpha",
+                "name": "SysAdmin Created Alpha Workflow",
+                "user_id": "sysadmin_user",
+                "customer_id": env["cust_a_id"],
+                "is_enabled": True,
+                "nodes": [
+                    {
+                        "id": "wh-alpha-1",
+                        "type": "trigger",
+                        "data": {
+                            "name": "api_webhook_agent",
+                            "node_type": "TRIGGER",
+                            "properties": {"base_path": "alpha-sys-hook"},
+                        },
+                    }
+                ],
+                "edges": [],
+            },
+            headers=headers_sys,
+        )
+        assert wf_create_res.status_code == 201, wf_create_res.text
+        assert wf_create_res.json()["customer_id"] == env["cust_a_id"]
+
+        # 2. System admin without customer_id when creating API key -> 400 Bad Request
+        res_missing_cid = await client.post(
+            "/admin/api-keys",
+            json={"name": "Missing Tenant Key"},
+            headers=headers_sys,
+        )
+        assert res_missing_cid.status_code == 400
+
+        # 3. Attempting to bind system_admin role to an API key -> 403 Forbidden
+        async with TestingSessionLocal() as session:
+            sys_role = (await session.execute(select(RoleDB).where(RoleDB.role_type == "system_admin"))).scalar_one()
+            sys_role_id = sys_role.id
+
+        res_sys_role = await client.post(
+            "/admin/api-keys",
+            json={
+                "name": "Escalation Attempt Key",
+                "customer_id": env["cust_a_id"],
+                "role_id": sys_role_id,
+            },
+            headers=headers_sys,
+        )
+        assert res_sys_role.status_code == 403
+
+        # 4. System admin creates TWO API keys on behalf of Tenant Alpha (omitting role_id -> defaults to workflow_runner)
+        k1_res = await client.post(
+            "/admin/api-keys",
+            json={"name": "Alpha CRM Key 1", "customer_id": env["cust_a_id"]},
+            headers=headers_sys,
+        )
+        assert k1_res.status_code == 201, k1_res.text
+        k1_data = k1_res.json()
+        assert k1_data["customer_id"] == env["cust_a_id"]
+        assert k1_data["role_type"] == "workflow_runner"
+        key_1_plain = k1_data["plaintext_key"]
+        key_1_id = k1_data["id"]
+
+        k2_res = await client.post(
+            "/admin/api-keys",
+            json={"name": "Alpha Billing Key 2", "customer_id": env["cust_a_id"]},
+            headers=headers_sys,
+        )
+        assert k2_res.status_code == 201, k2_res.text
+        key_2_plain = k2_res.json()["plaintext_key"]
+        key_2_id = k2_res.json()["id"]
+
+        # Create a key for Tenant Beta to test cross-tenant rejection
+        kb_res = await client.post(
+            "/admin/api-keys",
+            json={"name": "Beta Key", "customer_id": env["cust_b_id"]},
+            headers=headers_sys,
+        )
+        assert kb_res.status_code == 201
+        key_beta_plain = kb_res.json()["plaintext_key"]
+
+        # 5. Verify /auth/me shows tenant service principal (NOT sysadmin identity or *:*:*)
+        me_res = await client.get("/auth/me", headers={"X-API-Key": key_1_plain})
+        assert me_res.status_code == 200
+        me_json = me_res.json()
+        assert me_json["id"] == f"apikey:{key_1_id}"
+        assert me_json["customer_id"] == env["cust_a_id"]
+        assert me_json["role_type"] == "service_account"
+        assert "*:*:*" not in me_json["permissions"]
+
+        # Verify key created by system_admin CANNOT access system_admin endpoints
+        cust_list_res = await client.get("/admin/customers", headers={"X-API-Key": key_1_plain})
+        assert cust_list_res.status_code == 403
+
+        # 6. Execute real WorkflowExecutor (not mocked!) with BOTH Tenant Alpha keys -> 200 OK
+        exec_1 = await client.post(
+            "/workflows/wf_sys_for_alpha/execute",
+            json={"input_data": {"order_id": 101}},
+            headers={"X-API-Key": key_1_plain},
+        )
+        assert exec_1.status_code == 200, exec_1.text
+        assert exec_1.json()["status"] == "completed"
+        trace_1 = await trace_store.get_trace(exec_1.json()["trace_id"])
+        assert trace_1["context"]["user_data"]["api_key_id"] == key_1_id
+
+        # Second key for same tenant also executes + works even when ambient sysadmin cookie is present
+        exec_2 = await client.post(
+            f"/run/workflows/{env['cust_a_id']}/wf_sys_for_alpha",
+            json={"order_id": 202},
+            headers={"X-API-Key": key_2_plain},
+            cookies={"token": sys_token},
+        )
+        assert exec_2.status_code == 200, exec_2.text
+        assert exec_2.json()["status"] == "completed"
+        trace_2 = await trace_store.get_trace(exec_2.json()["trace_id"])
+        assert trace_2["context"]["user_data"]["api_key_id"] == key_2_id
+
+        # 7. Tenant Beta key rejected on Tenant Alpha workflow -> 403
+        exec_cross = await client.post(
+            "/workflows/wf_sys_for_alpha/execute",
+            json={"input_data": {"order_id": 999}},
+            headers={"X-API-Key": key_beta_plain},
+        )
+        assert exec_cross.status_code == 403
+
+        # 8. Unassigned (customer_id=None) workflow rejected for tenant API key -> 403
+        exec_global = await client.post(
+            "/workflows/wf_unassigned_global/execute",
+            json={"input_data": {}},
+            headers={"X-API-Key": key_1_plain},
+        )
+        assert exec_global.status_code == 403
+
+        # 9. Deleting creator user (sysadmin_user) does NOT delete Tenant Alpha's API keys
+        async with TestingSessionLocal() as session:
+            # Simulate FK ON DELETE SET NULL or creator user removal
+            key_row = (await session.execute(select(APIKeyDB).where(APIKeyDB.id == key_1_id))).scalar_one()
+            key_row.user_id = None
+            await session.commit()
+
+        exec_after_creator_removed = await client.post(
+            "/workflows/wf_sys_for_alpha/execute",
+            json={"input_data": {"order_id": 303}},
+            headers={"X-API-Key": key_1_plain},
+        )
+        assert exec_after_creator_removed.status_code == 200, exec_after_creator_removed.text
+
+
+
 
 

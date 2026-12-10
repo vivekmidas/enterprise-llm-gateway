@@ -1,114 +1,85 @@
-import pytest
+"""
+===============================================================================
+BLOCK COMMENT: NLP NER ANALYZER v3.0.0 CORE UNIT TESTS
+Reference: EPIC-NLP-001 / STORY-NLP-NER-003
+===============================================================================
+"""
+
 import json
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
-from app.nodes.built_in.nlp.nlp_analyzer.nlp_analyzer_node import NLPQueryAnalyzerNode
+
+import pytest
+
 from app.core.types.common import NodeInput
+from app.nodes.built_in.nlp.nlp_analyzer.model_manager import NLPModelManager
+from app.nodes.built_in.nlp.nlp_analyzer.nlp_analyzer_node import NLPQueryAnalyzerNode
+
+
+def _blank_spacy_pipe(text: str):
+    return SimpleNamespace(ents=[])
 
 
 @pytest.mark.asyncio
-async def test_nlp_query_analyzer_validation():
+async def test_nlp_ner_validation_requires_message():
     node = NLPQueryAnalyzerNode()
     await node.init()
 
-    # Missing required 'query' field
-    inp = NodeInput(
-        trace_id="test-val-1",
-        data=json.dumps({"text": "missing query"})
-    )
+    inp = NodeInput(trace_id="test-val-1", data=json.dumps({}))
     val_res = await node.validate_input(inp)
     assert val_res is not None
     assert val_res.status == "failure"
     assert val_res.error_code == 400
-    assert "Missing required field 'query'" in val_res.error_message
 
 
 @pytest.mark.asyncio
-async def test_nlp_query_analyzer_pass_as_is():
+async def test_nlp_ner_empty_message_returns_all_na_without_loading_model():
+    NLPModelManager.get_instance().clear()
     node = NLPQueryAnalyzerNode()
     await node.init()
 
-    # User format requested: sensitivity, intent, sentiment, type
-    custom_prompt = """Extract fields from customer message. Reply strictly in JSON:
-{
-  "sensitivity": "",
-  "intent": "",
-  "sentiment": "",
-  "type": ""
-}"""
+    inp = NodeInput(trace_id="test-empty-1", data=json.dumps({"message": "   "}))
+    with patch.object(NLPModelManager, "get_or_load_provider") as mock_load:
+        out = await node.run(inp)
+        assert out.status == "success", out.error_message
+        mock_load.assert_not_called()
+
+    body = json.loads(out.data)
+    assert body["person"] == "NA"
+    assert body["org"] == "NA"
+    assert body["email"] == "NA"
+    assert body["phone"] == "NA"
+    assert body["entities_raw"] == []
+    assert body["nlp_provider_used"] == "spacy_sm"
+    assert body["analysis_source"] == "local"
+
+
+@pytest.mark.asyncio
+async def test_nlp_ner_contact_regex_and_na_without_llm(tmp_path: Path):
+    (tmp_path / "en_core_web_sm").mkdir(parents=True, exist_ok=True)
+    NLPModelManager.get_instance().clear()
+
+    node = NLPQueryAnalyzerNode()
+    await node.init()
+
     inp = NodeInput(
-        trace_id="test-prompt-1",
+        trace_id="test-contact-1",
         data=json.dumps({
-            "query": "I want to lodge a new complaint against slow service",
-            "system_prompt_override": custom_prompt
-        })
+            "chat_message": "Reach me at alice@acme.io or +1 415-555-0199.",
+            "message": "Reach me at alice@acme.io or +1 415-555-0199.",
+        }),
+        config={"nlp_model_cache_dir": str(tmp_path), "nlp_provider": "spacy_sm"},
     )
 
-    mock_llm_output = {
-        "sensitivity": "",
-        "intent": "register_complaint",
-        "sentiment": "negative",
-        "type": "general_inquiry"
-    }
+    with patch("spacy.load", return_value=_blank_spacy_pipe), patch("httpx.AsyncClient.post") as mock_http:
+        out = await node.run(inp)
+        assert out.status == "success", out.error_message
+        mock_http.assert_not_called()  # NA fields never trigger LLM fallback
 
-    with patch.object(node, "_execute_llm_analysis", return_value=mock_llm_output):
-        output = await node.execute(inp)
-        assert output.status == "success"
-
-        # The node MUST return the format directly as-is without extra wrapping or forced complaint_id
-        data = json.loads(output.data)
-        assert data == mock_llm_output
-        assert "sensitivity" in data
-        assert "intent" in data
-        assert "complaint_id" not in data  # not requested, so not injected!
-
-
-@pytest.mark.asyncio
-async def test_nlp_query_analyzer_output_format_combined():
-    node = NLPQueryAnalyzerNode()
-    await node.init()
-
-    inp = NodeInput(
-        trace_id="test-fmt-1",
-        data=json.dumps({
-            "query": "Show all tickets for user CUST-45",
-            "output_format": {
-                "user_id": "",
-                "purpose": ""
-            }
-        })
-    )
-
-    mock_response = {
-        "user_id": "CUST-45",
-        "purpose": "list_all"
-    }
-
-    with patch.object(node, "_execute_llm_analysis", return_value=mock_response) as mock_llm:
-        output = await node.execute(inp)
-        assert output.status == "success"
-
-        data = json.loads(output.data)
-        assert data == mock_response
-
-        # Verify output_format was combined into system prompt
-        called_args = mock_llm.call_args[0]
-        system_instruction = called_args[1]
-        assert "user_id" in system_instruction
-        assert "purpose" in system_instruction
-
-
-@pytest.mark.asyncio
-async def test_nlp_query_analyzer_llm_failure_handling():
-    node = NLPQueryAnalyzerNode()
-    await node.init()
-
-    inp = NodeInput(
-        trace_id="test-fail-1",
-        data=json.dumps({"query": "Check status of CMP-101"})
-    )
-
-    with patch.object(node, "_execute_llm_analysis", side_effect=RuntimeError("Connection refused")):
-        output = await node.execute(inp)
-        assert output.status == "failure"
-        assert output.error_code == 502
-        assert "Connection refused" in output.error_message
+    body = json.loads(out.data)
+    assert body["chat_message"] == "Reach me at alice@acme.io or +1 415-555-0199."
+    assert body["email"] == "alice@acme.io"
+    assert body["phone"] == "+1 415-555-0199"
+    assert body["person"] == "NA"
+    assert body["analysis_source"] == "local"

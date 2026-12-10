@@ -17,7 +17,7 @@ async def test_user_role_and_permissions_end_to_end():
 
         # Setup superadmin and clean test user
         from sqlalchemy import delete
-        await session.execute(delete(UserDB).where(UserDB.email_id.in_(["paralegal_new@lawfirm.com", "admin_user_test@example.com"])))
+        await session.execute(delete(UserDB).where(UserDB.email_id.in_(["tenant_user_new@company.com", "paralegal_new@lawfirm.com", "admin_user_test@example.com"])))
         await session.commit()
 
         admin_user = UserDB(
@@ -48,35 +48,35 @@ async def test_user_role_and_permissions_end_to_end():
         roles = roles_res.json()
         assert len(roles) > 0
 
-        paralegal_role = next(r for r in roles if r["role_type"] == "para_legal")
-        assert paralegal_role is not None
-        assert "legal:research:query" in paralegal_role["permissions"]
+        user_role = next(r for r in roles if r["role_type"] == "tenant_user")
+        assert user_role is not None
+        assert "admin:knowledge:view" in user_role["permissions"]
 
         # 2. Create user with selected role (role_id)
-        user_email = "paralegal_new@lawfirm.com"
+        user_email = "tenant_user_new@company.com"
         create_payload = {
-            "name": "Jane Paralegal",
+            "name": "Jane Standard",
             "email": user_email,
             "password": "SecretPassword123!",
-            "role": paralegal_role["role_type"],
-            "role_id": paralegal_role["id"]
+            "role": user_role["role_type"],
+            "role_id": user_role["id"]
         }
         create_res = await client.post("/admin/users", json=create_payload, headers=headers)
         assert create_res.status_code == 201
         created_user_data = create_res.json()
-        assert created_user_data["role"] == "para_legal"
-        assert created_user_data["role_id"] == paralegal_role["id"]
+        assert created_user_data["role"] == "tenant_user"
+        assert created_user_data["role_id"] == user_role["id"]
 
-        # 3. Login with newly created user and verify permissions are returned in token payload and response
+        # 3. Login with newly created user and verify permissions are returned
         login_res = await client.post("/auth/login", json={
             "email": user_email,
             "password": "SecretPassword123!"
         })
         assert login_res.status_code == 200
         login_data = login_res.json()
-        assert login_data["role"] == "para_legal"
-        assert "legal:research:query" in login_data["permissions"]
-        assert "legal:case_management:view" in login_data["permissions"]
+        assert login_data["role"] == "tenant_user"
+        assert "admin:knowledge:view" in login_data["permissions"]
+        assert "admin:nodes:view" in login_data["permissions"]
 
         user_token = login_data["token"]
         user_headers = {"Authorization": f"Bearer {user_token}"}
@@ -85,27 +85,27 @@ async def test_user_role_and_permissions_end_to_end():
         me_res = await client.get("/auth/me", headers=user_headers)
         assert me_res.status_code == 200
         me_data = me_res.json()
-        assert me_data["role_id"] == paralegal_role["id"]
-        assert me_data["role"] == "para_legal"
-        assert "legal:research:query" in me_data["permissions"]
-        assert "legal:case_management:view" in me_data["permissions"]
+        assert me_data["role_id"] == user_role["id"]
+        assert me_data["role"] == "tenant_user"
+        assert "admin:knowledge:view" in me_data["permissions"]
+        assert "admin:nodes:view" in me_data["permissions"]
 
-        # 5. Update user to senior legal analyst role
-        analyst_role = next(r for r in roles if r["role_type"] == "legal_analyst")
+        # 5. Update user to workflow_designer role
+        designer_role = next(r for r in roles if r["role_type"] == "workflow_designer")
         update_res = await client.put(f"/admin/users/{created_user_data['id']}", json={
-            "role": analyst_role["role_type"],
-            "role_id": analyst_role["id"]
+            "role": designer_role["role_type"],
+            "role_id": designer_role["id"]
         }, headers=headers)
         assert update_res.status_code == 200
-        assert update_res.json()["role"] == "legal_analyst"
-        assert update_res.json()["role_id"] == analyst_role["id"]
+        assert update_res.json()["role"] == "workflow_designer"
+        assert update_res.json()["role_id"] == designer_role["id"]
 
-        # 6. Verify /auth/me now reflects analyst permissions dynamically
+        # 6. Verify /auth/me now reflects workflow_designer permissions dynamically
         me_res2 = await client.get("/auth/me", headers=user_headers)
         assert me_res2.status_code == 200
         me_data2 = me_res2.json()
-        assert me_data2["role"] == "legal_analyst"
-        assert me_data2["role_id"] == analyst_role["id"]
-        assert "kb:document:ingest" in me_data2["permissions"]
-        assert "workflow:builder:execute" in me_data2["permissions"]
+        assert me_data2["role"] == "workflow_designer"
+        assert me_data2["role_id"] == designer_role["id"]
+        assert "workflows:builder:view" in me_data2["permissions"]
+        assert "workflows:builder:execute" in me_data2["permissions"]
 

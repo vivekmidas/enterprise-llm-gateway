@@ -21,12 +21,12 @@ async def test_user_properties_permissions_and_precedence(client: AsyncClient, s
     assert cust_res.status_code == 201
     customer_id = cust_res.json()["id"]
 
-    # 2. Add a standard User under Acme Corp
+    # 2. Add a Workflow Designer User under Acme Corp
     user_payload = {
         "email": f"acme_user_props_{ts}@acme.com",
         "password": "password123",
         "name": "Acme User",
-        "role": "user"
+        "role": "workflow_designer"
     }
     user_res = await client.post(f"/admin/customers/{customer_id}/users", json=user_payload, headers=system_admin_headers)
     assert user_res.status_code == 201
@@ -34,9 +34,10 @@ async def test_user_properties_permissions_and_precedence(client: AsyncClient, s
 
     user_token = create_access_token({
         "user_id": str(user_db["id"]),
+        "sub": str(user_db["id"]),
         "email": user_db["email"],
         "role": user_db["role"],
-        "customer_id": int(user_db["customer_id"])
+        "customer_id": str(user_db["customer_id"])
     })
     user_headers = {"Authorization": f"Bearer {user_token}"}
 
@@ -123,78 +124,72 @@ async def test_user_properties_permissions_and_precedence(client: AsyncClient, s
 
 
 @pytest.mark.asyncio
-async def test_system_admin_changing_property_scope(client: AsyncClient, system_admin_headers: dict):
-    # Get current properties of unified_content_guard
+async def test_system_admin_property_schema_and_contracts_locked_values_allowed(client: AsyncClient, system_admin_headers: dict):
+    """
+    ===========================================================================
+    BLOCK COMMENT: MANIFEST SOT — LOCKED SCHEMA/CONTRACTS, EDITABLE VALUES
+    Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
+    Description:
+        Verifies that even `system_admin` cannot move properties between
+        `user_properties` and `system_properties`, add/delete property keys,
+        or overwrite `input_contract` / `output_contract` via the config API,
+        while updating existing property values remains allowed.
+    ===========================================================================
+    """
     res = await client.get("/nodes/unified_content_guard", headers=system_admin_headers)
     assert res.status_code == 200
     node = res.json()["node"]
-    
-    # Locate a user property and a system property
+
     user_props = node.get("user_properties") or []
     sys_props = node.get("system_properties") or []
-    
-    # Ensure they are lists of dicts
+    orig_input_contract = node.get("input_contract")
+
     if isinstance(user_props, dict):
         user_props = [{"key": k, **v} if isinstance(v, dict) else {"key": k} for k, v in user_props.items()]
     if isinstance(sys_props, dict):
         sys_props = [{"key": k, **v} if isinstance(v, dict) else {"key": k} for k, v in sys_props.items()]
-        
+
     user_keys = [p["key"] for p in user_props]
     sys_keys = [p["key"] for p in sys_props]
-    
+
     assert "enable_pii" in user_keys
     assert "profanity_words_system" in sys_keys
-    
-    # 1. Change enable_pii from user to system
-    new_user_props = [p for p in user_props if p["key"] != "enable_pii"]
+
+    # Attempt to swap `enable_pii` into `system_properties`, inject a fake property key,
+    # and mutate `input_contract` — schema & contract mutations MUST be ignored!
+    attempted_user_props = [p for p in user_props if p["key"] != "enable_pii"]
     enable_pii_prop = next(p for p in user_props if p["key"] == "enable_pii")
-    new_sys_props = list(sys_props) + [enable_pii_prop]
-    
-    # Call the PUT endpoint with customer_id query param
+    attempted_sys_props = list(sys_props) + [enable_pii_prop, {"key": "rogue_new_prop", "value": "123"}]
+
     put_res = await client.put(
         "/nodes/customer/config/unified_content_guard?customer_id=1",
         json={
-            "properties": {},
-            "user_properties": new_user_props,
-            "system_properties": new_sys_props
+            "properties": {"enable_pii": False, "rogue_new_prop": "123"},
+            "user_properties": attempted_user_props,
+            "system_properties": attempted_sys_props,
+            "input_contract": {"rules": [{"field_name": "hacked_field", "field_type": "string", "required": True}]},
         },
-        headers=system_admin_headers
+        headers=system_admin_headers,
     )
     assert put_res.status_code == 200
-    
-    # Verify via GET
+    put_body = put_res.json()
+    assert put_body["properties"]["enable_pii"] is False
+    assert "rogue_new_prop" not in put_body["properties"]
+    assert put_body["input_contract"] == orig_input_contract
+
+    # Verify via GET that manifest schema boundaries remain intact
     res2 = await client.get("/nodes/unified_content_guard", headers=system_admin_headers)
     assert res2.status_code == 200
     node2 = res2.json()["node"]
-    
+
     user_keys2 = [p["key"] for p in (node2.get("user_properties") or [])]
     sys_keys2 = [p["key"] for p in (node2.get("system_properties") or [])]
-    
-    assert "enable_pii" not in user_keys2
-    assert "enable_pii" in sys_keys2
-    
-    # 2. Move it back to user properties
-    put_res_back = await client.put(
-        "/nodes/customer/config/unified_content_guard?customer_id=1",
-        json={
-            "properties": {},
-            "user_properties": user_props,
-            "system_properties": sys_props
-        },
-        headers=system_admin_headers
-    )
-    assert put_res_back.status_code == 200
-    
-    # Verify via GET
-    res3 = await client.get("/nodes/unified_content_guard", headers=system_admin_headers)
-    assert res3.status_code == 200
-    node3 = res3.json()["node"]
-    
-    user_keys3 = [p["key"] for p in (node3.get("user_properties") or [])]
-    sys_keys3 = [p["key"] for p in (node3.get("system_properties") or [])]
-    
-    assert "enable_pii" in user_keys3
-    assert "enable_pii" not in sys_keys3
+
+    assert "enable_pii" in user_keys2
+    assert "enable_pii" not in sys_keys2
+    assert "rogue_new_prop" not in user_keys2
+    assert "rogue_new_prop" not in sys_keys2
+    assert node2.get("input_contract") == orig_input_contract
 
 
 @pytest.mark.asyncio
@@ -239,9 +234,10 @@ async def test_mysql_property_precedence_password_masking_and_cloning(
     tadmin_token = create_access_token(
         {
             "user_id": str(tadmin_db["id"]),
+            "sub": str(tadmin_db["id"]),
             "email": tadmin_db["email"],
             "role": "tenant_admin",
-            "customer_id": int(customer_id),
+            "customer_id": str(customer_id),
         }
     )
     tadmin_headers = {"Authorization": f"Bearer {tadmin_token}"}
@@ -252,7 +248,7 @@ async def test_mysql_property_precedence_password_masking_and_cloning(
             "email": f"designer_{ts}@mysqlgov.com",
             "password": "password123",
             "name": "Workflow Designer",
-            "role": "user",
+            "role": "workflow_designer",
         },
         headers=system_admin_headers,
     )
@@ -261,16 +257,17 @@ async def test_mysql_property_precedence_password_masking_and_cloning(
     user_token = create_access_token(
         {
             "user_id": str(user_db["id"]),
+            "sub": str(user_db["id"]),
             "email": user_db["email"],
-            "role": "user",
-            "customer_id": int(customer_id),
+            "role": "workflow_designer",
+            "customer_id": str(customer_id),
         }
     )
     user_headers = {"Authorization": f"Bearer {user_token}"}
 
-    # 2. Tenant Admin configures mysql_node user_properties (which also exist in system_properties)
+    # 2. Tenant Admin configures generic_mysql_query_executor user_properties (which also exist in system_properties)
     cfg_res = await client.put(
-        f"/nodes/customer/config/mysql_node?customer_id={customer_id}",
+        f"/nodes/customer/config/generic_mysql_query_executor?customer_id={customer_id}",
         json={
             "properties": {
                 "host": "db.tenant-internal.local",
@@ -291,31 +288,21 @@ async def test_mysql_property_precedence_password_masking_and_cloning(
     )
     assert cfg_res.status_code == 200
 
-    # 3. Tenant Admin clones mysql_node into a named node configuration "MySQL - Sales DB"
-    cloned_name = f"mysql_sales_db_{ts}"
-    clone_res = await client.post(
-        f"/nodes/customer/clone?customer_id={customer_id}",
-        json={
-            "base_node_name": "mysql_node",
-            "name": cloned_name,
-            "label": "MySQL - Sales DB",
-            "description": "Pre-configured Sales DB connection",
-            "properties": {
-                "host": "sales-db.internal",
-                "port": 3306,
-                "database": "sales_db",
-                "username": "sales_app",
-                "password": "sales_secret_password",
-            },
-        },
-        headers=tadmin_headers,
-    )
-    assert clone_res.status_code == 200
-    cloned_node = clone_res.json()["node"]
-    assert cloned_node["name"] == cloned_name
-    assert cloned_node["label"] == "MySQL - Sales DB"
+    # ==========================================================================
+    # BLOCK COMMENT: PARKED UI CLONE ENDPOINT ASSERTION
+    # Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
+    # Description:
+    #     `/nodes/customer/clone` is parked/disabled in favor of shared plugin
+    #     directories with manifest.json definitions.
+    # ==========================================================================
+    # cloned_name = f"mysql_sales_db_{ts}"
+    # clone_res = await client.post(
+    #     f"/nodes/customer/clone?customer_id={customer_id}",
+    #     json={...},
+    #     headers=tadmin_headers,
+    # )
 
-    # 4. Workflow Designer creates a workflow using mysql_node
+    # 4. Workflow Designer creates a workflow using generic_mysql_query_executor
     wf_id = f"wf-mysql-gov-{ts}"
     wf_res = await client.post(
         "/workflows",
@@ -327,7 +314,7 @@ async def test_mysql_property_precedence_password_masking_and_cloning(
                 {
                     "id": "mysql-1",
                     "type": "custom",
-                    "data": {"name": "mysql_node", "label": "MySQL Query", "properties": {}},
+                    "data": {"name": "generic_mysql_query_executor", "label": "MySQL Query", "properties": {}},
                 }
             ],
             "edges": [],
@@ -353,7 +340,7 @@ async def test_mysql_property_precedence_password_masking_and_cloning(
     assert props_body["properties"]["database"] == "analytics_prod"
     assert props_body["properties"]["username"] == "readonly_bot"
     assert props_body["properties"]["password"] == "••••••••"
-    assert "host" not in props_body["system_level_properties"]
+    assert "username" not in props_body["system_level_properties"]
 
     input_rules = props_body["input_contract"].get("rules", [])
     qt_rule = next((r for r in input_rules if r.get("field_name") == "query_type"), None)

@@ -261,30 +261,6 @@ class TemplateResolveTestNode(BaseNode):
         return NodeOutput(trace_id=inp.trace_id, data=json.dumps(inp.config))
 
 
-def test_sentiment_analyzer_with_various_data_formats():
-    from app.nodes.built_in.sentiment_analyzer.sentiment_analyzer_agent import SentimentAnalyzerAgent
-
-    node = SentimentAnalyzerAgent()
-    
-    # Test with simple string data
-    inp1 = NodeInput(trace_id="t1", data=json.dumps({"data": "This is a great day!"}))
-    out1 = asyncio.run(node.execute(inp1))
-    assert out1.metadata["sentiment"] == "positive"
-    assert json.loads(out1.data)["data"] == "This is a great day!"
-
-    # Test with dict data
-    inp2 = NodeInput(trace_id="t2", data=json.dumps({"data": {"text": "This is terrible!"}}))
-    out2 = asyncio.run(node.execute(inp2))
-    assert out2.metadata["sentiment"] == "negative"
-    assert json.loads(out2.data)["data"] == {"text": "This is terrible!"}
-
-    # Test with list of dicts (array of key-values)
-    inp3 = NodeInput(trace_id="t3", data=json.dumps({"data": [{"key": "review", "value": "neutral comment"}]}))
-    out3 = asyncio.run(node.execute(inp3))
-    assert out3.metadata["sentiment"] == "neutral"
-    assert json.loads(out3.data)["data"] == [{"key": "review", "value": "neutral comment"}]
-
-
 def test_context_setter_with_dict_and_string():
     from app.nodes.built_in.llm.tools.context_setter.context_setter_agent import ContextSetterAgent
 

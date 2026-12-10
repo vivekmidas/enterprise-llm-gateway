@@ -122,7 +122,14 @@ async def test_unified_webhook_execution(client: AsyncClient, system_admin_heade
         headers=system_admin_headers
     )
     assert webhook_res.status_code == 200
-    assert webhook_res.json()["status"] == "completed"
+    webhook_body = webhook_res.json()
+    assert webhook_body["status"] == "completed"
+    assert webhook_body["workflow_id"] == workflow_id_public
+    assert webhook_body["trace_id"]
+    # Universal final response only — no raw AgentState / agents_executed / context leaked
+    assert "agents_executed" not in webhook_body["result"]
+    assert "context" not in webhook_body["result"]
+    assert webhook_body["result"]["data"] == "hello world"
 
     # 4. Try with unauthorized (no system JWT token)
     webhook_no_token = await client.post(

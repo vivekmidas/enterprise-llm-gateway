@@ -52,16 +52,21 @@ async def test_route_permissions_crud_and_sync():
         assert isinstance(routes, list)
         assert len(routes) > 0
 
-        # Verify newly added modules exist in route permissions
+        # Verify active modules exist and stale UI routes are absent
         patterns = [r["pattern"] for r in routes]
         assert "/admin/profiles" in patterns
         assert "/admin/knowledge" in patterns
         assert "/admin/logs" in patterns
-        assert "/logs" in patterns
+        assert "/logs" not in patterns
         assert "/admin/oauth" in patterns
-        assert "/oauth" in patterns
+        assert "/oauth/google" in patterns
+        assert "/oauth" not in patterns
         assert "/admin/metrics" in patterns
         assert "/metrics" in patterns
+        assert "/legal" not in patterns
+        assert "/knowledge" not in patterns
+        assert "/demo-flows" not in patterns
+        assert "/system" not in patterns
 
         # 2. POST /roles/route-permissions (Create custom route binding)
         create_payload = {
