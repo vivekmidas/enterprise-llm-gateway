@@ -1,0 +1,28 @@
+{
+  "name": "enterprise-llm-gateway-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "description": "End-to-end UI tests (Cucumber BDD + Playwright) organized by user profile",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test:dry": "cucumber-js --profile journeys --dry-run",
+    "test:journeys": "cucumber-js --profile journeys",
+    "test:smoke": "cucumber-js --profile smoke",
+    "test:system-admin": "cucumber-js --profile system-admin",
+    "test:tenant-admin": "cucumber-js --profile tenant-admin",
+    "test:workflow-designer": "cucumber-js --profile workflow-designer",
+    "test:tenant-user": "cucumber-js --profile tenant-user",
+    "test:cucumber": "cucumber-js",
+    "test:pw": "playwright test",
+    "test:pw:ui": "playwright test --ui",
+    "test:all": "pnpm test:journeys && pnpm test:pw",
+    "install:browsers": "playwright install chromium"
+  },
+  "devDependencies": {
+    "@cucumber/cucumber": "^11.2.0",
+    "@playwright/test": "^1.51.0",
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3"
+  }
+}

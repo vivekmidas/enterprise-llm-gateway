@@ -116,3 +116,14 @@ curl -X PUT http://localhost:8000/categories/{category_id} \
 ```bash
 curl -X DELETE http://localhost:8000/categories/{category_id}
 ```
+
+**Test**
+```
+pnpm --dir e2e install:browsers          # first time only
+pnpm --dir e2e test:journeys             # all major user journeys
+pnpm --dir e2e test:system-admin         # single profile folder
+pnpm --dir e2e test:tenant-admin
+pnpm --dir e2e test:workflow-designer
+pnpm --dir e2e test:tenant-user
+pnpm --dir e2e test:pw                   # Playwright specs
+```
