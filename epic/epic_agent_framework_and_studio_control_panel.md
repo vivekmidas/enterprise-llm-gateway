@@ -166,13 +166,18 @@ flowchart TB
      * *Recent Executions* feed with status badges (`Completed`, `Failed`, `Running`), latency, and 1-click trace inspection (`RunVisualizerModal`), Stop, and Replay.
    * **Agents:**
      * Filterable grid/table of Agent assets (filter by *My Created*, *All Tenant*, *Status: Active / Disabled*, *Model Profile*).
-     * Each **Agent Card / Row** displays: Name (with version and resolved bound Model/Profile shown subtly beneath Name), Description, Status toggle, Attached Tools count (hover/expand to see tool pills), Last Run status, Avg Latency, and 3 primary action buttons:
-       * **Run** → Opens the wide (~`760px` desktop) **Studio Quick Runner Drawer** in JSON Payload mode with a spacious input payload editor and sticky bottom-aligned **Run Execution** button (*Chat Mode* hidden to keep the runner simple until multi-turn Agent chat is introduced).
-       * **Edit** → Opens the Agent directly in the Visual Workflow Builder (`/workflow-builder?workflowId=:id`).
-       * **Profile** → Opens the **Asset Profiling View** (`/studio/profile/:id`).
-       * Overflow menu (`...`): *Duplicate / Clone*, *API & Webhook Integration Details*, *Export JSON*, *Disable / Enable*, *Delete*.
+     * Each **Agent Card / Table Row** displays identical metadata and controls across both Grid and Table/List views:
+       * **Name** (with asset-type icon badge — `Bot` for Agents, `Workflow` for Workflows, `Wrench` fallback for Tools — `v{version}` placed inline next to Name in Table/List view, resolved bound Model/Profile and `Missing node` indicator shown subtly beneath Name without a separate `Model` column, and Description stacked beneath Name with `No description provided.` fallback when empty, omitting a separate `Description` column).
+       * **Status & Pin** (Quick Launch Pin star toggle + interactive Active/Disabled `role="switch"` toggle).
+       * **Tools** (interactive `{N} Tool(s)` pill with `Wrench` icon that expands attached tool slugs on click).
+       * **Last Run** (combined status + 24h average latency badge matching Card view, e.g. `completed · 140ms`, `failed · 236ms`, `running`, or `No recent runs`).
+       * **Actions** — 3 primary action buttons + overflow menu:
+         * **Run** → Opens the wide (~`760px` desktop) **Studio Quick Runner Drawer** in JSON Payload mode with a spacious input payload editor and sticky bottom-aligned **Run Execution** button (*Chat Mode* hidden to keep the runner simple until multi-turn Agent chat is introduced).
+         * **Edit** → Opens the Agent directly in the Visual Workflow Builder (`/workflow-builder?workflowId=:id`).
+         * **Profile** → Opens the **Asset Profiling View** (`/studio/profile/:id`).
+         * Overflow menu (`...`): *Duplicate / Clone*, *API & Webhook Integration Details*, *Export JSON*, *Disable / Enable*, *Delete*.
    * **Workflows:**
-     * Same clean card/table management experience for deterministic workflows (resolved bound model info shown subtly under **Name** without a separate `Model` column/badge) with **Run**, **Edit**, **Profile**, *Duplicate*, *API Details*, *Export JSON*, *Status Toggle*, and *Delete*.
+     * Same full Grid-and-Table parity management experience for deterministic workflows (`Workflow` asset-type icon badge, `v{version}` next to **Name**, resolved bound model info and **Description** with `No description provided.` fallback stacked under **Name** without separate `Model` or `Description` columns, Pin star + interactive **Status** switch, expandable **Tools** popover pill, combined **Last Run & 24h Latency** badge, and **Run** / **Edit** / **Profile** / `...` overflow menu).
    * **Tools & MCP Catalog:**
      * Two clear sub-tabs:
        * **Configured Single-Purpose Tools:** Lists all named, single-purpose tools created by the team (e.g., *Get Customer Tickets*, *Update Slack*, *Reply to Email*) showing Parent Base Tool, Description, Exposed Dynamic Inputs count, Used By (*N* Agents/Workflows), and actions (**Test Tool**, **Edit Config**, **Clone**, **Disable**).

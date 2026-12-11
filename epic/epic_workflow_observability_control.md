@@ -1,5 +1,6 @@
-# Epic: Workflow Observability, Run Control, and Multi-Version Commits
+# Epic: Workflow Observability, Run Control, and Multi-Version Commits (`EPIC-OBS-001`)
 
+**Epic ID:** `EPIC-OBS-001`  
 **Status:** Draft / Active  
 **Product Requirements Document (PRD - Part 1):** [prd_workflow_observability.md](file:///Users/vivekjain/projects/enterprise-llm-gateway/epic/prd_workflow_observability.md)
 
@@ -399,3 +400,67 @@ This section contains the implementation level details to carry out Phase 1 and 
 ### 10.3 Verification Plan
 - **Unit Tests**: Validate draft saving, version promotion checks, parent version match assertions, and task registry cancellations.
 - **Manual Steps**: Verify subdomain trigger routing locally using `dev.localhost:8000` vs `localhost:8000`. Test workflow execution interruption and failed task replay.
+
+---
+
+## Part 3: Workflow Builder Canvas Run-Status Lifecycle & Clear Controls (`STORY-OBS-CLEAR-001`)
+
+### 11.1 Story Overview & Motivation
+* **Story ID:** `STORY-OBS-CLEAR-001`
+* **Parent Epic:** `EPIC-OBS-001`
+* **Impacted Personas:** Workflow Designer, Tenant Admin, System Admin
+* **Problem Statement:** When a workflow is executed in `/workflow-builder` and subsequently saved, transient ReactFlow node fields (`executionStatus: "success"`, `output`, `error`) are persisted inside `WorkflowDB.definition` and reloaded verbatim on subsequent visits—making every node appear already executed (`Done`) on initial load before any run occurs. Additionally, users lack a dedicated control to reset node execution badges/outputs and run logs after an in-builder test run without reloading the page.
+
+### 11.2 User Stories & Acceptance Criteria
+1. **Idle Initial Load State:**
+   * **As a** Workflow Designer, Tenant Admin, or System Admin opening a saved, imported, newly created, or demo workflow in `/workflow-builder`,
+   * **I want** every canvas node's `executionStatus` to be `undefined` (or `'idle'`) with no `Done` / `Err` status badge and no stale output/error preview,
+   * **So that** visual execution indicators strictly reflect runs executed in the current session.
+2. **Accurate Run-Time Status Transitions:**
+   * **As a** Workflow Designer running a workflow on the builder canvas,
+   * **I want** nodes to transition from `undefined`/`'idle'` (`Ready`) → `'running'` (`Run`) → `'success'` (`Done`) or `'error'` (`Err`) only when executed,
+   * **So that** success and failure states represent real execution outcomes.
+3. **Transient Execution State Persistence Hygiene (Frontend + Backend):**
+   * **As a** platform operator,
+   * **I want** transient runtime fields (`executionStatus`, `output`, `error`) stripped from node `data` both when saving/exporting (`onSave`, `onSaveAs`, `onExport`, and backend `_sanitize_workflow_definition` in `backend/app/workflows/store.py`) and when hydrating/loading (`getWorkflowNodes` and backend `_hydrate_workflow_definition`),
+   * **So that** saved workflow definitions in MySQL never store stale run badges and any previously persisted `executionStatus: "success"` records load cleanly in idle state.
+4. **Unified "Clear Run" Action in Toolbar & Run Log Dialog:**
+   * **As a** Workflow Designer reviewing results after an in-builder execution,
+   * **I want** a **Clear Run** button located both inside the **Run Log** dialog header and right-aligned at the far right of the **Workflow Builder Toolbar** (after `Run`),
+   * **So that** I can reset all canvas node statuses/outputs and clear the Run Log in one click—even if I previously dismissed the Run Log panel with `X`.
+
+### 11.3 Responsive UI Wireframes & Interaction Contract
+
+#### Workflow Builder Toolbar (Right-Aligned Action Group)
+```
++----------------------------------------------------------------------------------------------------------+
+| [<- Studio] My Workflow [+] • v1 • (Saved) • [x] Enabled     [Validate] [Center] [Save As] [Export] [S] [Run] [Clear Run] |
++----------------------------------------------------------------------------------------------------------+
+```
+* **Visibility Rule:** `[Clear Run]` renders as the rightmost button on `WorkflowToolbar` **only** when an active or completed run status or `Run Log` trace exists (`hasRunStatus === true`). It is hidden on initial idle load and disappears immediately once clicked.
+* **Executing Guard:** Disabled (`disabled={isExecuting}`) while a run is actively in progress to prevent race conditions against in-flight step updates.
+* **Responsive Layout:** `WorkflowToolbar` uses `ml-auto flex-wrap justify-end` so the action group remains right-aligned across desktop, tablet, and narrow viewports.
+
+#### Run Log Dialog (`ExecutionTracePanel`)
+```
++--------------------------------------------------+
+| (o) RUN LOG  [3 steps]             [Clear]  [X]  |
++--------------------------------------------------+
+|  v  Base Webhook  [TRIGGER]               412ms  |
+|  v  Ollama LLM    [LLM]                   528ms  |
++--------------------------------------------------+
+```
+* **`[Clear]` Button (`aria-label="Clear run status"`):** Resets all canvas nodes (`executionStatus` → `undefined`, `output` → `undefined`, `error` → `undefined`), clears `executionTrace`, and closes the `Run Log` dialog.
+* **`[X]` Button (`aria-label="Hide run log"`):** Hides/dismisses only the `Run Log` floating dialog while preserving the `Done`/`Err` badges and node output previews on the canvas (keeping the toolbar's `[Clear Run]` button available to reset the canvas later).
+
+### 11.4 Edge Cases & Isolation Boundaries
+* **`RunVisualizerModal` Isolation:** Historical/live trace inspection in `RunVisualizerModal` (Studio & Admin Observability) derives node `executionStatus` dynamically from `trace.agents_executed` (`PRD-EXEC-001 / FE-9`) and is completely unaffected by stripping transient fields from `WorkflowDB.definition`.
+* **Workflow Switching / New Canvas:** Switching workflows (`loadAgent`, `onGet`), starting a new workflow (`handleNewAgent`, `?mode=new`), or loading a demo flow (`?demo=<id>`) clears `executionTrace`, closes the `Run Log` panel, and loads all nodes with `executionStatus: undefined`.
+* **Node Failure Outcome:** Non-condition nodes returning `status: "failure" | "error"` or `outcome: "failure"` (as well as thrown node errors) transition to `executionStatus: 'error'` and record an error step in `Run Log`.
+
+### 11.5 Testing & Verification Requirements
+* **Backend Unit Tests (`backend/tests/`):** Verify `_sanitize_workflow_definition` and `_hydrate_workflow_definition` strip `executionStatus`, `output`, and `error` from `node.data` while preserving `label`, `properties`, `input_contract`, and `output_contract`.
+* **Frontend E2E UI Tests (`e2e/specs/`):**
+  * Positive flow: Open `/workflow-builder` with a multi-node workflow (including one persisted with legacy `executionStatus: 'success'` in mock/API payload or loaded from store) → verify nodes display `Ready` and zero `Done`/`Err` badges on load and `Clear Run` is hidden → click `Run` → verify nodes show `Done` and `Run Log` dialog opens → click `X` on `Run Log` → verify `Run Log` hides while `Done` badges and toolbar `Clear Run` remain visible → click toolbar `Clear Run` (and test `Run Log` `Clear` button on second run) → verify `Done` badges, node outputs, `Run Log`, and `Clear Run` button all clear back to `Ready`.
+  * Regression gate: Execute Major User Journeys (`@journey`) to confirm zero regressions across Auth, Admin, Studio, and Workflow Designer flows.
+

@@ -67,7 +67,7 @@ test.describe('@feature:studio Studio Control Panel Interactions', () => {
     }
   });
 
-  test('Workflows catalog shows bound model under Name without separate Model column and opens wide bottom-aligned JSON Runner without Chat Mode', async ({
+  test('Workflows & Agents list view matches card information, icons, status badges, and controls, and opens wide JSON Runner', async ({
     browser,
     request,
   }) => {
@@ -75,8 +75,42 @@ test.describe('@feature:studio Studio Control Panel Interactions', () => {
     const page = await context.newPage();
     try {
       await signInBrowserContext(context, page, request, USER_PROFILES.tenant_admin);
-      await page.route('**/api/studio/assets*', (route) =>
-        route.fulfill({
+      await page.route('**/api/studio/assets*', (route) => {
+        const url = new URL(route.request().url());
+        const requestedType = url.searchParams.get('asset_type') || 'workflow';
+        if (requestedType === 'agent') {
+          return route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              items: [
+                {
+                  id: 'ag-sample-1',
+                  name: 'supportTriageAgent',
+                  description: 'Autonomous triage agent',
+                  asset_type: 'agent',
+                  version: 2,
+                  is_enabled: true,
+                  is_runnable: true,
+                  tags: [],
+                  bound_model: 'gpt-4o',
+                  bound_profile_id: 'prof-2',
+                  attached_tools: ['get_tickets', 'post_slack'],
+                  attached_tools_count: 2,
+                  is_pinned: true,
+                  last_run_status: 'completed',
+                  avg_latency_ms_24h: 140,
+                  runs_24h: 5,
+                },
+              ],
+              total: 1,
+              limit: 24,
+              offset: 0,
+              available_models: [{ id: 'prof-2', name: 'GPT-4o' }],
+            }),
+          });
+        }
+        return route.fulfill({
           status: 200,
           contentType: 'application/json',
           body: JSON.stringify({
@@ -84,7 +118,7 @@ test.describe('@feature:studio Studio Control Panel Interactions', () => {
               {
                 id: 'wf-sample-1',
                 name: 'generateSimpleResponse',
-                description: 'Sample deterministic workflow',
+                description: '',
                 asset_type: 'workflow',
                 version: 1,
                 is_enabled: true,
@@ -92,19 +126,39 @@ test.describe('@feature:studio Studio Control Panel Interactions', () => {
                 tags: [],
                 bound_model: 'gpt-4o-mini',
                 bound_profile_id: 'prof-1',
-                attached_tools: ['api_webhook'],
-                attached_tools_count: 1,
+                attached_tools: ['api_webhook', 'http_request', 'json_transform', 'audit_log'],
+                attached_tools_count: 4,
                 is_pinned: false,
+                last_run_status: 'failed',
+                avg_latency_ms_24h: 236,
                 runs_24h: 3,
               },
+              {
+                id: 'wf-sample-2',
+                name: 'unentitledDraftFlow',
+                description: 'Sample deterministic workflow',
+                asset_type: 'workflow',
+                version: 3,
+                is_enabled: false,
+                is_runnable: false,
+                tags: [],
+                bound_model: null,
+                bound_profile_id: null,
+                attached_tools: [],
+                attached_tools_count: 0,
+                is_pinned: false,
+                last_run_status: null,
+                avg_latency_ms_24h: null,
+                runs_24h: 0,
+              },
             ],
-            total: 1,
+            total: 2,
             limit: 24,
             offset: 0,
             available_models: [{ id: 'prof-1', name: 'GPT-4o Mini' }],
           }),
-        }),
-      );
+        });
+      });
       await page.route('**/workflows/wf-sample-1/invocation-spec*', (route) =>
         route.fulfill({
           status: 200,
@@ -119,14 +173,76 @@ test.describe('@feature:studio Studio Control Panel Interactions', () => {
       await expect(page.getByRole('link', { name: 'generateSimpleResponse' })).toBeVisible();
       await expect(page.getByText(/gpt-4o-mini/)).toBeVisible();
 
-      // Switch to Table view: verify Model is under Name and NOT a standalone column header
-      await page.getByRole('button', { name: 'Table view' }).click();
-      await expect(page.getByRole('columnheader', { name: 'Name' })).toBeVisible();
-      await expect(page.getByRole('columnheader', { name: 'Model' })).toHaveCount(0);
-      await expect(page.getByText('Model: gpt-4o-mini')).toBeVisible();
+      // Switch to Table view and verify full card-parity columns, icons, badges, and controls
+      const tableViewBtn = page.getByRole('button', { name: 'Table view' });
+      await tableViewBtn.click();
+      await expect(tableViewBtn).toHaveAttribute('aria-pressed', 'true');
 
-      // Open Run drawer: Chat Mode must be hidden, drawer wide (~760px), and Run Execution bottom-aligned
-      await page.getByRole('button', { name: 'Run' }).click();
+      for (const col of ['Name', 'Status', 'Tools', 'Last Run', 'Actions']) {
+        await expect(page.getByRole('columnheader', { name: col })).toBeVisible();
+      }
+      await expect(page.getByRole('columnheader', { name: 'Model' })).toHaveCount(0);
+      await expect(page.getByRole('columnheader', { name: 'Description' })).toHaveCount(0);
+
+      const rows = page.locator('tbody tr');
+      await expect(rows).toHaveCount(2);
+
+      // Row 1: Workflow icon, Name + inline v1, bound model & "No description provided." under Name, failed · 236ms, 4 Tools popover, Pin + Switch, Overflow menu
+      const firstRow = rows.nth(0);
+      const firstNameCell = firstRow.getByRole('cell').first();
+      await expect(firstNameCell.getByTestId('asset-icon-workflow')).toBeVisible();
+      await expect(firstNameCell.getByRole('link', { name: 'generateSimpleResponse' })).toBeVisible();
+      await expect(firstNameCell.getByText('v1', { exact: true })).toBeVisible();
+      await expect(firstNameCell.getByText('Model: gpt-4o-mini')).toBeVisible();
+      await expect(firstNameCell.getByText('No description provided.')).toBeVisible();
+
+      // Verify version sits next to Name (same horizontal line) and Description sits below Name
+      const nameBox = await firstNameCell.getByRole('link', { name: 'generateSimpleResponse' }).boundingBox();
+      const verBox = await firstNameCell.getByText('v1', { exact: true }).boundingBox();
+      const descBox = await firstNameCell.getByText('No description provided.').boundingBox();
+      expect(nameBox).not.toBeNull();
+      expect(verBox).not.toBeNull();
+      expect(descBox).not.toBeNull();
+      expect(verBox!.x).toBeGreaterThan(nameBox!.x);
+      expect(Math.abs(verBox!.y - nameBox!.y)).toBeLessThan(12);
+      expect(descBox!.y).toBeGreaterThan(nameBox!.y + 10);
+
+      await expect(firstRow.getByText('failed · 236ms')).toBeVisible();
+      await expect(firstRow.getByRole('button', { name: 'Pin generateSimpleResponse' })).toBeVisible();
+      await expect(
+        firstRow.getByRole('switch', { name: 'Toggle generateSimpleResponse active status' }),
+      ).toHaveAttribute('aria-checked', 'true');
+
+      // Expand attached tools pill in table row and dismiss via Escape
+      await firstRow.getByRole('button', { name: '4 Tools' }).click();
+      await expect(firstRow.getByText('api_webhook')).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(firstRow.getByText('api_webhook')).toBeHidden();
+
+      // Open "..." overflow menu in table row and verify parity actions
+      await firstRow.getByRole('button', { name: 'More actions for generateSimpleResponse' }).click();
+      const overflowMenu = firstRow.getByRole('menu');
+      await expect(overflowMenu.getByRole('menuitem', { name: 'Duplicate / Clone' })).toBeVisible();
+      await expect(overflowMenu.getByRole('menuitem', { name: 'API & Webhook Details' })).toBeVisible();
+      await expect(overflowMenu.getByRole('menuitem', { name: 'Export JSON' })).toBeVisible();
+      await expect(overflowMenu.getByRole('menuitem', { name: 'Disable' })).toBeVisible();
+      await expect(overflowMenu.getByRole('menuitem', { name: 'Delete' })).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(overflowMenu).toBeHidden();
+
+      // Row 2 (negative state): Missing node warning, Disabled switch, "No recent runs", and disabled Run button
+      const secondRow = rows.nth(1);
+      await expect(secondRow).toContainText('v3');
+      await expect(secondRow).toContainText('Missing node');
+      await expect(secondRow.getByText('Sample deterministic workflow')).toBeVisible();
+      await expect(secondRow.getByText('No recent runs')).toBeVisible();
+      await expect(
+        secondRow.getByRole('switch', { name: 'Toggle unentitledDraftFlow active status' }),
+      ).toHaveAttribute('aria-checked', 'false');
+      await expect(secondRow.getByRole('button', { name: 'Run' })).toBeDisabled();
+
+      // Open Run drawer from Row 1: Chat Mode must be hidden, drawer wide (~760px), and Run Execution bottom-aligned
+      await firstRow.getByRole('button', { name: 'Run' }).click();
       const dialog = page.getByRole('dialog', { name: 'Run generateSimpleResponse' });
       await expect(dialog).toBeVisible();
       await expect(dialog.getByRole('button', { name: /Chat Mode/i })).toHaveCount(0);
@@ -143,6 +259,18 @@ test.describe('@feature:studio Studio Control Panel Interactions', () => {
       // Wide desktop drawer gives the JSON editor >= 650px width and places Run Execution near the bottom of the 900px viewport
       expect(editorBox!.width).toBeGreaterThanOrEqual(650);
       expect(btnBox!.y).toBeGreaterThan(750);
+
+      // Navigate to /studio/agents and verify Agent icon + completed · 140ms badge in Table view
+      await page.goto('/studio/agents');
+      await page.getByRole('button', { name: 'Table view' }).click();
+      const agentRow = page.locator('tbody tr').first();
+      await expect(agentRow.getByTestId('asset-icon-agent')).toBeVisible();
+      await expect(agentRow.getByText('Autonomous triage agent')).toBeVisible();
+      await expect(agentRow.getByText('completed · 140ms')).toBeVisible();
+      await expect(agentRow.getByRole('button', { name: 'Unpin supportTriageAgent' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
     } finally {
       await context.close();
     }
