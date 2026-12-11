@@ -18,6 +18,34 @@ export class WorkflowBuilderPage {
     return this.page.getByTitle('Click to rename workflow');
   }
 
+  get toolbar() {
+    return this.page.getByRole('toolbar', { name: 'Workflow actions' });
+  }
+
+  get runButton() {
+    return this.toolbar.getByRole('button', { name: /^Run$/i });
+  }
+
+  get clearRunToolbarButton() {
+    return this.toolbar.getByRole('button', { name: /^Clear Run$/i });
+  }
+
+  get saveButton() {
+    return this.toolbar.getByRole('button', { name: 'Save workflow' });
+  }
+
+  get runLogDialog() {
+    return this.page.getByRole('dialog', { name: 'Run Log' });
+  }
+
+  get runLogClearButton() {
+    return this.runLogDialog.getByRole('button', { name: 'Clear run status' });
+  }
+
+  get runLogHideButton() {
+    return this.runLogDialog.getByRole('button', { name: 'Hide run log' });
+  }
+
   async goto(): Promise<void> {
     await this.page.goto('/workflow-builder');
     await this.expectReady();

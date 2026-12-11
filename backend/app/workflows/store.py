@@ -53,15 +53,21 @@ def _extract_node_properties(node: dict) -> dict:
     return properties if isinstance(properties, dict) else {}
 
 
+# Transient ReactFlow execution state keys that must never persist in WorkflowDB.definition
+TRANSIENT_NODE_DATA_KEYS = ("executionStatus", "output", "error")
+
+
 def _strip_node_property_payload(node: dict) -> dict:
     stripped = copy.deepcopy(node)
     # for key in PROPERTY_KEYS:
     #     stripped.pop(key, None)
 
     data = stripped.get("data")
-    # if isinstance(data, dict):
-        # for key in PROPERTY_KEYS:
-        #     data.pop(key, None)
+    if isinstance(data, dict):
+        # STORY-OBS-CLEAR-001: Remove transient in-builder execution status/output/error
+        # before persisting workflow definitions so saved graphs always remain idle.
+        for key in TRANSIENT_NODE_DATA_KEYS:
+            data.pop(key, None)
 
     return stripped
 
@@ -438,6 +444,10 @@ async def _hydrate_workflow_definition(
     for node in (definition.nodes_structure or []):
         n_dict = _node_to_dict(node)
         data = copy.deepcopy(n_dict.get("data") or {})
+        # STORY-OBS-CLEAR-001: Strip any legacy persisted execution fields on load
+        # so workflows never open with stale success/error badges.
+        for transient_key in TRANSIENT_NODE_DATA_KEYS:
+            data.pop(transient_key, None)
         agent_name = data.get("name") or n_dict.get("name")
 
         catalog_result = await session.execute(select(NodeDB).where(NodeDB.name == agent_name))
