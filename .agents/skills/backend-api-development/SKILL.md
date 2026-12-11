@@ -8,19 +8,31 @@ description: >-
   database queries (no SELECT *), positive and negative API tests, or evaluating and
   adding third-party open-source Python libraries. Do not use for frontend Next.js/React
   data fetching (use frontend-data-fetching) or product scoping alone (use product-manager).
+  Deep FastAPI, SQLAlchemy Async, Redis caching, Pytest matrix, and OSS dependency
+  runbook for backend/. Everyday invariants auto-load via backend/AGENTS.md; load
+  this skill when adding new endpoints, AuthN/AuthZ rules, Redis caches, API test
+  suites, or pyproject.toml packages.
 ---
 
 # Backend API Development Standards
+# Backend API Development Runbook
 
 Single source of truth for building and reviewing FastAPI endpoints, data access, caching, testing, and open-source dependency selection in `backend/`. Load the linked reference guides only when working in that specific area.
+Everyday invariants auto-load in [backend/AGENTS.md](../../../backend/AGENTS.md). Open **only** the reference file matching your task:
 
 | Area | Non-Negotiable Rule | Reference Guide |
+| Task Area | Reference Guide | Key Contract |
 | --- | --- | --- |
 | **AuthN & AuthZ** | Default-deny; short-lived JWT + revocation; dual-auth tenant match; Argon2id OWASP params | [Auth & RBAC](./references/auth-and-rbac.md) |
 | **Caching & Hot Paths** | Cache read-heavy hot paths with tenant-scoped keys, explicit TTL + jitter, write invalidation, and batched Redis calls | [Caching & Hot Paths](./references/caching-and-hot-paths.md) |
 | **Data Protection** | Never `SELECT *` or hydrate full ORM rows when only a subset is needed; strict Pydantic v2 DTOs; tenant-scoped queries | [Data Protection & Queries](./references/data-protection-and-queries.md) |
 | **API Testing** | Every endpoint ships with isolated positive + negative tests (401, 403, 400/422, 404/IDOR, 409, cache, no secret leaks) | [API Testing Matrix](./references/api-testing-matrix.md) |
 | **3rd-Party OSS** | Justify every package; check license, maintenance, and CVEs; zero duplicate libraries; wrap replaceable libs behind adapters | [OSS Library Governance](./references/oss-library-governance.md) |
+| **AuthN / AuthZ / RBAC** | [auth-and-rbac.md](./references/auth-and-rbac.md) | `Depends(get_current_user)` + `dynamic_api_guard` / `require_permission`; `customer_id` filter; dual-auth tenant match; Argon2id KiB params |
+| **Hot-Path Caching** | [caching-and-hot-paths.md](./references/caching-and-hot-paths.md) | `{service}:{domain}:v{ver}:{tenant_id}:{id}` keys, TTL + ±10% jitter, `MGET`/`pipeline()`, write invalidation, Redis-debounced `last_used_at` |
+| **DTOs & Query Projection** | [data-protection-and-queries.md](./references/data-protection-and-queries.md) | Explicit `select(Model.col1, ...)` / `load_only`; zero `SELECT *`; Pydantic `extra="forbid"` + `response_model`; capped `limit`/`offset` |
+| **Endpoint Test Matrix** | [api-testing-matrix.md](./references/api-testing-matrix.md) | `ASGITransport(app=app)` fixtures covering `2xx`, `401`, `403` (RBAC + IDOR), `400/422`, `404/409`, secret exclusion, cache invalidation |
+| **New Python Package** | [oss-library-governance.md](./references/oss-library-governance.md) | 5 gates: stdlib/existing check, MIT/Apache/BSD license, CVE audit, `[dependency-groups] dev` / optional extras, adapter wrapper + `uv.lock` |
 
 ---
 
@@ -77,6 +89,7 @@ Read [Caching & Hot Paths](./references/caching-and-hot-paths.md) for cache-asid
   - Every collection `GET` endpoint must enforce `limit` (capped, e.g., `le=100`) and `offset` or cursor pagination.
   - Every `UPDATE`/`DELETE` repository method must accept and filter by `customer_id` (unless explicitly marked system-wide).
 
+## Canonical Projected Query Pattern
 ```python
 # ✅ Explicit column projection + tenant scope + bounded pagination
 stmt = (
@@ -89,6 +102,7 @@ stmt = (
         UserDB.status,
         UserDB.customer_id,
     )
+    select(UserDB.id, UserDB.name, UserDB.email_id, UserDB.role_id, UserDB.status, UserDB.customer_id)
     .where(UserDB.customer_id == current_user.customer_id)
     .order_by(UserDB.id)
     .limit(limit)
@@ -146,3 +160,7 @@ Read [OSS Library Governance](./references/oss-library-governance.md) for the fu
 - [ ] Caching sound: hot paths cached with tenant-scoped keys + TTL + write invalidation; no N+1 Redis loops or per-request DB writes on read paths.
 - [ ] Tests passing: positive + negative cases executed via `cd backend && pytest <test_file>`.
 - [ ] Dependencies clean: no redundant/unvetted OSS libraries added; `uv.lock` updated if `pyproject.toml` changed.
+## Completion Gate
+- [ ] Fail-closed auth + `current_user.customer_id` tenant filter on reads/mutations.
+- [ ] Projected columns + `extra="forbid"` request DTO + explicit `response_model` (zero leaked secrets).
+- [ ] Targeted Pytest positive + negative matrix green: `.venv/bin/pytest backend/tests/<test_file>.py`.
