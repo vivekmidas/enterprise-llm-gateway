@@ -54,13 +54,17 @@ test.describe('@feature:studio Studio Control Panel Interactions', () => {
       await expect(gridViewBtn).toHaveAttribute('aria-pressed', 'true');
       await expect(page.getByRole('columnheader', { name: /Tool \/ Node/i })).toBeHidden();
 
-      // Switch to Configured Single-Purpose Tools sub-tab
+      // Switch to Configured Single-Purpose Tools sub-tab (STORY-AGENT-002 live)
       await page.getByRole('tab', { name: /Configured Single-Purpose Tools/i }).click();
       await expect(page).toHaveURL(/subtab=configured/);
-      await expect(page.getByText(/Coming in STORY-AGENT-002/i)).toBeVisible();
+      await expect(
+        page
+          .getByRole('heading', { name: /No Single-Purpose Tools Configured Yet/i })
+          .or(page.getByRole('columnheader', { name: /Tool & Purpose/i })),
+      ).toBeVisible();
 
-      // Switch back via CTA button
-      await page.getByRole('button', { name: /Browse Entitled Base Tools/i }).click();
+      // Switch back to Base Tools sub-tab
+      await page.getByRole('tab', { name: /Base Tools & MCP Servers/i }).click();
       await expect(page).toHaveURL(/subtab=base-mcp/);
     } finally {
       await context.close();
@@ -509,6 +513,315 @@ test.describe('@feature:studio Studio Control Panel Interactions', () => {
       const startFreeLink = page.getByRole('link', { name: /Start Free/i });
       await expect(startFreeLink).toHaveCSS('background-color', 'rgb(12, 74, 110)');
       await expect(startFreeLink).toHaveCSS('color', 'rgb(240, 249, 255)');
+    } finally {
+      await context.close();
+    }
+  });
+
+  test('Configured Single-Purpose Tools flow: Create Tool drawer, Formatted JSON Test drawer, and Expose to MCP modal', async ({
+    browser,
+    request,
+  }) => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+    try {
+      await signInBrowserContext(context, page, request, USER_PROFILES.tenant_admin);
+
+      const configuredToolsState: any[] = [];
+
+      await page.route('**/api/studio/tools?*', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            base_tools: [
+              {
+                name: 'database_node',
+                label: 'Database Connector',
+                description: 'Execute SQL queries on entitled databases',
+                node_type: 'NODE',
+                taxonomy: 'tools',
+                category: 'data',
+                category_label: 'Data & Databases',
+                is_enabled: true,
+                can_create_tool: true,
+                allow_node_testing: true,
+                usage_count: 2,
+                input_contract: {
+                  type: 'object',
+                  properties: {
+                    table_name: { type: 'string' },
+                    customer_email: { type: 'string' },
+                  },
+                  required: ['table_name', 'customer_email'],
+                },
+                output_contract: {},
+                parameter_names: ['host'],
+              },
+              {
+                name: 'http_request_node',
+                label: 'HTTP Request',
+                description: 'Call external REST APIs',
+                node_type: 'NODE',
+                taxonomy: 'tools',
+                category: 'tools',
+                category_label: 'Tools & Integrations',
+                is_enabled: true,
+                can_create_tool: true,
+                allow_node_testing: true,
+                usage_count: 1,
+                input_contract: { type: 'object', properties: {}, required: [] },
+                output_contract: {},
+                parameter_names: [],
+              },
+            ],
+            base_tools_total: 2,
+            configured_tools: configuredToolsState,
+            configured_tools_total: configuredToolsState.length,
+            configured_tools_feature_ready: true,
+            categories: [
+              { id: 'data', label: 'Data & Databases' },
+              { id: 'tools', label: 'Tools & Integrations' },
+            ],
+            mcp_servers: [],
+            mcp_servers_feature_ready: false,
+            limit: 100,
+            offset: 0,
+          }),
+        }),
+      );
+
+      await page.route('**/api/studio/tools/base/database_node/blueprint*', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            base_node_name: 'database_node',
+            base_node_label: 'Database Connector',
+            base_description: 'Execute SQL queries',
+            node_type: 'NODE',
+            default_category: 'data',
+            allow_node_testing: true,
+            can_test: true,
+            can_publish_system: false,
+            properties: [
+              {
+                key: 'host',
+                label: 'DB Host',
+                type: 'string',
+                description: '',
+                value: 'db.internal',
+                default: 'db.internal',
+                options: [],
+                multiple: false,
+                is_secret: false,
+                is_editable: true,
+              },
+              {
+                key: 'db_password',
+                label: 'DB Password',
+                type: 'password',
+                description: '',
+                value: '••••••••',
+                default: '',
+                options: [],
+                multiple: false,
+                is_secret: true,
+                is_editable: false,
+              },
+            ],
+            parameter_bindings: [
+              {
+                field_name: 'table_name',
+                field_type: 'string',
+                mode: 'dynamic',
+                description: '',
+                required: true,
+                allowed_values: [],
+              },
+              {
+                field_name: 'customer_email',
+                field_type: 'string',
+                mode: 'dynamic',
+                description: '',
+                required: true,
+                allowed_values: [],
+              },
+            ],
+            output_contract: {},
+            categories: [
+              { id: 'data', label: 'Data & Databases' },
+              { id: 'tools', label: 'Tools & Integrations' },
+            ],
+          }),
+        }),
+      );
+
+      await page.route('**/api/studio/tools/configured', async (route) => {
+        if (route.request().method() === 'POST') {
+          const body = JSON.parse(route.request().postData() || '{}');
+          const created = {
+            id: 'tool-crm-1',
+            node_name: 'tool_alpha_get_customer_tickets',
+            name: body.name,
+            slug: body.tool_slug,
+            parent_base_tool: body.base_node_name,
+            parent_base_label: 'Database Connector',
+            parent_enabled: true,
+            description: body.description,
+            category: body.category,
+            category_label: 'Tools & Integrations',
+            scope: 'tenant',
+            dynamic_inputs_count: 1,
+            locked_inputs_count: 1,
+            usage_count: 0,
+            is_enabled: true,
+            is_mcp_exposed: false,
+            can_edit: true,
+            can_test: true,
+            can_expose_mcp: true,
+            mcp_tool_spec: {
+              name: body.tool_slug,
+              description: body.description,
+              inputSchema: {
+                type: 'object',
+                properties: { customer_email: { type: 'string' } },
+                required: ['customer_email'],
+              },
+            },
+          };
+          configuredToolsState.splice(0, configuredToolsState.length, created);
+          return route.fulfill({
+            status: 201,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              tool: created,
+              properties: [],
+              parameter_bindings: body.parameter_bindings,
+              input_contract: {},
+              output_contract: {},
+              sample_input: { customer_email: 'alice@acme.com' },
+              mcp_tool_spec: created.mcp_tool_spec,
+              llm_tool_spec: {},
+              mcp_endpoint_path: '/api/mcp',
+              categories: [{ id: 'tools', label: 'Tools & Integrations' }],
+            }),
+          });
+        }
+        return route.continue();
+      });
+
+      await page.route('**/api/studio/tools/configured/test', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            status: 'completed',
+            latency_ms: 42,
+            tool_name: 'Get Customer Tickets',
+            effective_dynamic_input: { customer_email: 'alice@acme.com' },
+            output: { tickets: [{ id: 'T-101', status: 'open' }] },
+            error: null,
+            violations: [],
+          }),
+        }),
+      );
+
+      await page.route('**/api/studio/tools/configured/tool-crm-1/mcp', (route) => {
+        configuredToolsState[0] = { ...configuredToolsState[0], is_mcp_exposed: true };
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            tool: configuredToolsState[0],
+            properties: [],
+            parameter_bindings: [],
+            input_contract: {},
+            output_contract: {},
+            sample_input: {},
+            mcp_tool_spec: configuredToolsState[0].mcp_tool_spec,
+            llm_tool_spec: {},
+            mcp_endpoint_path: '/api/mcp',
+            categories: [],
+          }),
+        });
+      });
+
+      await page.goto('/studio/tools');
+      await expect(page.getByText('Database Connector')).toBeVisible();
+
+      // Base Tool row renders node icon avatar and Node type icon badge with tooltip label
+      const dbRow = page.getByRole('row', { name: /Database Connector/i });
+      const nodeTypeIcon = dbRow.getByTestId('node-type-icon-node');
+      await expect(nodeTypeIcon).toBeVisible();
+      await nodeTypeIcon.hover();
+      await expect(page.getByRole('tooltip')).toContainText('Node');
+
+      // Click '+ Create Tool' on the Base Tool row
+      await dbRow.getByRole('button', { name: /Create Tool/i }).click();
+
+      const createDialog = page.getByRole('dialog', { name: /Create Single-Purpose Tool/i });
+      await expect(createDialog).toBeVisible();
+
+      // Category comes before Source Base Tool and acts as a filter for Base Tools
+      const categorySelect = createDialog.getByLabel('Category');
+      const baseToolSelect = createDialog.getByLabel('Source Base Tool');
+      await expect(categorySelect).toHaveValue('data');
+      await expect(baseToolSelect.locator('option:not([disabled])')).toHaveCount(1);
+      await expect(baseToolSelect).toHaveValue('database_node');
+
+      // Switching to All Categories reveals all entitled Base Tools
+      await categorySelect.selectOption('all');
+      await expect(baseToolSelect.locator('option:not([disabled])')).toHaveCount(2);
+
+      // Selecting 'data' shortens the Source Base Tool list back to Database Connector
+      await categorySelect.selectOption('data');
+      await expect(baseToolSelect.locator('option:not([disabled])')).toHaveCount(1);
+      await expect(baseToolSelect).toHaveValue('database_node');
+
+      await createDialog.getByLabel('Tool Name').fill('Get Customer Tickets');
+      await createDialog
+        .getByLabel(/Purpose Description/i)
+        .fill('Fetch open support tickets for a customer email.');
+
+      // Lock table_name parameter
+      await createDialog
+        .getByRole('group', { name: /Binding mode for table_name/i })
+        .getByRole('button', { name: 'Locked' })
+        .click();
+      await createDialog.getByLabel(/Fixed Runtime Value/i).fill('support_tickets');
+
+      await createDialog.getByRole('button', { name: 'Create Tool' }).click();
+      await expect(createDialog).toBeHidden();
+
+      // Automatically switches to Configured Single-Purpose Tools tab showing new tool
+      await expect(page).toHaveURL(/subtab=configured/);
+      await expect(page.getByText('Get Customer Tickets')).toBeVisible();
+
+      // Configured tool row renders Tool type icon badge with tooltip label
+      const toolTypeIcon = page.getByTestId('node-type-icon-tool').first();
+      await expect(toolTypeIcon).toBeVisible();
+      await toolTypeIcon.hover();
+      await expect(page.getByRole('tooltip')).toContainText('Tool');
+
+      // Open Popout Test Drawer -> verify formatted JSON, status, and Copy JSON button
+      await page.getByRole('button', { name: 'Test', exact: true }).click();
+      const testDrawer = page.getByRole('dialog', { name: /Test Tool Get Customer Tickets/i });
+      await expect(testDrawer).toBeVisible();
+      await testDrawer.getByRole('button', { name: 'Run Tool Test' }).click();
+      await expect(testDrawer.getByText('completed')).toBeVisible();
+      await expect(testDrawer.getByLabel('Formatted tool output JSON')).toContainText('T-101');
+      await expect(testDrawer.getByRole('button', { name: 'Copy output JSON' })).toBeVisible();
+      await testDrawer.getByRole('button', { name: 'Close test tool drawer' }).click();
+
+      // Click 'Expose to MCP' -> opens Anthropic MCP Registry modal with endpoint & Copy JSON
+      await page.getByRole('button', { name: 'Expose to MCP' }).click();
+      const mcpModal = page.getByRole('dialog', {
+        name: /Anthropic MCP Configuration for Get Customer Tickets/i,
+      });
+      await expect(mcpModal).toBeVisible();
+      await expect(mcpModal.getByText('/api/mcp').first()).toBeVisible();
+      await expect(mcpModal.getByRole('button', { name: 'Copy JSON' })).toBeVisible();
     } finally {
       await context.close();
     }

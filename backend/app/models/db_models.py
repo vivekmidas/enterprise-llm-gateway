@@ -50,6 +50,7 @@ class CustomerDB(Base):
     email = Column(String(255), nullable=True)
     address = Column(String(500), nullable=True)
     contact_person = Column(String(255), nullable=True)
+    created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
     dateadded = Column(String(100), default=lambda: datetime.utcnow().isoformat())
     dateupdated = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
     document_types = Column(JSON, nullable=True, default=list)
@@ -148,7 +149,9 @@ class RoutePermissionDB(Base):
 class CategoryDB(Base):
     __tablename__ = "categories"
     id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
-    group = Column(String(255), unique=True, index=True)
+    # EPIC-RESOURCE-001: NULL = global default category; tenant UUID = tenant-scoped functional category
+    customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=True, index=True)
+    group = Column(String(255), index=True)
     icon = Column(String(255), nullable=True)
     color = Column(String(100), nullable=True)
     label = Column(String(255), nullable=True)
@@ -179,7 +182,22 @@ class NodeDB(Base):
     system_properties = Column(JSON)
     input_contract=Column(JSON)
     output_contract=Column(JSON)
+    # EPIC-RESOURCE-001: Manifest-synced platform safety caps & tenant config requirement
+    platform_safety_caps = Column(JSON, nullable=True)
+    requires_tenant_config = Column(Boolean, default=True, nullable=False)
     customer_id = Column(String(36), ForeignKey("customers.id"), nullable=True, index=True)
+    # STORY-AGENT-002: Single-Purpose Configured Tools metadata & Anthropic MCP exposure
+    is_configured_tool = Column(Boolean, default=False, nullable=False, index=True)
+    # STORY-NODE-VISIBILITY-001: Global designer/end-user visibility & deletion protection
+    available_for_end_user = Column(Boolean, default=True, nullable=False, index=True)
+    is_protected = Column(Boolean, default=False, nullable=False)
+    parent_node_name = Column(String(255), nullable=True, index=True)
+    tool_slug = Column(String(255), nullable=True, index=True)
+    locked_inputs = Column(JSON, nullable=True)
+    is_mcp_exposed = Column(Boolean, default=False, nullable=False, index=True)
+    created_by = Column(String(36), nullable=True, index=True)
+    created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
+    updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
 
 
 class CustomerNodeDB(Base):
@@ -193,6 +211,162 @@ class CustomerNodeDB(Base):
     output_contract = Column(JSON, nullable=True)
     label = Column(String(255), nullable=True)
     updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
+
+
+# ==============================================================================
+# BLOCK COMMENT: UNIFIED TIER-1 TENANT RESOURCES & TIER-2 VERSIONED TOOLS
+# Reference: EPIC-RESOURCE-001 (Phase A)
+# Description:
+#     Separates tenant-owned infrastructure config (TenantResourceDB, Tier 1)
+#     from live-inheriting, immutably versioned functional tools (TenantToolDB
+#     + ToolVersionDB, Tier 2) so secrets are never forked across tools.
+# ==============================================================================
+class TenantResourceDB(Base):
+    __tablename__ = "tenant_resources"
+    __table_args__ = (
+        UniqueConstraint("customer_id", "slug", name="uq_tenant_resource_customer_slug"),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
+    customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    base_node_name = Column(String(255), nullable=False, index=True)
+    category_id = Column(String(36), ForeignKey("categories.id", ondelete="SET NULL"), nullable=True, index=True)
+    slug = Column(String(128), nullable=False, index=True)
+    name = Column(String(255), nullable=False)
+    description = Column(Text, nullable=True)
+    # BASE_ONLY (extendable parent only; hidden from Agent/DAG pickers) | RUNNABLE (usable directly)
+    resource_mode = Column(String(32), default="BASE_ONLY", nullable=False, index=True)
+    # Tenant-owned locked system_properties (credentials, URLs, endpoints, allowed tables)
+    system_properties = Column(JSON, nullable=False, default=dict)
+    default_properties = Column(JSON, nullable=True, default=dict)
+    is_enabled = Column(Boolean, default=True, nullable=False, index=True)
+    created_by = Column(String(36), nullable=True, index=True)
+    created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
+    updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
+
+
+class TenantToolDB(Base):
+    __tablename__ = "tenant_tools"
+    __table_args__ = (
+        UniqueConstraint("customer_id", "slug", name="uq_tenant_tool_customer_slug"),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
+    customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    parent_resource_id = Column(String(36), ForeignKey("tenant_resources.id", ondelete="CASCADE"), nullable=False, index=True)
+    category_id = Column(String(36), ForeignKey("categories.id", ondelete="SET NULL"), nullable=True, index=True)
+    slug = Column(String(128), nullable=False, index=True)
+    name = Column(String(255), nullable=False)
+    description = Column(Text, nullable=True)
+    author_id = Column(String(36), nullable=True, index=True)
+    # PRIVATE (personal draft) | TENANT_SHARED (published to Tenant Catalog)
+    visibility = Column(String(32), default="TENANT_SHARED", nullable=False)
+    # DRAFT | PENDING_APPROVAL | PUBLISHED | DEPRECATED
+    lifecycle_status = Column(String(32), default="PUBLISHED", nullable=False, index=True)
+    active_version_number = Column(Integer, default=1, nullable=False)
+    # READ_ONLY | MUTATING
+    risk_level = Column(String(32), default="READ_ONLY", nullable=False)
+    # OPTIONAL (Designer decides HITL) | ADMIN_REQUIRED (Locked ON by Tenant Admin)
+    hitl_policy = Column(String(32), default="OPTIONAL", nullable=False)
+    default_sla_seconds = Column(Integer, nullable=True)
+    is_mcp_exposed = Column(Boolean, default=False, nullable=False, index=True)
+    is_enabled = Column(Boolean, default=True, nullable=False, index=True)
+    created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
+    updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
+
+
+class ToolVersionDB(Base):
+    __tablename__ = "tool_versions"
+    __table_args__ = (
+        UniqueConstraint("tool_id", "version_number", name="uq_tool_version_number"),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
+    tool_id = Column(String(36), ForeignKey("tenant_tools.id", ondelete="CASCADE"), nullable=False, index=True)
+    version_number = Column(Integer, nullable=False)
+    # Tier-2 locked functional config (parameterized query, fixed table/path/channel)
+    locked_functional_config = Column(JSON, nullable=False, default=dict)
+    # Auto-extracted template placeholders + directly exposed manifest input fields
+    exposed_input_schema = Column(JSON, nullable=False, default=dict)
+    # Snapshot of Base Node's sacrosanct manifest output_contract
+    output_schema = Column(JSON, nullable=True)
+    is_breaking_change = Column(Boolean, default=False, nullable=False)
+    changelog = Column(Text, nullable=True)
+    published_by = Column(String(36), nullable=True)
+    published_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
+
+
+class AgentToolBindingDB(Base):
+    """
+    EPIC-RESOURCE-001 (Phase B): Explicit binding between an Agent (`workflows.id`
+    where asset_type='agent' or an Agent node in a DAG) and its entitled Tools,
+    Runnable Resources, MCP Tools, or Workflows-as-Tools.
+    """
+    __tablename__ = "agent_tool_bindings"
+    __table_args__ = (
+        UniqueConstraint(
+            "workflow_id",
+            "agent_node_id",
+            "target_type",
+            "target_id",
+            name="uq_agent_tool_binding_target",
+        ),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
+    customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    workflow_id = Column(String(255), ForeignKey("workflows.id", ondelete="CASCADE"), nullable=False, index=True)
+    agent_node_id = Column(String(128), default="primary_agent", nullable=False, index=True)
+    # TENANT_TOOL | TENANT_RESOURCE (only if RUNNABLE) | WORKFLOW_AS_TOOL | MCP_TOOL
+    target_type = Column(String(32), default="TENANT_TOOL", nullable=False)
+    target_id = Column(String(255), nullable=False, index=True)
+    pinned_version_number = Column(Integer, nullable=True)
+    # EXACT_VERSION | LATEST_COMPATIBLE
+    pin_strategy = Column(String(32), default="EXACT_VERSION", nullable=False)
+    # Optional Designer-pinned inputs hidden from LLM (e.g. {"customer_id": "{{ session.customer_id }}"})
+    agent_locked_inputs = Column(JSON, nullable=True, default=dict)
+    # Designer HITL opt-in (effective HITL = tool.hitl_policy == 'ADMIN_REQUIRED' OR require_hitl)
+    require_hitl = Column(Boolean, default=False, nullable=False)
+    sla_seconds_override = Column(Integer, nullable=True)
+    usage_instructions_override = Column(Text, nullable=True)
+    is_enabled = Column(Boolean, default=True, nullable=False)
+    created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
+    updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
+
+
+class PendingActionDB(Base):
+    """
+    EPIC-RESOURCE-001 (Phase C): Unified HITL & Tool Publish Approval Queue.
+    Tracks SLA deadlines, fail-safe EXPIRED vs deliberate REJECTED statuses,
+    and MTTR analytics for the /studio/approvals Admin dashboard.
+    """
+    __tablename__ = "pending_actions"
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
+    customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    # RUNTIME_EXECUTION | TOOL_PUBLISH
+    action_type = Column(String(32), default="RUNTIME_EXECUTION", nullable=False, index=True)
+    # PENDING | APPROVED | REJECTED | EXPIRED
+    status = Column(String(32), default="PENDING", nullable=False, index=True)
+    workflow_id = Column(String(255), nullable=True, index=True)
+    workflow_name = Column(String(255), nullable=True)
+    run_id = Column(String(128), nullable=True, index=True)
+    agent_node_id = Column(String(128), nullable=True)
+    tool_id = Column(String(36), nullable=True, index=True)
+    tool_slug = Column(String(128), nullable=True)
+    tool_version_number = Column(Integer, nullable=True)
+    requested_by = Column(String(36), nullable=True, index=True)
+    assigned_approver_role = Column(String(64), default="tenant_admin", nullable=False)
+    summary = Column(Text, nullable=False)
+    proposed_payload = Column(JSON, nullable=False, default=dict)
+    sla_seconds = Column(Integer, default=1800, nullable=False)
+    sla_deadline_at = Column(String(100), nullable=False, index=True)
+    decided_by = Column(String(36), nullable=True)
+    decided_at = Column(String(100), nullable=True)
+    decision_comment = Column(Text, nullable=True)
+    modified_payload = Column(JSON, nullable=True)
+    mttr_seconds = Column(Integer, nullable=True)
+    created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), index=True)
 
 
 class WorkflowNodeDB(Base):
@@ -217,6 +391,7 @@ class WorkflowDB(Base):
     nodes_structure = Column(Text, nullable=True)
     definition = Column(JSON, nullable=True)
     created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
+    created_by = Column(String(36), nullable=True, index=True)
     updated_at = Column(String(100))
     is_enabled = Column(Boolean, default=True)
     is_runnable = Column(Boolean, default=True)

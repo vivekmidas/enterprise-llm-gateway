@@ -533,6 +533,14 @@ def create_node_execution_wrapper(
                 if customer_id is not None:
                     if not cust_node or not cust_node.is_enabled:
                         raise ValueError(f"Workflow execution halted: Node '{agent_name}' is disabled or not assigned to the customer.")
+                    # STORY-AGENT-002: Parent Base Node entitlement cascade + credential inheritance
+                    parent_base_name = getattr(agent, "parent_node_name", None) if getattr(agent, "is_configured_tool", False) else None
+                    if parent_base_name:
+                        parent_cn = db_cache_data["customer_nodes"].get(parent_base_name)
+                        if not parent_cn or not parent_cn.is_enabled:
+                            raise ValueError(
+                                f"Workflow execution halted: Parent Base Tool '{parent_base_name}' for tool '{agent_name}' is disabled or not assigned to the customer."
+                            )
 
                 # ==============================================================================
                 # PROPERTIES RESOLUTION ORDER: WORKFLOW_NODE_PROPERTIES > NODE_PROPERTIES > SYSTEM_LEVEL_PROPERTIES
@@ -548,19 +556,22 @@ def create_node_execution_wrapper(
                 sys_only_keys = set((getattr(agent, "system_properties", None) or {}).keys()) - set((getattr(agent, "user_properties", None) or {}).keys())
                 locked_sys_keys = sys_only_keys - tenant_editable_sys_keys
 
-                if cust_node and cust_node.properties and agent_name != "nlp_query_analyzer":
-                    cust_props = cust_node.properties
-                    if isinstance(cust_props, str):
-                        try:
-                            cust_props = json.loads(cust_props)
-                        except Exception:
-                            cust_props = {}
-                    if isinstance(cust_props, dict):
-                        safe_cust_props = {
-                            k: v for k, v in cust_props.items()
-                            if k not in locked_sys_keys and v != "••••••••"
-                        }
-                        effective_config.update(safe_cust_props)
+                parent_base_name = getattr(agent, "parent_node_name", None) if getattr(agent, "is_configured_tool", False) else None
+                parent_cn = db_cache_data["customer_nodes"].get(parent_base_name) if (parent_base_name and customer_id is not None) else None
+                for cn_source in (parent_cn, cust_node):
+                    if cn_source and cn_source.properties and agent_name != "nlp_query_analyzer":
+                        cust_props = cn_source.properties
+                        if isinstance(cust_props, str):
+                            try:
+                                cust_props = json.loads(cust_props)
+                            except Exception:
+                                cust_props = {}
+                        if isinstance(cust_props, dict):
+                            safe_cust_props = {
+                                k: v for k, v in cust_props.items()
+                                if k not in locked_sys_keys and v != "••••••••"
+                            }
+                            effective_config.update(safe_cust_props)
 
                 if wf_node_prop and wf_node_prop.properties:
                     wf_props = wf_node_prop.properties
@@ -993,12 +1004,21 @@ async def discover_and_compile_workflow(workflow_id: str, version: Optional[str]
                 logger.error("node_not_executable", agent_name=agent_name, workflow_id=workflow_id)
                 raise ValueError(f"Workflow compilation failed: Node '{agent_name}' is not registered or executable.")
 
-            # 2. Enabled check
+            # 2. Enabled check (with STORY-AGENT-002 parent Base Node cascade)
             if customer_id is not None:
                 cust_node = customer_nodes.get(agent_name)
                 if not cust_node or not cust_node.is_enabled:
                     logger.error("node_disabled_for_customer", agent_name=agent_name, tenant_id=customer_id, workflow_id=workflow_id)
                     raise ValueError(f"Workflow compilation failed: Node '{agent_name}' is disabled or not assigned to the customer.")
+                reg_agent = NodesRegistry.get_node(agent_name)
+                if reg_agent and getattr(reg_agent, "is_configured_tool", False) and getattr(reg_agent, "parent_node_name", None):
+                    p_name = str(reg_agent.parent_node_name)
+                    p_cn = customer_nodes.get(p_name)
+                    if not p_cn or not p_cn.is_enabled:
+                        logger.error("parent_base_node_disabled_for_customer", agent_name=agent_name, parent_node=p_name, tenant_id=customer_id, workflow_id=workflow_id)
+                        raise ValueError(
+                            f"Workflow compilation failed: Parent Base Tool '{p_name}' for tool '{agent_name}' is disabled or not assigned to the customer."
+                        )
 
     # Build Graph
     graph = build_workflow_graph(agent_config)

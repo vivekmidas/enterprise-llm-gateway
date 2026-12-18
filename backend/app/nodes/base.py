@@ -176,6 +176,11 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
     node_type: str = "NODE"        # TRIGGER, TOOL, CONNECTOR, or NODE (case-insensitive, stored uppercase)
     group: str = "Custom"          # UI grouping (matches frontend 'group')
     customer_id: Optional[Union[int, str]] = None # Scoped customer ID for custom tenant plugins
+    # STORY-AGENT-002: Single-Purpose Configured Tool runtime metadata
+    is_configured_tool: bool = False
+    parent_node_name: Optional[str] = None
+    tool_slug: Optional[str] = None
+    locked_inputs: Optional[Dict[str, Any]] = None
 
     # Contract and Envelope definitions
     input_contract: Dict[str, Any] = Field(default_factory=dict) # e.g. {"user_id": {"required": True}}
@@ -1769,6 +1774,14 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
                         if (fname not in resolved_data or resolved_data[fname] in (None, "")) and fdef.get("default") is not None and fdef.get("default") != "":
                             resolved_data[fname] = fdef.get("default")
 
+                # STORY-AGENT-002: Strip locked parameter keys from caller/LLM input prior
+                # to dynamic contract validation so strict dynamic contracts validate cleanly
+                # and callers cannot smuggle overrides for locked parameters.
+                if self.locked_inputs and isinstance(self.locked_inputs, dict) and isinstance(resolved_data, dict):
+                    resolved_data = {
+                        k: v for k, v in resolved_data.items() if k not in self.locked_inputs
+                    }
+
                 # Store resolved input directly as flat JSON (unless raw input was malformed JSON)
                 if not (raw_malformed_json and not (isinstance(mapping_config, dict) and mapping_config)):
                     inp.data = json.dumps(resolved_data, default=str) if not isinstance(resolved_data, str) else resolved_data
@@ -1795,11 +1808,23 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
                 output = NodeOutput(trace_id=inp.trace_id, data=inp.data, status="failure", error_message=template.format(exc=exc))
 
             # 3. Fill stateable input fields from context.state, then validate input
-            #    (contract first, then node-specific checks)
+            #    (contract first, then force-overlay STORY-AGENT-002 locked_inputs, then node-specific checks)
             if output is None:
                 output = self._apply_state_to_input(inp)
             if output is None:
-                output = await self.validate_input_contract(inp) or await self.validate_input(inp)
+                output = await self.validate_input_contract(inp)
+            if output is None and self.locked_inputs and isinstance(self.locked_inputs, dict):
+                parsed_payload: Dict[str, Any] = {}
+                if inp.data:
+                    try:
+                        loaded_payload = json.loads(inp.data) if isinstance(inp.data, str) else inp.data
+                        if isinstance(loaded_payload, dict):
+                            parsed_payload = loaded_payload
+                    except Exception:
+                        parsed_payload = {}
+                inp.data = json.dumps({**parsed_payload, **self.locked_inputs}, default=str)
+            if output is None:
+                output = await self.validate_input(inp)
 
             # 4. Execute + 5. Validate output
             if output is None:

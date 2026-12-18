@@ -139,6 +139,83 @@ def _check_mandatory_fields(value: Any, schema: Dict[str, Any], path: str) -> Li
     return errors
 
 
+def _expects_integer(schema: Dict[str, Any]) -> bool:
+    schema_type = schema.get("type")
+    if schema_type == "integer":
+        return True
+    if isinstance(schema_type, list):
+        return "integer" in schema_type and "string" not in schema_type
+    return False
+
+
+def _allows_string(schema: Dict[str, Any]) -> bool:
+    if not isinstance(schema, dict):
+        return True
+    schema_type = schema.get("type")
+    if schema_type is None or schema_type == "string":
+        return True
+    if isinstance(schema_type, list):
+        return "string" in schema_type
+    return False
+
+
+def _coerce_contract_values(value: Any, schema: Dict[str, Any]) -> tuple[Any, bool]:
+    """Normalize form-sent values against the schema:
+    - Treat empty/whitespace strings on optional non-string fields as None.
+    - Coerce string values to int wherever the schema expects an integer.
+    """
+    if not isinstance(schema, dict) or not schema or value is None:
+        return value, False
+
+    if _expects_integer(schema):
+        if isinstance(value, str):
+            try:
+                return int(value.strip()), True
+            except ValueError:
+                return value, False
+        return value, False
+
+    if schema.get("type") == "object" and isinstance(value, dict):
+        properties = schema.get("properties")
+        if not isinstance(properties, dict):
+            return value, False
+        required = set(schema.get("required", []))
+        changed = False
+        for field, field_schema in properties.items():
+            if field not in value or value[field] is None:
+                continue
+            field_val = value[field]
+            if (
+                field not in required
+                and isinstance(field_val, str)
+                and field_val.strip() == ""
+                and not _allows_string(field_schema)
+            ):
+                value[field] = None
+                changed = True
+                continue
+            new_val, field_changed = _coerce_contract_values(field_val, field_schema)
+            if field_changed:
+                value[field] = new_val
+                changed = True
+        return value, changed
+
+    if schema.get("type") == "array" and isinstance(value, list):
+        item_schema = schema.get("items")
+        if not isinstance(item_schema, dict):
+            return value, False
+        changed = False
+        for index, item in enumerate(value):
+            if item is not None:
+                new_val, item_changed = _coerce_contract_values(item, item_schema)
+                if item_changed:
+                    value[index] = new_val
+                    changed = True
+        return value, changed
+
+    return value, False
+
+
 # @debug_log
 def validate_contract(
     contract: Dict[str, Any],
@@ -162,6 +239,7 @@ def validate_contract(
         if errors:
             return errors
 
+        wrapped_target_key = None
         # Validate direct flat JSON input against schema (no "data" envelope wrapping/unwrapping)
         if schema.get("type") == "object" and body is not None and not isinstance(body, dict):
             properties = schema.get("properties", {})
@@ -173,6 +251,15 @@ def validate_contract(
                 target_key = list(properties.keys())[0]
             if target_key and target_key in properties:
                 body = {target_key: body}
+                wrapped_target_key = target_key
+
+        body, coerced = _coerce_contract_values(body, schema)
+        if coerced:
+            persisted = body[wrapped_target_key] if wrapped_target_key is not None else body
+            if isinstance(persisted, (dict, list, int, float, bool)):
+                data.data = json.dumps(persisted, default=str)
+            else:
+                data.data = str(persisted)
 
         if schema.get("type") == "object" and isinstance(body, dict):
             errors = []
@@ -218,6 +305,7 @@ def validate_contract(
         }
 
         body = resolve_jinja_templates_in_data(body, render_context)
+        body, _ = _coerce_contract_values(body, schema)
 
         # Persist resolved output payload directly as JSON (no "data" wrapper envelope)
         if isinstance(data, NodeOutput):

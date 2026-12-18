@@ -312,6 +312,20 @@ MODULES_REGISTRY = [
                 "api_path": "/api/studio, /api/studio/**",
                 "http_methods": ["GET", "POST", "PUT", "PATCH", "DELETE"],
             },
+            {
+                "action": "tools",
+                "label": "Create & Manage Configured Tools",
+                "description": "Create, edit, clone, test, and delete single-purpose Configured Tools and Tier-2 Tools in Studio",
+                "api_path": "/api/studio/tools/configured, /api/studio/tools/configured/*, /api/studio/tools/configured/*/clone, /api/studio/resources, /api/studio/resources/*, /api/studio/v2/tools, /api/studio/v2/tools/*, /api/studio/v2/tools/*/resolve, /api/studio/agents, /api/studio/agents/*, /api/studio/agents/*/test, /api/studio/approvals, /api/studio/approvals/*",
+                "http_methods": ["GET", "POST", "PUT", "DELETE"],
+            },
+            {
+                "action": "mcp_call",
+                "label": "Invoke MCP Registry Tools",
+                "description": "Discover and execute tenant-authorized MCP-exposed tools over JSON-RPC 2.0",
+                "api_path": "/api/mcp, /api/mcp/**",
+                "http_methods": ["GET", "POST"],
+            },
         ],
     },
     {
@@ -502,6 +516,8 @@ ROLE_PRESETS = [
             "studio:hub:view",
             "studio:hub:execute",
             "studio:hub:manage",
+            "studio:hub:tools",
+            "studio:hub:mcp_call",
             "admin:nodes:view",
             "admin:nodes:execute",
             # Disabled: `admin:nodes:clone` removed (EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001)
@@ -547,6 +563,8 @@ ROLE_PRESETS = [
             "workflows:builder:manage",
             "studio:hub:view",
             "studio:hub:execute",
+            "studio:hub:tools",
+            "studio:hub:mcp_call",
             "admin:nodes:view",
             "admin:nodes:execute",
             # Disabled: Workflow Designer cannot mutate admin node configs (EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001)
@@ -572,6 +590,7 @@ ROLE_PRESETS = [
             "workflows:builder:execute",
             "admin:workflows:execute",
             "workflows:builder:view",
+            "studio:hub:mcp_call",
         ],
     },
 ]
@@ -1198,6 +1217,45 @@ def _refresh_nodes_table(sync_conn):
     columns = {column["name"] for column in inspector.get_columns("nodes")}
     if "customer_id" not in columns:
         sync_conn.exec_driver_sql("ALTER TABLE nodes ADD COLUMN customer_id VARCHAR(36)")
+    # STORY-AGENT-002: Single-Purpose Configured Tools metadata & MCP exposure columns
+    if "is_configured_tool" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE nodes ADD COLUMN is_configured_tool BOOLEAN NOT NULL DEFAULT 0")
+    if "parent_node_name" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE nodes ADD COLUMN parent_node_name VARCHAR(255)")
+    if "tool_slug" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE nodes ADD COLUMN tool_slug VARCHAR(255)")
+    if "locked_inputs" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE nodes ADD COLUMN locked_inputs JSON")
+    if "is_mcp_exposed" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE nodes ADD COLUMN is_mcp_exposed BOOLEAN NOT NULL DEFAULT 0")
+    if "created_by" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE nodes ADD COLUMN created_by VARCHAR(36)")
+    if "created_at" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE nodes ADD COLUMN created_at VARCHAR(100)")
+    if "updated_at" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE nodes ADD COLUMN updated_at VARCHAR(100)")
+    # STORY-NODE-VISIBILITY-001: Global end-user visibility & deletion protection
+    if "available_for_end_user" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE nodes ADD COLUMN available_for_end_user BOOLEAN NOT NULL DEFAULT 1")
+        sync_conn.exec_driver_sql("UPDATE nodes SET available_for_end_user = 0 WHERE name = 'base_node'")
+    if "is_protected" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE nodes ADD COLUMN is_protected BOOLEAN NOT NULL DEFAULT 0")
+        sync_conn.exec_driver_sql("UPDATE nodes SET is_protected = 1 WHERE name = 'base_node'")
+    # EPIC-RESOURCE-001: Manifest-synced safety caps & tenant config flag
+    if "platform_safety_caps" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE nodes ADD COLUMN platform_safety_caps JSON")
+    if "requires_tenant_config" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE nodes ADD COLUMN requires_tenant_config BOOLEAN NOT NULL DEFAULT 1")
+
+
+def _refresh_categories_table(sync_conn):
+    """EPIC-RESOURCE-001: Add optional customer_id to categories for tenant functional categories."""
+    inspector = inspect(sync_conn)
+    if not inspector.has_table("categories"):
+        return
+    columns = {column["name"] for column in inspector.get_columns("categories")}
+    if "customer_id" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE categories ADD COLUMN customer_id VARCHAR(36)")
 
 
 def _refresh_workflows_table(sync_conn):
@@ -1456,6 +1514,7 @@ async def run_schema_migrations(target_engine: Optional[AsyncEngine] = None) -> 
         await conn.run_sync(_refresh_role_permissions_table)
         await conn.run_sync(_refresh_route_permissions_table)
         await conn.run_sync(_refresh_users_table)
+        await conn.run_sync(_refresh_categories_table)
         await conn.run_sync(_refresh_nodes_table)
         await conn.run_sync(_refresh_workflows_table)
         await conn.run_sync(_refresh_knowledge_documents_table)
@@ -2108,6 +2167,112 @@ async def seed_default_customer_and_admin(
 # Reference: EPIC-DB-MIGRATION-001 / CHANGE-1
 # ==============================================================================
 
+CANONICAL_CATEGORIES_SEED = [
+    {"id": "book", "group": "book", "label": "Knowledge & RAG", "icon": "book-open", "color": "#8b5cf6", "description": "Knowledge retrieval, vector ingestion, and RAG nodes"},
+    {"id": "brain", "group": "brain", "label": "NLP & Analysis", "icon": "brain", "color": "#6366f1", "description": "NLP analysis, text transformation, and chunking"},
+    {"id": "cloud", "group": "cloud", "label": "External APIs & Cloud", "icon": "cloud", "color": "#0ea5e9", "description": "External REST APIs, webhooks, and cloud connectors"},
+    {"id": "data", "group": "data", "label": "Data & Databases", "icon": "database", "color": "#06b6d4", "description": "SQL databases, vector stores, and structured data queries"},
+    {"id": "fence", "group": "fence", "label": "Safety Guardrails", "icon": "shield", "color": "#ef4444", "description": "PII, profanity, output, and custom policy guardrails"},
+    {"id": "key", "group": "key", "label": "Triggers & Auth", "icon": "key", "color": "#f59e0b", "description": "Email triggers, authentication, and event listeners"},
+    {"id": "text", "group": "text", "label": "Text Chat", "icon": "message-square", "color": "#10b981", "description": "Text messaging and conversational processing"},
+    {"id": "tools", "group": "tools", "label": "Tools & Integrations", "icon": "wrench", "color": "#10b981", "description": "Single-purpose configured tools and enterprise integrations"},
+    {"id": "voice", "group": "voice", "label": "LLM & Chat Models", "icon": "bot", "color": "#a855f7", "description": "Approved LLM reasoning and generation models"},
+]
+
+
+async def seed_categories_and_backfill_nodes(db: AsyncSession, force: bool = False) -> None:
+    """
+    STORY-AGENT-002: Ensures every canonical CategoryDB entry exists with non-null
+    label/icon/color/group, and backfills any NodeDB row whose `category` does not
+    resolve to a valid `CategoryDB.id`.
+    """
+    from app.models.db_models import CategoryDB, NodeDB
+
+    existing_cats_res = await db.execute(select(CategoryDB))
+    existing_by_id = {str(c.id): c for c in existing_cats_res.scalars().all()}
+    existing_groups = {str(c.group).lower() for c in existing_by_id.values() if c.group}
+
+    for item in CANONICAL_CATEGORIES_SEED:
+        cid = item["id"]
+        cat = existing_by_id.get(cid)
+        if not cat:
+            grp_val = item["group"] if item["group"].lower() not in existing_groups else None
+            cat = CategoryDB(
+                id=cid,
+                group=grp_val,
+                label=item["label"],
+                icon=item["icon"],
+                color=item["color"],
+                description=item["description"],
+            )
+            db.add(cat)
+            existing_by_id[cid] = cat
+            if grp_val:
+                existing_groups.add(grp_val.lower())
+        else:
+            if force or not cat.label:
+                cat.label = item["label"]
+            if force or not cat.icon:
+                cat.icon = item["icon"]
+            if force or not cat.color:
+                cat.color = item["color"]
+            if (force or not cat.group) and item["group"].lower() not in existing_groups:
+                cat.group = item["group"]
+                existing_groups.add(item["group"].lower())
+            if force or not cat.description:
+                cat.description = item["description"]
+
+    await db.flush()
+    valid_cat_ids = set(existing_by_id.keys())
+
+    # Backfill any NodeDB row whose category is missing or orphaned from CategoryDB
+    legacy_map = {
+        "2": "fence",
+        "guardrails": "fence",
+        "safety guardrails": "fence",
+        "3": "cloud",
+        "test": "cloud",
+        "external": "cloud",
+        "external systems": "cloud",
+        "4": "brain",
+        "transform": "brain",
+        "nlp": "brain",
+        "5": "data",
+        "database": "data",
+        "databases": "data",
+        "6": "key",
+        "trigger": "key",
+        "triggers": "key",
+    }
+    node_rows = (await db.execute(select(NodeDB))).scalars().all()
+    for node_obj in node_rows:
+        raw_cat = str(node_obj.category or "").strip()
+        if raw_cat in valid_cat_ids:
+            continue
+        lower_cat = raw_cat.lower()
+        if lower_cat in valid_cat_ids:
+            node_obj.category = lower_cat
+        elif lower_cat in legacy_map and legacy_map[lower_cat] in valid_cat_ids:
+            node_obj.category = legacy_map[lower_cat]
+        else:
+            hint = f"{node_obj.name or ''} {node_obj.group or ''} {node_obj.node_type or ''}".lower()
+            if "nlp" in hint or "chunk" in hint or "sentiment" in hint or "transform" in hint:
+                node_obj.category = "brain"
+            elif "guard" in hint:
+                node_obj.category = "fence"
+            elif "rag" in hint or "knowledge" in hint:
+                node_obj.category = "book"
+            elif "db" in hint or "sql" in hint or "vector" in hint:
+                node_obj.category = "data"
+            elif "trigger" in hint or "webhook" in hint:
+                node_obj.category = "cloud" if "api" in hint or "webhook" in hint else "key"
+            elif "llm" in hint or "openai" in hint or "gemini" in hint or "ollama" in hint:
+                node_obj.category = "voice"
+            else:
+                node_obj.category = "tools"
+    await db.commit()
+
+
 async def run_migrations(
     session: Optional[AsyncSession] = None,
     target_engine: Optional[AsyncEngine] = None,
@@ -2118,8 +2283,9 @@ async def run_migrations(
     1. Schema migrations (`run_schema_migrations`)
     2. Canonical RBAC seeding (`seed_rbac`)
     3. Default Customer & Default Users seeding (`seed_default_customer_and_admin`)
-    4. Standard LLM Provider Presets seeding (`seed_provider_presets`)
-    5. System Domain Schemas & EKP Domains seeding (`seed_all_domains`)
+    4. Canonical CategoryDB & NodeDB category attachment (`seed_categories_and_backfill_nodes`)
+    5. Standard LLM Provider Presets seeding (`seed_provider_presets`)
+    6. System Domain Schemas & EKP Domains seeding (`seed_all_domains`)
     """
     from app.core.database import AsyncSessionLocal
 
@@ -2133,6 +2299,7 @@ async def run_migrations(
 
     try:
         admin_user_id = await seed_default_customer_and_admin(session=session, force=force)
+        await seed_categories_and_backfill_nodes(db=session, force=force)
         await seed_provider_presets(db=session, force=force)
         await seed_all_domains(session=session, admin_user_id=admin_user_id, force=force)
         logger.info("unified_database_migrations_and_seeds_completed", force=force)

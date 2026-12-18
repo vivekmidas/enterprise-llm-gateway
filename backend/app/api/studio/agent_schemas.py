@@ -1,0 +1,146 @@
+"""
+Pydantic v2 DTO schemas for Dedicated No-Graph Agent Builder & Tool Bindings
+(EPIC-RESOURCE-001 Phase B / STORY-AGENT-003).
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+BindingTargetType = Literal["TENANT_TOOL", "TENANT_RESOURCE", "WORKFLOW_AS_TOOL", "MCP_TOOL"]
+PinStrategy = Literal["EXACT_VERSION", "LATEST_COMPATIBLE"]
+ReasoningStrategy = Literal["function_calling", "react"]
+
+
+class AgentToolBindingInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_type: BindingTargetType = "TENANT_TOOL"
+    target_id: str = Field(..., min_length=1, max_length=255)
+    pinned_version_number: Optional[int] = Field(default=None, ge=1)
+    pin_strategy: PinStrategy = "EXACT_VERSION"
+    agent_locked_inputs: Dict[str, Any] = Field(default_factory=dict)
+    require_hitl: bool = False
+    sla_seconds_override: Optional[int] = Field(default=None, ge=1, le=604800)
+    usage_instructions_override: Optional[str] = Field(default=None, max_length=1000)
+    is_enabled: bool = True
+
+
+class CreateAgentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=255)
+    description: Optional[str] = Field(default=None, max_length=2000)
+    category: Optional[str] = Field(default=None, max_length=255)
+    tags: List[str] = Field(default_factory=list)
+    model_profile_id: Optional[str] = Field(default=None, max_length=100)
+    instructions: str = Field(default="", max_length=16000)
+    reasoning_strategy: ReasoningStrategy = "function_calling"
+    max_iterations: int = Field(default=5, ge=1, le=20)
+    memory_enabled: bool = False
+    memory_window_turns: int = Field(default=10, ge=1, le=50)
+    tool_bindings: List[AgentToolBindingInput] = Field(default_factory=list)
+    customer_id: Optional[str] = Field(default=None, max_length=36)
+
+
+class UpdateAgentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    description: Optional[str] = Field(default=None, max_length=2000)
+    category: Optional[str] = Field(default=None, max_length=255)
+    tags: Optional[List[str]] = Field(default=None)
+    is_enabled: Optional[bool] = Field(default=None)
+    model_profile_id: Optional[str] = Field(default=None, max_length=100)
+    instructions: Optional[str] = Field(default=None, max_length=16000)
+    reasoning_strategy: Optional[ReasoningStrategy] = Field(default=None)
+    max_iterations: Optional[int] = Field(default=None, ge=1, le=20)
+    memory_enabled: Optional[bool] = Field(default=None)
+    memory_window_turns: Optional[int] = Field(default=None, ge=1, le=50)
+    tool_bindings: Optional[List[AgentToolBindingInput]] = Field(default=None)
+
+
+class AgentToolBindingDetail(BaseModel):
+    id: str
+    target_type: BindingTargetType
+    target_id: str
+    target_name: str
+    target_slug: str
+    target_description: Optional[str] = None
+    category_label: Optional[str] = None
+    author_name: Optional[str] = None
+    pinned_version_number: Optional[int] = None
+    latest_version_number: Optional[int] = None
+    has_newer_version: bool = False
+    pin_strategy: PinStrategy = "EXACT_VERSION"
+    risk_level: str = "READ_ONLY"
+    tool_hitl_policy: str = "OPTIONAL"
+    require_hitl: bool = False
+    effective_hitl_required: bool = False
+    sla_seconds_override: Optional[int] = None
+    effective_sla_seconds: Optional[int] = None
+    agent_locked_inputs: Dict[str, Any] = Field(default_factory=dict)
+    exposed_param_names: List[str] = Field(default_factory=list)
+    llm_visible_param_names: List[str] = Field(default_factory=list)
+    usage_instructions_override: Optional[str] = None
+    is_enabled: bool = True
+    is_available: bool = True
+
+
+class AgentConfigResponse(BaseModel):
+    id: str
+    customer_id: str
+    name: str
+    description: Optional[str] = None
+    category: Optional[str] = None
+    tags: List[str] = Field(default_factory=list)
+    version: int = 1
+    is_enabled: bool = True
+    model_profile_id: Optional[str] = None
+    instructions: str = ""
+    reasoning_strategy: ReasoningStrategy = "function_calling"
+    max_iterations: int = 5
+    memory_enabled: bool = False
+    memory_window_turns: int = 10
+    tool_bindings: List[AgentToolBindingDetail] = Field(default_factory=list)
+    llm_tool_specs: List[Dict[str, Any]] = Field(default_factory=list)
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class AgentTestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    message: str = Field(..., min_length=1, max_length=8000)
+    session_id: Optional[str] = Field(default=None, max_length=128)
+    session_context: Dict[str, Any] = Field(default_factory=dict)
+    context: Dict[str, Any] = Field(default_factory=dict)
+
+
+class AgentReasoningStep(BaseModel):
+    iteration: int
+    thought: str
+    tool_slug: Optional[str] = None
+    tool_name: Optional[str] = None
+    proposed_inputs: Dict[str, Any] = Field(default_factory=dict)
+    status: Literal["COMPLETED", "PAUSED_HITL", "SKIPPED", "ERROR"] = "COMPLETED"
+    sla_seconds: Optional[int] = None
+    observation: str = ""
+    output: Any = None
+    pending_action_id: Optional[str] = None
+
+
+class AgentTestResponse(BaseModel):
+    agent_id: str
+    session_id: str
+    status: Literal["COMPLETED", "PAUSED_HITL", "ERROR"] = "COMPLETED"
+    steps: List[AgentReasoningStep] = Field(default_factory=list)
+    final_answer: str
+    active_tool_count: int = 0
+    tools_used: List[str] = Field(default_factory=list)
+    pending_action_id: Optional[str] = None
+    pending_action_short_code: Optional[str] = None
+    llm_mode: Literal["llm", "deterministic_fallback"] = "deterministic_fallback"

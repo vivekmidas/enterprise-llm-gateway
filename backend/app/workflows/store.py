@@ -169,7 +169,7 @@ def _build_workflow_definition_from_db(db_workflow: WorkflowDB) -> WorkflowDefin
         "is_runnable": getattr(db_workflow, "is_runnable", True),
         "asset_type": getattr(db_workflow, "asset_type", None) or "workflow",
         "tags": getattr(db_workflow, "tags", None) or [],
-        "user_id": db_workflow.user_id,
+        "user_id": db_workflow.user_id or db_workflow.created_by,
         "customer_id": db_workflow.customer_id,
         "updated_at": db_workflow.updated_at,
         "nodes_structure": nodes,
@@ -190,10 +190,23 @@ async def get_workflow_node_properties(workflow_id: str, agent_node_id: str) -> 
         db_workflow = result.scalar_one_or_none()
         customer_id = db_workflow.customer_id if db_workflow else None
         
-        # Load tenant overrides
+        system_node_properties = await _get_workflow_node_details(session, workflow_node.agent_name)
+
+        # Load tenant overrides (inheriting parent Base Node tenant credentials for Configured Tools)
         tenant_overrides = {}
         if customer_id is not None and workflow_node.agent_name:
             from app.models.db_models import CustomerNodeDB
+            parent_base_name = getattr(system_node_properties, "parent_node_name", None) if (system_node_properties and getattr(system_node_properties, "is_configured_tool", False)) else None
+            if parent_base_name:
+                p_res = await session.execute(
+                    select(CustomerNodeDB).where(
+                        CustomerNodeDB.customer_id == customer_id,
+                        CustomerNodeDB.node_name == parent_base_name,
+                    )
+                )
+                p_cn = p_res.scalar_one_or_none()
+                if p_cn and p_cn.properties:
+                    tenant_overrides.update(p_cn.properties)
             cust_res = await session.execute(
                 select(CustomerNodeDB).where(
                     CustomerNodeDB.customer_id == customer_id,
@@ -202,10 +215,9 @@ async def get_workflow_node_properties(workflow_id: str, agent_node_id: str) -> 
             )
             cust_node = cust_res.scalar_one_or_none()
             if cust_node and cust_node.properties:
-                tenant_overrides = cust_node.properties
+                tenant_overrides.update(cust_node.properties)
 
         workflow_overrides = await _load_workflow_node_properties(session, workflow_id, agent_node_id)
-        system_node_properties = await _get_workflow_node_details(session, workflow_node.agent_name)
         
         global_system_defaults = property_entries_to_dict(system_node_properties.system_properties) if system_node_properties else {}
         global_user_defaults = property_entries_to_dict(system_node_properties.user_properties) if system_node_properties else {}
@@ -462,6 +474,17 @@ async def _hydrate_workflow_definition(
         # all NLP node configurations live in workflow_node_properties.
         if customer_id is not None and agent_name:
             from app.models.db_models import CustomerNodeDB
+            parent_base_name = getattr(catalog_node, "parent_node_name", None) if (catalog_node and getattr(catalog_node, "is_configured_tool", False)) else None
+            if parent_base_name:
+                p_res = await session.execute(
+                    select(CustomerNodeDB).where(
+                        CustomerNodeDB.customer_id == customer_id,
+                        CustomerNodeDB.node_name == parent_base_name,
+                    )
+                )
+                p_cn = p_res.scalars().first()
+                if p_cn and p_cn.properties:
+                    tenant_overrides.update(p_cn.properties)
             result = await session.execute(
                 select(CustomerNodeDB).where(
                     CustomerNodeDB.customer_id == customer_id,
@@ -470,7 +493,7 @@ async def _hydrate_workflow_definition(
             )
             cust_node = result.scalars().first()
             if cust_node and cust_node.properties and agent_name != "nlp_query_analyzer":
-                tenant_overrides = cust_node.properties
+                tenant_overrides.update(cust_node.properties)
 
         # EPIC-PROPS-CONTRACT-001 / STORY-PROPS-001:
         # System properties provide baseline defaults; tenant_admin overrides in CustomerNodeDB.properties

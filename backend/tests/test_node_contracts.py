@@ -572,3 +572,138 @@ def test_validate_output_contract_wraps_array_and_relaxes_items():
     )
     errors = validate_output_contract(output_contract, out_mutation, node_name="generic_mysql_query_executor")
     assert errors == []
+
+
+def test_validate_input_contract_coerces_string_to_integer():
+    from app.nodes.contracts import validate_input_contract
+
+    contract = {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "limit", "field_type": "integer", "required": True, "minimum": 1, "maximum": 100},
+            {"field_name": "offset", "field_type": "integer", "required": False},
+            {"field_name": "pagination.page", "field_type": "integer", "required": False},
+            {"field_name": "ids", "field_type": "array", "required": False, "items": {"field_type": "integer"}},
+        ],
+    }
+
+    inp = make_input({"limit": " 25 ", "offset": "0", "pagination": {"page": "3"}, "ids": ["1", "2", 3]})
+    errors = validate_input_contract(contract, inp)
+    assert errors == []
+    parsed = json.loads(inp.data)
+    assert parsed["limit"] == 25 and type(parsed["limit"]) is int
+    assert parsed["offset"] == 0 and type(parsed["offset"]) is int
+    assert parsed["pagination"]["page"] == 3 and type(parsed["pagination"]["page"]) is int
+    assert parsed["ids"] == [1, 2, 3] and all(type(x) is int for x in parsed["ids"])
+
+
+def test_validate_input_contract_rejects_non_integer_strings_and_enforces_bounds():
+    from app.nodes.contracts import validate_input_contract
+
+    contract = {
+        "type": "object",
+        "required": ["limit"],
+        "properties": {
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+        },
+    }
+
+    for bad_value in ("abc", "10.5", ""):
+        inp = make_input({"limit": bad_value})
+        errors = validate_input_contract(contract, inp)
+        assert errors == ["$.limit expected integer, got str"]
+        assert json.loads(inp.data)["limit"] == bad_value
+
+    inp_oob = make_input({"limit": "0"})
+    errors_oob = validate_input_contract(contract, inp_oob)
+    assert errors_oob == ["$.limit must be greater than or equal to 1"]
+
+
+def test_validate_output_contract_coerces_string_to_integer_and_rejects_invalid():
+    from app.nodes.contracts import validate_output_contract
+
+    contract = {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "limit", "field_type": "integer", "required": True},
+            {"field_name": "rowcount", "field_type": "integer", "required": False},
+        ],
+    }
+
+    out = NodeOutput(trace_id="trace-int-out", data=json.dumps({"limit": "50", "rowcount": "12"}))
+    errors = validate_output_contract(contract, out)
+    assert errors == []
+    parsed = json.loads(out.data)
+    assert parsed["limit"] == 50 and type(parsed["limit"]) is int
+    assert parsed["rowcount"] == 12 and type(parsed["rowcount"]) is int
+
+    out_dict = {"limit": "15"}
+    assert validate_output_contract(contract, out_dict) == []
+    assert out_dict["limit"] == 15 and type(out_dict["limit"]) is int
+
+    out_bad = NodeOutput(trace_id="trace-int-bad", data=json.dumps({"limit": "twelve"}))
+    errors_bad = validate_output_contract(contract, out_bad)
+    assert errors_bad == ["$.limit expected integer, got str"]
+
+
+def test_base_node_receives_coerced_integer_in_execute():
+    node = ContractTestNode(
+        input_contract={
+            "version": "1.0",
+            "rules": [{"field_name": "limit", "field_type": "integer", "required": True}],
+        },
+        output_contract={
+            "version": "1.0",
+            "rules": [{"field_name": "limit", "field_type": "integer", "required": True}],
+        },
+    )
+
+    output = asyncio.run(node.run(make_input({"limit": "10"})))
+    assert output.status == "success"
+    parsed = json.loads(output.data)
+    assert parsed["limit"] == 10 and type(parsed["limit"]) is int
+
+
+def test_optional_non_string_fields_treat_empty_string_as_absent():
+    from app.nodes.contracts import validate_input_contract, validate_output_contract
+
+    contract = {
+        "version": "2.0",
+        "rules": [
+            {"field_name": "query_type", "field_type": "string", "required": True},
+            {"field_name": "values", "field_type": "object", "required": False},
+            {"field_name": "columns", "field_type": "array", "required": False},
+            {"field_name": "limit", "field_type": "integer", "required": False},
+            {"field_name": "condition", "field_type": "string", "required": False},
+        ],
+    }
+
+    inp = make_input(
+        {"query_type": "select", "values": "", "columns": "  ", "limit": "", "condition": ""}
+    )
+    assert validate_input_contract(contract, inp) == []
+    parsed = json.loads(inp.data)
+    assert parsed["values"] is None
+    assert parsed["columns"] is None
+    assert parsed["limit"] is None
+    assert parsed["condition"] == ""
+
+    # Non-empty invalid string on optional object still fails
+    inp_bad = make_input({"query_type": "select", "values": "not-an-object"})
+    assert validate_input_contract(contract, inp_bad) == ["$.values expected object, got str"]
+
+    # Empty string on REQUIRED object still fails
+    required_contract = {
+        "version": "2.0",
+        "rules": [{"field_name": "values", "field_type": "object", "required": True}],
+    }
+    assert validate_input_contract(required_contract, make_input({"values": ""})) == [
+        "$.values expected object, got str"
+    ]
+
+    # Output contract also treats empty string on optional non-string fields as None
+    out = NodeOutput(trace_id="trace-empty-opt", data=json.dumps({"query_type": "select", "values": "", "limit": ""}))
+    assert validate_output_contract(contract, out) == []
+    assert json.loads(out.data) == {"query_type": "select", "values": None, "limit": None}
+
+

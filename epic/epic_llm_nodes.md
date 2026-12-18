@@ -1,7 +1,11 @@
-# Epic: Standardized LLM Nodes — Prompt Governance, Profile Binding & Compulsory Context (`EPIC-LLM-001`)
+# [DEPRECATED] Epic: Standardized LLM Nodes — Prompt Governance, Profile Binding & Compulsory Context (`EPIC-LLM-001`)
+
+> [!CAUTION]
+> **Status: DEPRECATED — Superseded by [`EPIC-RESOURCE-001`](./epic_unified_resource_tool_hitl_model.md)**  
+> The v2 governance model locking `system_prompt` and `user_prompt` exclusively to System Admin `nodes.system_properties` is superseded: `nodes` (`NodeDB`) now stores Base Node blueprints only with **zero System Admin properties**, and Tenant Admins own all tenant `system_properties` via `tenant_resources` and `tenant_tools`. The standardized LLM execution contract (compulsory `context` input mapping and unified `output_contract`) is carried forward in `EPIC-RESOURCE-001` Section 4.5. Retained for historical reference only.
 
 **Epic ID:** `EPIC-LLM-001`
-**Status:** Implemented & Verified
+**Status:** Deprecated — Superseded by `EPIC-RESOURCE-001`
 **Target Nodes:** `BaseLLMNode`, `ollama_node`, `openai_node`, `gemini_node` (`backend/app/nodes/built_in/llm/`)
 **Related Epics:** `PRD-EXEC-001` (`FE-9` Per-Node Isolated I/O), `EPIC-NODE-SOT-001` (`STORY-MANIFEST-LOCK-001`), `EPIC-PROPS-CONTRACT-001` (Input/Output Contracts & Mapping)
 

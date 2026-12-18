@@ -622,9 +622,134 @@ async def run_workflow_execution(
             extra=extra,
         )
 
+    # 5. Dedicated No-Graph Agent execution path (EPIC-RESOURCE-001)
+    # Standalone agents store `agent_config` in WorkflowDB.definition without ReactFlow nodes.
+    is_standalone_agent = (
+        workflow_dict.get("asset_type") == "agent"
+        and not (workflow_dict.get("nodes_structure") or [])
+        and (
+            workflow_dict.get("mode") == "standalone_agent"
+            or isinstance(workflow_dict.get("agent_config"), dict)
+        )
+    )
+    if is_standalone_agent:
+        async def _run_standalone_agent() -> WorkflowExecutionResponse:
+            from app.api.studio.agent_schemas import AgentTestRequest
+            from app.api.studio.agents_service import invoke_agent
+            from app.core.database import AsyncSessionLocal
+
+            start_ts = time.time()
+            if isinstance(input_data, dict):
+                raw_msg = (
+                    input_data.get("message")
+                    or input_data.get("query")
+                    or input_data.get("prompt")
+                    or input_data.get("input")
+                )
+                base_ctx: Dict[str, Any] = (
+                    dict(input_data["context"])
+                    if isinstance(input_data.get("context"), dict)
+                    else {}
+                )
+                # Preserve arbitrary top-level JSON keys (e.g. {"user_id": "1"}) in context
+                reserved_keys = {"message", "query", "prompt", "input", "context", "session_context", "session_id"}
+                for k, v in input_data.items():
+                    if k not in reserved_keys and k not in base_ctx:
+                        base_ctx[k] = v
+                session_ctx = (
+                    dict(input_data["session_context"])
+                    if isinstance(input_data.get("session_context"), dict)
+                    else {}
+                )
+                session_id = str(input_data["session_id"]) if input_data.get("session_id") else None
+                msg_str = str(raw_msg).strip() if raw_msg not in (None, "") else (
+                    json.dumps(input_data, default=str) if input_data else "Run agent"
+                )
+            else:
+                msg_str = str(input_data).strip() if input_data not in (None, "") else "Run agent"
+                base_ctx = {}
+                session_ctx = {}
+                session_id = None
+
+            agent_req = AgentTestRequest(
+                message=msg_str,
+                context=base_ctx,
+                session_context=session_ctx,
+                session_id=session_id,
+            )
+            async with AsyncSessionLocal() as db:
+                agent_res = await invoke_agent(
+                    db=db,
+                    current_user=current_user,
+                    agent_id=workflow_id,
+                    payload=agent_req,
+                    requested_customer_id=str(workflow_customer_id) if workflow_customer_id is not None else None,
+                )
+
+            timing = build_timing_metadata(start_ts)
+            trace_status = "completed"
+            trace_steps = [
+                {
+                    "node_id": f"step_{s.iteration}",
+                    "agent_name": s.tool_slug or "agent_reasoning",
+                    "label": s.tool_name or s.tool_slug or "Agent Step",
+                    "status": "completed" if s.status in ("COMPLETED", "PAUSED_HITL") else "failure",
+                    "input": s.proposed_inputs,
+                    "output": s.output if s.output is not None else s.observation,
+                    "metadata": {"thought": s.thought, "step_status": s.status},
+                }
+                for s in (agent_res.steps or [])
+            ]
+            trace_record = {
+                "trace_id": resolved_trace_id,
+                "workflow_id": workflow_id,
+                "workflow_name": workflow_name,
+                "customer_id": workflow_customer_id,
+                "user_id": user_data["user_id"],
+                "status": trace_status,
+                "source": meta.get("source") or source,
+                "final_response": agent_res.final_answer,
+                "agents_executed": trace_steps,
+                "violations": [],
+                **timing,
+                "timestamp": timing["end_time"],
+            }
+            try:
+                await trace_store.save_trace(resolved_trace_id, trace_record)
+            except Exception as trace_exc:
+                logger.warning("standalone_agent_trace_save_failed", trace_id=resolved_trace_id, error=str(trace_exc))
+
+            return WorkflowExecutionResponse(
+                status=trace_status,
+                workflow_id=workflow_id,
+                trace_id=resolved_trace_id,
+                latency_ms=timing["latency_ms"],
+                result=agent_res.model_dump(),
+                violations=[],
+            )
+
+        if str(execution_mode or "sync").lower() == "async":
+            asyncio.create_task(_run_standalone_agent())
+            return WorkflowExecutionResponse(
+                status="accepted",
+                workflow_id=workflow_id,
+                trace_id=resolved_trace_id,
+                result={"message": "Agent execution scheduled in background", "trace_id": resolved_trace_id},
+            )
+        try:
+            return await _run_standalone_agent()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.error("standalone_agent_execution_failed", workflow_id=workflow_id, trace_id=resolved_trace_id, error=str(exc))
+            raise HTTPException(
+                status_code=500,
+                detail=f"Execution failed for agent '{workflow_id}': {str(exc)}",
+            )
+
     runner = executor_fn or execute_dynamic_agent
 
-    # 5. Async execution mode
+    # 6. Async execution mode
     if str(execution_mode or "sync").lower() == "async":
         asyncio.create_task(
             runner(

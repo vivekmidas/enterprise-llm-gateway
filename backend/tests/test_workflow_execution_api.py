@@ -306,3 +306,48 @@ async def test_workflow_trace_retrieval(setup_testdb_and_client):
             headers={"Authorization": f"Bearer {token_b}"},
         )
         assert res_denied.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_get_workflow_by_id_non_admin_without_nodes_attr(setup_testdb_and_client):
+    """Regression: GET /workflows/{id} for non-system_admin must not raise AttributeError when WorkflowDefinition lacks `.nodes`."""
+    from app.workflows.class_models import WorkflowDefinition, NodeConfig
+
+    env = setup_testdb_and_client
+    client: AsyncClient = env["client"]
+    token_a = env["tokens"]["tenant_a"]
+
+    wf_def = WorkflowDefinition(
+        id="wf-agent-101",
+        name="Agent Run Workflow",
+        customer_id="101",
+        asset_type="agent",
+        nodes_structure=[
+            NodeConfig(
+                id="n1",
+                type="llm",
+                data={
+                    "property_schema": [
+                        {"key": "system_prompt", "secret_to_non_admin": True},
+                        {"key": "model", "secret_to_non_admin": False},
+                    ],
+                    "properties": {"system_prompt": "SECRET", "model": "gpt-4o"},
+                },
+            )
+        ],
+        edges=[],
+    )
+    assert not hasattr(wf_def, "nodes")
+
+    with patch("app.api.workflows.router.get_workflow", new=AsyncMock(return_value=wf_def)):
+        res = await client.get(
+            "/workflows/wf-agent-101",
+            headers={"Authorization": f"Bearer {token_a}"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["id"] == "wf-agent-101"
+        node_data = body["nodes_structure"][0]["data"]
+        assert "system_prompt" not in node_data["properties"]
+        assert node_data["properties"]["model"] == "gpt-4o"
+        assert [p["key"] for p in node_data["property_schema"]] == ["model"]

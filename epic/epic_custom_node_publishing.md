@@ -1,5 +1,8 @@
 # Epic: Independent Custom Node Publishing & Execution Robustness (Phase 2)
 
+> [!NOTE]
+> **Governance Policy (`EPIC-RESOURCE-001`):** From-scratch custom node publishing (Path B) is **disabled by default for all tenants** (`tenant_capability_entitlements.allow_custom_plugins = false`) and enabled strictly on a per-tenant opt-in basis by System Admins. Standard tenant tool creation uses configuration-driven live inheritance (`tenant_resources` → `tenant_tools`).
+
 ## 1. System Design Goals
 This epic outlines the architecture, database schema, security boundaries, and execution robustness policies for Phase 2, allowing customer tenant administrators and system administrators to build, package, upload, and run their own independent, self-contained custom nodes, and unifying this modular plugin model for heavy built-in nodes.
 

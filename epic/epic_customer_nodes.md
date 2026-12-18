@@ -1,6 +1,10 @@
-# Epic: Simple Customer Node Assignment & Onboarding Scoping
+# [DEPRECATED] Epic: Simple Customer Node Assignment & Onboarding Scoping
 
-**Status**: Under Review  
+> [!CAUTION]
+> **Status: DEPRECATED — Superseded by [`EPIC-RESOURCE-001`](./epic_unified_resource_tool_hitl_model.md)**  
+> The 1-to-1 `customer_nodes.properties` configuration model and onboarding node-copy flow documented below are superseded. Entitlements now live in `tenant_capability_entitlements`, and 1-to-many tenant configurations (`system_properties`, credentials, endpoints) live in Tier-1 `tenant_resources` with live-inheriting Tier-2 `tenant_tools`. Retained for historical reference only.
+
+**Status**: Deprecated (Superseded by `EPIC-RESOURCE-001`)  
 **Target File**: `epic/epic_customer_nodes.md`  
 
 ---
@@ -260,4 +264,28 @@ When resolving the value of any node property at runtime or design-time, the sys
 - **`user_properties` (Configured by Tenant Admin, Read-Only for Workflow Designer)**: Connection and tenant-level properties (such as `host`, `port`, `database`, `username`, `password`, LLM model endpoints) are configured by the Tenant Admin in `/admin/nodes`. On the workflow canvas, all non-sensitive `user_properties` are displayed as **Read-Only** so the Workflow Designer can see the active values, while sensitive fields (`password`, `secret`, `token`, `api_key`, `private_key`) are masked as `••••••••` with copy disabled.
 - **Tenant Node Cloning (`POST /nodes/customer/clone`)**: When a tenant needs multiple configurations of the same node type (e.g. connecting to both `MySQL - Sales DB` and `MySQL - HR DB`), the Tenant Admin can clone any base node in `/admin/nodes`, assign a custom label and identifier, configure its `user_properties`, and enable it for Workflow Designers.
 - **`input_contract` Execution Parameters (Configured by Workflow Designer)**: Workflow Designers configure operational execution inputs defined by the node's `input_contract` (e.g., `query_type`, `table_name`, `query`, `condition`, `condition_params`) directly in `PropertiesPanel.tsx` or `FieldMapperModal.tsx`—either by setting a **Fixed value** (dropdown from `allowed_values`, text, number, boolean, JSON) or by **Mapping a field from the upstream node's `output_contract`** (`{{ ... }}`) or workflow `state`. These values are stored in `workflow_node_properties.properties.mapping_template`.
+
+---
+
+## 7. Global End-User Node Visibility & Deletion Protection (`STORY-NODE-VISIBILITY-001`)
+
+Abstract or structural base nodes (such as `base_node`) have no standalone workflow functionality and must not be exposed to designers or accidentally deleted, while remaining manageable by System Administrators.
+
+### A. Database Schema (`nodes` table / `NodeDB`)
+- **`available_for_end_user`** (`BOOLEAN NOT NULL DEFAULT TRUE`, indexed): Global catalog visibility flag controlling whether the node is exposed in designer surfaces. Default `TRUE` for functional nodes; seeded/migrated to `FALSE` for `base_node`.
+- **`is_protected`** (`BOOLEAN NOT NULL DEFAULT FALSE`): Deletion protection flag. Default `FALSE`; seeded/migrated to `TRUE` for `base_node`.
+
+### B. Governance & Visibility Rules
+- **System Admin Management (`/admin/nodes`)**:
+  - `system_admin` sees all global nodes (including `available_for_end_user = FALSE` and `is_protected = TRUE` rows) and can toggle `available_for_end_user` on/off via `/admin/nodes` (`PUT /nodes/customer/config/{node_name}` with `{ "fieldname": "available_for_end_user", "value": true|false }`).
+  - Only `system_admin` may toggle `available_for_end_user` (non-`system_admin` attempts return `403 Forbidden`).
+  - Existing `is_enabled` (Tenant Admin) and `show_in_palette` (per-tenant User palette) flags remain unchanged for all other nodes.
+- **Designer Surfaces (Hidden for All Roles when `available_for_end_user = FALSE`)**:
+  - **Workflow Builder (`/workflow-builder`, `AgentSidebar.tsx`)**: Excludes any node where `available_for_end_user === false` for all personas (including `system_admin`, `tenant_admin`, and `workflow_designer`).
+  - **Studio Tools Catalog (`/studio/tools`, `GET /api/studio/tools`, Create Tool picker)**: Excludes any Base Node where `available_for_end_user = FALSE` for all personas; `POST /api/studio/tools/configured` rejects `available_for_end_user = FALSE` base nodes with `400 Bad Request`.
+  - **Nodes API (`GET /nodes`, `GET /nodes/categories/{category_id}`)**: Automatically excludes `available_for_end_user = FALSE` rows for all non-`system_admin` callers (and when `designer_only=true` is passed).
+- **Deletion Protection (Backend + Frontend)**:
+  - `DELETE /nodes/{node_name}` returns `403 Forbidden` if `node.is_protected` is `TRUE`, `node.name == "base_node"`, or `node.available_for_end_user` is `FALSE`.
+  - Frontend UI (`/admin/nodes` and `/workflow-builder` `PropertiesPanel.tsx`) displays a Protected badge for protected nodes and disables/blocks deletion actions.
+
 

@@ -114,6 +114,15 @@ class StudioAssetProfileResponse(BaseModel):
     traces_degraded: bool = False
 
 
+class StudioCategoryOption(BaseModel):
+    id: str
+    group: Optional[str] = None
+    label: str
+    icon: Optional[str] = None
+    color: Optional[str] = None
+    description: Optional[str] = None
+
+
 class StudioBaseToolSummary(BaseModel):
     name: str
     label: str
@@ -121,11 +130,15 @@ class StudioBaseToolSummary(BaseModel):
     node_type: str = "NODE"
     taxonomy: Literal["triggers", "models", "tools", "agents"] = "tools"
     category: Optional[str] = None
+    category_label: Optional[str] = None
+    category_color: Optional[str] = None
     group: Optional[str] = None
     icon: Optional[str] = None
     color: Optional[str] = None
     version: Optional[str] = None
     is_enabled: bool = True
+    can_create_tool: bool = True
+    allow_node_testing: bool = False
     usage_count: int = 0
     input_contract: Dict[str, Any] = Field(default_factory=dict)
     output_contract: Dict[str, Any] = Field(default_factory=dict)
@@ -134,13 +147,158 @@ class StudioBaseToolSummary(BaseModel):
 
 class StudioConfiguredToolSummary(BaseModel):
     id: str
+    node_name: str = ""
     name: str
     slug: str
     parent_base_tool: str
+    parent_base_label: str = ""
+    parent_enabled: bool = True
     description: str = ""
+    category: str = "tools"
+    category_label: str = "Tools & Integrations"
+    category_color: Optional[str] = None
+    icon: Optional[str] = None
+    color: Optional[str] = None
+    scope: Literal["tenant", "system"] = "tenant"
+    customer_id: Optional[str] = None
+    created_by: Optional[str] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
     dynamic_inputs_count: int = 0
+    locked_inputs_count: int = 0
     usage_count: int = 0
     is_enabled: bool = True
+    is_mcp_exposed: bool = False
+    can_edit: bool = False
+    can_test: bool = False
+    can_expose_mcp: bool = False
+    mcp_tool_spec: Dict[str, Any] = Field(default_factory=dict)
+
+
+class ToolPropertyField(BaseModel):
+    key: str
+    label: str
+    type: str = "string"
+    description: str = ""
+    value: Any = ""
+    default: Any = ""
+    options: List[str] = Field(default_factory=list)
+    multiple: bool = False
+    is_secret: bool = False
+    is_editable: bool = True
+
+
+class ToolParameterBinding(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    field_name: str = Field(..., min_length=1, max_length=128)
+    field_type: str = Field(default="string", max_length=64)
+    mode: Literal["locked", "dynamic"] = "dynamic"
+    locked_value: Any = None
+    description: str = Field(default="", max_length=1000)
+    required: bool = False
+    default_value: Any = None
+    allowed_values: List[Any] = Field(default_factory=list)
+
+
+class BaseToolBlueprintResponse(BaseModel):
+    base_node_name: str
+    base_node_label: str
+    base_description: str = ""
+    node_type: str = "NODE"
+    default_category: str = "tools"
+    icon: Optional[str] = None
+    color: Optional[str] = None
+    allow_node_testing: bool = False
+    can_test: bool = False
+    can_publish_system: bool = False
+    properties: List[ToolPropertyField] = Field(default_factory=list)
+    parameter_bindings: List[ToolParameterBinding] = Field(default_factory=list)
+    output_contract: Dict[str, Any] = Field(default_factory=dict)
+    categories: List[StudioCategoryOption] = Field(default_factory=list)
+
+
+class CreateConfiguredToolRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base_node_name: str = Field(..., min_length=1, max_length=255)
+    name: str = Field(..., min_length=1, max_length=255)
+    tool_slug: str = Field(..., min_length=2, max_length=64)
+    description: str = Field(..., min_length=1, max_length=2000)
+    category: str = Field(..., min_length=1, max_length=255)
+    scope: Literal["tenant", "system"] = "tenant"
+    customer_id: Optional[str] = Field(default=None, max_length=64)
+    properties: Dict[str, Any] = Field(default_factory=dict)
+    parameter_bindings: List[ToolParameterBinding] = Field(default_factory=list)
+    is_mcp_exposed: bool = False
+
+
+class UpdateConfiguredToolRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    description: Optional[str] = Field(default=None, min_length=1, max_length=2000)
+    category: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    properties: Optional[Dict[str, Any]] = None
+    parameter_bindings: Optional[List[ToolParameterBinding]] = None
+    is_enabled: Optional[bool] = None
+    is_mcp_exposed: Optional[bool] = None
+    customer_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class ToggleConfiguredToolMcpRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    is_mcp_exposed: bool
+    customer_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class CloneConfiguredToolRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    tool_slug: Optional[str] = Field(default=None, min_length=2, max_length=64)
+    customer_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class ConfiguredToolDetailResponse(BaseModel):
+    tool: StudioConfiguredToolSummary
+    properties: List[ToolPropertyField] = Field(default_factory=list)
+    parameter_bindings: List[ToolParameterBinding] = Field(default_factory=list)
+    input_contract: Dict[str, Any] = Field(default_factory=dict)
+    output_contract: Dict[str, Any] = Field(default_factory=dict)
+    sample_input: Dict[str, Any] = Field(default_factory=dict)
+    mcp_tool_spec: Dict[str, Any] = Field(default_factory=dict)
+    llm_tool_spec: Dict[str, Any] = Field(default_factory=dict)
+    mcp_endpoint_path: str = "/api/mcp"
+    categories: List[StudioCategoryOption] = Field(default_factory=list)
+
+
+class TestConfiguredToolRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tool_id: Optional[str] = Field(default=None, max_length=255)
+    base_node_name: Optional[str] = Field(default=None, max_length=255)
+    properties: Dict[str, Any] = Field(default_factory=dict)
+    parameter_bindings: Optional[List[ToolParameterBinding]] = None
+    input_data: Dict[str, Any] = Field(default_factory=dict)
+    customer_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class TestConfiguredToolResponse(BaseModel):
+    status: Literal["completed", "failed"]
+    latency_ms: float = 0.0
+    tool_name: str
+    effective_dynamic_input: Dict[str, Any] = Field(default_factory=dict)
+    output: Any = None
+    error: Optional[str] = None
+    violations: List[str] = Field(default_factory=list)
+
+
+class DeleteConfiguredToolResponse(BaseModel):
+    id: str
+    deleted: bool = True
+    affected_workflows: int = 0
 
 
 class StudioMcpServerSummary(BaseModel):
@@ -156,9 +314,12 @@ class StudioToolsCatalogResponse(BaseModel):
     base_tools: List[StudioBaseToolSummary] = Field(default_factory=list)
     base_tools_total: int = 0
     configured_tools: List[StudioConfiguredToolSummary] = Field(default_factory=list)
-    configured_tools_feature_ready: bool = False
+    configured_tools_total: int = 0
+    configured_tools_feature_ready: bool = True
+    categories: List[StudioCategoryOption] = Field(default_factory=list)
     mcp_servers: List[StudioMcpServerSummary] = Field(default_factory=list)
     mcp_servers_feature_ready: bool = False
+    mcp_endpoint_path: str = "/api/mcp"
     limit: int = 50
     offset: int = 0
 

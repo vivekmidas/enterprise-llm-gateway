@@ -438,6 +438,19 @@ async def get_studio_overview(
 
     # Entitled base tools count
     base_tools_count = await _count_entitled_base_tools(db, current_user, target_tenant_id)
+    # Unified Tools KPI: count v2 TenantToolDB tools (+ RUNNABLE TenantResourceDB) for this tenant
+    from app.models.db_models import TenantResourceDB, TenantToolDB
+
+    v2_tool_q = select(func.count()).select_from(TenantToolDB)
+    runnable_res_q = select(func.count()).select_from(TenantResourceDB).where(
+        TenantResourceDB.resource_mode == "RUNNABLE"
+    )
+    if target_tenant_id != "all":
+        v2_tool_q = v2_tool_q.where(TenantToolDB.customer_id == target_tenant_id)
+        runnable_res_q = runnable_res_q.where(TenantResourceDB.customer_id == target_tenant_id)
+    v2_tools_count = int((await db.execute(v2_tool_q)).scalar_one() or 0)
+    runnable_res_count = int((await db.execute(runnable_res_q)).scalar_one() or 0)
+    configured_tools_count = v2_tools_count + runnable_res_count
 
     # 24h traces (batched Redis MGET)
     traces, degraded = await _fetch_scoped_traces(current_user, target_tenant_id, minutes=1440, limit=500)
@@ -485,7 +498,7 @@ async def get_studio_overview(
             active_workflows=active_workflows,
             total_workflows=total_workflows,
             base_tools_count=base_tools_count,
-            configured_tools_count=0,
+            configured_tools_count=configured_tools_count,
             mcp_servers_count=0,
             runs_24h=runs_24h,
             success_rate_24h=success_rate,
@@ -736,7 +749,10 @@ async def _count_entitled_base_tools(
     current_user: User,
     target_tenant_id: Optional[str],
 ) -> int:
-    node_stmt = select(NodeDB.name, NodeDB.customer_id)
+    node_stmt = select(NodeDB.name, NodeDB.customer_id).where(
+        NodeDB.is_configured_tool == False,  # noqa: E712
+        NodeDB.available_for_end_user == True,  # noqa: E712
+    )
     node_rows = (await db.execute(node_stmt)).all()
     disabled_names: set[str] = set()
     if target_tenant_id is not None:
@@ -770,6 +786,9 @@ async def list_studio_tools(
     target_tenant_id = resolve_tenant_scope(current_user, requested_customer_id)
     is_sys = is_system_admin(current_user)
 
+    from app.api.studio.tools_service import load_categories_list
+    categories, cat_map = await load_categories_list(db)
+
     base_tools: List[StudioBaseToolSummary] = []
     if tab in ("all", "base"):
         # Projected NodeDB query (excludes secret values by stripping them before returning parameter names)
@@ -788,18 +807,25 @@ async def list_studio_tools(
             NodeDB.output_contract,
             NodeDB.user_properties,
             NodeDB.system_properties,
+        ).where(
+            NodeDB.is_configured_tool == False,  # noqa: E712
+            NodeDB.available_for_end_user == True,  # noqa: E712
         ).order_by(NodeDB.label.asc(), NodeDB.name.asc())
         node_rows = (await db.execute(node_stmt)).mappings().all()
 
-        # Tenant entitlement overrides
+        # Tenant entitlement overrides (+ allow_node_testing flag for Create/Test gating)
         cust_node_map: Dict[str, bool] = {}
+        cust_testing_map: Dict[str, bool] = {}
         if target_tenant_id is not None:
             cn_res = await db.execute(
-                select(CustomerNodeDB.node_name, CustomerNodeDB.is_enabled).where(
+                select(CustomerNodeDB.node_name, CustomerNodeDB.is_enabled, CustomerNodeDB.properties).where(
                     CustomerNodeDB.customer_id == target_tenant_id
                 )
             )
-            cust_node_map = {str(n): bool(en) for n, en in cn_res.all()}
+            for n, en, props in cn_res.all():
+                cust_node_map[str(n)] = bool(en)
+                if isinstance(props, dict) and "allow_node_testing" in props:
+                    cust_testing_map[str(n)] = bool(props.get("allow_node_testing"))
 
         # Usage counts across tenant workflows (single GROUP BY query)
         usage_stmt = (
@@ -841,14 +867,20 @@ async def list_studio_tools(
                             if pk not in hidden_keys and pk not in ("allow_node_testing", "show_in_palette"):
                                 param_names.append(pk)
 
+            cat_opt = cat_map.get(str(r["category"] or ""))
+            node_type_up = str(r["node_type"] or "NODE").upper()
             base_tools.append(
                 StudioBaseToolSummary(
                     name=name,
                     label=label,
                     description=desc,
-                    node_type=str(r["node_type"] or "NODE").upper(),
+                    node_type=node_type_up,
                     taxonomy=tax,  # type: ignore[arg-type]
                     category=r["category"],
+                    category_label=cat_opt.label if cat_opt else None,
+                    category_color=cat_opt.color if cat_opt else None,
+                    can_create_tool=node_type_up != "TRIGGER" and enabled,
+                    allow_node_testing=cust_testing_map.get(name, False),
                     group=r["group"],
                     icon=r["icon"],
                     color=r["color"],
@@ -864,13 +896,27 @@ async def list_studio_tools(
     total_base = len(base_tools)
     paged_base = base_tools[offset : offset + limit]
 
+    configured: List[Any] = []
+    if tab in ("all", "configured"):
+        from app.api.studio.tools_service import list_configured_tool_summaries
+        configured = await list_configured_tool_summaries(
+            db=db,
+            current_user=current_user,
+            target_tenant_id=target_tenant_id,
+            q=q,
+            cat_map=cat_map,
+        )
+
     return StudioToolsCatalogResponse(
         base_tools=paged_base,
         base_tools_total=total_base,
-        configured_tools=[],
-        configured_tools_feature_ready=False,
+        configured_tools=configured,
+        configured_tools_total=len(configured),
+        configured_tools_feature_ready=True,
+        categories=categories,
         mcp_servers=[],
         mcp_servers_feature_ready=False,
+        mcp_endpoint_path="/api/mcp",
         limit=limit,
         offset=offset,
     )
@@ -1006,23 +1052,36 @@ async def search_studio(
     tools_res = await list_studio_tools(
         db=db,
         current_user=current_user,
-        tab="base",
+        tab="all",
         q=q,
         requested_customer_id=requested_customer_id,
         limit=5,
         offset=0,
     )
-    tools = [
+    tools: List[StudioSearchItem] = [
         StudioSearchItem(
-            id=t.name,
-            name=t.label,
-            description=t.description,
+            id=ct.id,
+            name=ct.name,
+            description=ct.description,
             kind="tool",
-            is_enabled=t.is_enabled,
-            subtitle=t.taxonomy.title(),
+            is_enabled=ct.is_enabled,
+            subtitle="Configured Tool",
         )
-        for t in tools_res.base_tools
+        for ct in tools_res.configured_tools[:5]
     ]
+    for t in tools_res.base_tools:
+        if len(tools) >= 5:
+            break
+        tools.append(
+            StudioSearchItem(
+                id=t.name,
+                name=t.label,
+                description=t.description,
+                kind="tool",
+                is_enabled=t.is_enabled,
+                subtitle=t.taxonomy.title(),
+            )
+        )
 
     return StudioSearchResponse(query=q.strip(), agents=agents, workflows=workflows, tools=tools)
 

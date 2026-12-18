@@ -192,6 +192,9 @@ def _merge_customer_config_into_node(
     node["show_in_palette"] = bool((overrides or {}).get("show_in_palette", default_show_in_palette))
     default_is_enabled = bool(sys_defaults.get("is_enabled", True)) if "is_enabled" in sys_defaults else True
     node["is_enabled"] = default_is_enabled
+    # STORY-NODE-VISIBILITY-001: Preserve global NodeDB visibility & deletion protection flags
+    node["available_for_end_user"] = node.get("available_for_end_user") is not False
+    node["is_protected"] = bool(node.get("is_protected", False) or node.get("name") == "base_node")
     return node
 
 
@@ -364,7 +367,7 @@ async def configure_customer_node(
     #     Users/Admins can ONLY update values of existing manifest-defined keys
     #     and governance toggles (`is_enabled`, `allow_node_testing`, `show_in_palette`).
     # ==========================================================================
-    governance_keys = {"is_enabled", "allow_node_testing", "show_in_palette"}
+    governance_keys = {"is_enabled", "allow_node_testing", "show_in_palette", "available_for_end_user"}
     ref_node_for_keys = base_node if is_customer_config else customer_node
     manifest_allowed_keys = set(governance_keys)
     tenant_editable_sys_keys: set[str] = set()
@@ -454,6 +457,15 @@ async def configure_customer_node(
                     customer_node.properties = existing
                 elif current_user.role == "system_admin":
                     update_system_admin_property(customer_node, "system-show_in_palette", bool(v))
+            elif k == "available_for_end_user":
+                if current_user.role != "system_admin":
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Only System Administrators can change end-user node visibility.",
+                    )
+                target_global_node = base_node if is_customer_config else customer_node
+                if target_global_node is not None:
+                    target_global_node.available_for_end_user = bool(v)
             # Disabled: NodeDB (manifest.json) is SOT for contracts and property schemas
             # (EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001)
             # elif k == "input_contract":
@@ -565,6 +577,15 @@ async def configure_customer_node(
                 customer_node.properties = existing
             elif current_user.role == "system_admin":
                 update_system_admin_property(customer_node, "system-show_in_palette", bool(config_data["show_in_palette"]))
+        if "available_for_end_user" in config_data:
+            if current_user.role != "system_admin":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Only System Administrators can change end-user node visibility.",
+                )
+            target_global_node = base_node if is_customer_config else customer_node
+            if target_global_node is not None:
+                target_global_node.available_for_end_user = bool(config_data["available_for_end_user"])
 
         # ======================================================================
         # BLOCK COMMENT: DISABLED CONTRACT & LABEL MUTATION FROM PANEL
@@ -744,6 +765,7 @@ async def configure_customer_node(
 # BLOCK COMMENT: Non-breaking allowed nodes governance for standard users and tenant admins
 @router.get("")
 async def list_nodes(
+    designer_only: bool = False,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
@@ -758,13 +780,33 @@ async def list_nodes(
     for node in nodes:
         node_name = node.get("name")
         node_cust_id = node.get("customer_id")
+        is_conf_tool = bool(node.get("is_configured_tool"))
+        parent_base_name = node.get("parent_node_name")
+        # STORY-NODE-VISIBILITY-001: Hide non-end-user nodes (e.g. base_node) from non-system-admins
+        # and from all roles when querying for designer surfaces (`designer_only=True`).
+        if node.get("available_for_end_user") is False:
+            if current_user.role != "system_admin" or designer_only:
+                continue
         if current_user.role != "system_admin" and node_cust_id is not None:
             if str(node_cust_id) != str(current_user.customer_id):
                 continue
         cust_node = cust_nodes.get(node_name)
+        parent_cust_node = cust_nodes.get(parent_base_name) if parent_base_name else None
+        # STORY-AGENT-002: System-wide Configured Tools require explicit customer_nodes assignment,
+        # and disabling the parent Base Node cascades to disable derived Configured Tools.
+        parent_allowed = True if (parent_cust_node is None and not is_conf_tool) else (
+            parent_cust_node.is_enabled if parent_cust_node is not None else True
+        )
+        if is_conf_tool and current_user.role != "system_admin":
+            if cust_node is None or not cust_node.is_enabled or not parent_allowed:
+                continue
+
+        parent_props = (parent_cust_node.properties or {}) if (is_conf_tool and parent_cust_node and parent_cust_node.properties) else {}
+        own_props = (cust_node.properties or {}) if (cust_node and cust_node.properties) else {}
+        combined_overrides = {**parent_props, **own_props}
         
         if current_user.role == "system_admin" or _is_tenant_admin_user(current_user):
-            overrides = cust_node.properties if cust_node and cust_node.properties else {}
+            overrides = combined_overrides
             is_sys_admin = current_user.role == "system_admin"
             merged = _merge_customer_config_into_node(
                 node,
@@ -773,46 +815,22 @@ async def list_nodes(
                 hide_admin_secrets=not is_sys_admin,
             )
             if cust_node is not None:
-                merged["is_enabled"] = cust_node.is_enabled
+                merged["is_enabled"] = bool(cust_node.is_enabled and parent_allowed)
             if current_user.role != "system_admin" and merged.get("is_enabled") is False:
                 continue
             if "allow_node_testing" in overrides:
                 merged["allow_node_testing"] = bool(overrides.get("allow_node_testing", False))
-            if cust_node:
-                # ==============================================================
-                # BLOCK COMMENT: DISABLED CUSTOMER CONTRACT & LABEL OVERRIDES
-                # Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
-                # Description:
-                #     NodeDB (manifest.json) is sole SOT for input_contract,
-                #     output_contract, and node definition metadata.
-                # ==============================================================
-                # if cust_node.input_contract is not None:
-                #     merged["input_contract"] = cust_node.input_contract
-                # if cust_node.output_contract is not None:
-                #     merged["output_contract"] = cust_node.output_contract
-                # if getattr(cust_node, "label", None) is not None:
-                #     merged["label"] = cust_node.label
-                pass
             filtered_nodes.append(merged)
         else:
             # Standard users (Workflow Designers):
             # Both is_enabled (Visible to Tenant Admin) and show_in_palette (Visible to Users) default to True
-            overrides = cust_node.properties if cust_node and cust_node.properties else {}
+            overrides = combined_overrides
             merged = _merge_customer_config_into_node(
                 node, overrides, mask_sensitive=True, hide_admin_secrets=True
             )
-            is_allowed = cust_node.is_enabled if cust_node is not None else merged.get("is_enabled", True)
+            is_allowed = (cust_node.is_enabled if cust_node is not None else merged.get("is_enabled", True)) and parent_allowed
             if is_allowed and merged.get("show_in_palette", True):
                 merged["is_enabled"] = True
-                # Disabled: NodeDB (manifest.json) is sole SOT for contracts & label
-                # (EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001)
-                # if cust_node:
-                #     if cust_node.input_contract is not None:
-                #         merged["input_contract"] = cust_node.input_contract
-                #     if cust_node.output_contract is not None:
-                #         merged["output_contract"] = cust_node.output_contract
-                #     if getattr(cust_node, "label", None) is not None:
-                #         merged["label"] = cust_node.label
                 filtered_nodes.append(merged)
                 
     return {"nodes": filtered_nodes}
@@ -840,12 +858,28 @@ async def get_node(
     )
     result = await db.execute(stmt)
     cust_node = result.scalar_one_or_none()
+    parent_cust_node = None
+    if node.get("is_configured_tool") and node.get("parent_node_name"):
+        p_res = await db.execute(
+            select(CustomerNodeDB).where(
+                CustomerNodeDB.customer_id == current_user.customer_id,
+                CustomerNodeDB.node_name == str(node["parent_node_name"]),
+            )
+        )
+        parent_cust_node = p_res.scalar_one_or_none()
     
     if current_user.role != "system_admin":
+        if node.get("customer_id") is not None and str(node.get("customer_id")) != str(current_user.customer_id):
+            return {"error": "Node not found or not enabled by admin"}
         if not cust_node or not cust_node.is_enabled:
             return {"error": "Node not found or not enabled by admin"}
+        if node.get("is_configured_tool") and node.get("parent_node_name"):
+            if parent_cust_node is not None and not parent_cust_node.is_enabled:
+                return {"error": "Parent base tool is disabled by admin"}
             
-    overrides = cust_node.properties if cust_node and cust_node.properties else {}
+    parent_props = (parent_cust_node.properties or {}) if (parent_cust_node and parent_cust_node.properties) else {}
+    own_props = (cust_node.properties or {}) if (cust_node and cust_node.properties) else {}
+    overrides = {**parent_props, **own_props}
     is_sys_admin = current_user.role == "system_admin"
     merged_node = _merge_customer_config_into_node(
         node,
@@ -886,12 +920,28 @@ async def get_node_by_id(
     )
     result = await db.execute(stmt)
     cust_node = result.scalar_one_or_none()
+    parent_cust_node = None
+    if node.get("is_configured_tool") and node.get("parent_node_name"):
+        p_res = await db.execute(
+            select(CustomerNodeDB).where(
+                CustomerNodeDB.customer_id == current_user.customer_id,
+                CustomerNodeDB.node_name == str(node["parent_node_name"]),
+            )
+        )
+        parent_cust_node = p_res.scalar_one_or_none()
     
     if current_user.role != "system_admin":
+        if node.get("customer_id") is not None and str(node.get("customer_id")) != str(current_user.customer_id):
+            return {"error": "Node not found or not enabled by admin"}
         if not cust_node or not cust_node.is_enabled:
             return {"error": "Node not found or not enabled by admin"}
+        if node.get("is_configured_tool") and node.get("parent_node_name"):
+            if parent_cust_node is not None and not parent_cust_node.is_enabled:
+                return {"error": "Parent base tool is disabled by admin"}
             
-    overrides = cust_node.properties if cust_node and cust_node.properties else {}
+    parent_props = (parent_cust_node.properties or {}) if (parent_cust_node and parent_cust_node.properties) else {}
+    own_props = (cust_node.properties or {}) if (cust_node and cust_node.properties) else {}
+    overrides = {**parent_props, **own_props}
     is_sys_admin = current_user.role == "system_admin"
     merged_node = _merge_customer_config_into_node(
         node,
@@ -962,6 +1012,7 @@ async def _resolve_category_id(category_val: str, db: AsyncSession) -> str:
 @router.get("/categories/{category_id}")
 async def get_nodes_by_category(
     category_id: str,
+    designer_only: bool = False,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
@@ -979,13 +1030,28 @@ async def get_nodes_by_category(
     for node in nodes:
         node_name = node.get("name")
         node_cust_id = node.get("customer_id")
+        is_conf_tool = bool(node.get("is_configured_tool"))
+        parent_base_name = node.get("parent_node_name")
+        # STORY-NODE-VISIBILITY-001: Hide non-end-user nodes from non-system-admins and designer surfaces
+        if node.get("available_for_end_user") is False:
+            if current_user.role != "system_admin" or designer_only:
+                continue
         if current_user.role != "system_admin" and node_cust_id is not None:
             if str(node_cust_id) != str(current_user.customer_id):
                 continue
         cust_node = cust_nodes.get(node_name)
+        parent_cust_node = cust_nodes.get(parent_base_name) if parent_base_name else None
+        parent_allowed = parent_cust_node.is_enabled if parent_cust_node is not None else True
+        if is_conf_tool and current_user.role != "system_admin":
+            if cust_node is None or not cust_node.is_enabled or not parent_allowed:
+                continue
+
+        parent_props = (parent_cust_node.properties or {}) if (is_conf_tool and parent_cust_node and parent_cust_node.properties) else {}
+        own_props = (cust_node.properties or {}) if (cust_node and cust_node.properties) else {}
+        combined_overrides = {**parent_props, **own_props}
 
         if current_user.role == "system_admin" or _is_tenant_admin_user(current_user):
-            overrides = cust_node.properties if cust_node and cust_node.properties else {}
+            overrides = combined_overrides
             is_sys_admin = current_user.role == "system_admin"
             merged = _merge_customer_config_into_node(
                 node,
@@ -993,21 +1059,14 @@ async def get_nodes_by_category(
                 mask_sensitive=not is_sys_admin,
                 hide_admin_secrets=not is_sys_admin,
             )
-            merged["is_enabled"] = cust_node.is_enabled if cust_node else True
-            # Disabled: NodeDB (manifest.json) is sole SOT for contracts & label
-            # (EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001)
-            # if cust_node:
-            #     if cust_node.input_contract is not None:
-            #         merged["input_contract"] = cust_node.input_contract
-            #     if cust_node.output_contract is not None:
-            #         merged["output_contract"] = cust_node.output_contract
-            #     if getattr(cust_node, "label", None) is not None:
-            #         merged["label"] = cust_node.label
+            merged["is_enabled"] = bool((cust_node.is_enabled if cust_node else True) and parent_allowed)
+            if current_user.role != "system_admin" and not merged["is_enabled"]:
+                continue
             filtered_nodes.append(merged)
         else:
-            is_allowed = cust_node.is_enabled if cust_node else True
+            is_allowed = (cust_node.is_enabled if cust_node else True) and parent_allowed
             if is_allowed:
-                overrides = (cust_node.properties or {}) if cust_node else {}
+                overrides = combined_overrides
                 merged = _merge_customer_config_into_node(node, overrides, mask_sensitive=True)
                 if not merged.get("show_in_palette", True):
                     continue
@@ -1051,6 +1110,17 @@ async def delete_node(
     
     if not node:
         raise HTTPException(status_code=404, detail=f"Node '{node_name}' not found")
+
+    # STORY-NODE-VISIBILITY-001: Protect base/system-protected and non-end-user nodes from deletion
+    if (
+        bool(getattr(node, "is_protected", False))
+        or node.name == "base_node"
+        or getattr(node, "available_for_end_user", True) is False
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Node '{node_name}' is protected and cannot be deleted.",
+        )
 
     # Check authorization:
     if current_user.role != "system_admin":

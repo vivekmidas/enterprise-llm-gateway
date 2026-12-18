@@ -95,12 +95,53 @@ def _sample_from_normalized_schema(schema: Dict[str, Any]) -> Any:
 
 def _build_workflow_invocation_spec(workflow: WorkflowDefinition, fallback_customer_id: Optional[Any] = None) -> Dict[str, Any]:
     resolved_cid = workflow.customer_id if workflow.customer_id is not None else (fallback_customer_id if fallback_customer_id is not None else "default")
+    nodes = workflow.nodes_structure or []
+    edges = workflow.edges or []
+
+    # Dedicated No-Graph Agents (EPIC-RESOURCE-001) have no ReactFlow nodes and are invoked via /api/studio/agents/{id}/invoke
+    is_standalone_agent = (
+        getattr(workflow, "asset_type", None) == "agent"
+        and not nodes
+        and (
+            getattr(workflow, "mode", None) == "standalone_agent"
+            or isinstance(getattr(workflow, "agent_config", None), dict)
+        )
+    )
+    if is_standalone_agent:
+        agent_contract = {
+            "type": "object",
+            "properties": {
+                "message": {"type": "string", "description": "User prompt or instruction for the agent"},
+                "context": {"type": "object", "description": "Optional structured JSON context"},
+            },
+            "required": ["message"],
+        }
+        return {
+            "method": "POST",
+            "url_path": f"/api/studio/agents/{workflow.id}/invoke",
+            "webhook_path": None,
+            "customer_id": resolved_cid,
+            "workflow_id": workflow.id,
+            "workflow_name": workflow.name,
+            "is_enabled": workflow.is_enabled,
+            "headers": {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer <JWT_TOKEN_OR_GW_LIVE_KEY>",
+                "X-API-Key": "gw_live_<YOUR_API_KEY>",
+            },
+            "webhook_auth_hint": None,
+            "input_contract": agent_contract,
+            "normalized_contract": agent_contract,
+            "sample_payload": {
+                "message": "Hello, how can you help?",
+                "context": {},
+            },
+        }
+
     url_path = f"/run/workflows/{resolved_cid}/{workflow.id}"
     webhook_path: Optional[str] = None
     custom_auth_header_hint: Optional[str] = None
 
-    nodes = workflow.nodes_structure or []
-    edges = workflow.edges or []
     target_node_ids = {str(e.get("target")) for e in edges if isinstance(e, dict) and e.get("target")}
 
     # Locate trigger / entry node
@@ -846,7 +887,8 @@ async def get_workflow_by_id(
         # EPIC-LLM-001: Scrub secret_to_non_admin system properties (e.g. system_prompt)
         # from hydrated workflow nodes for non-system-admin users.
         if current_user.role != "system_admin":
-            for node_list in (workflow.nodes or [], workflow.nodes_structure or []):
+            # WorkflowDefinition defines `nodes_structure` (and only carries `nodes` as an optional extra field)
+            for node_list in (getattr(workflow, "nodes", None) or [], workflow.nodes_structure or []):
                 for n in node_list:
                     data = n.get("data") if isinstance(n, dict) else getattr(n, "data", None)
                     if not isinstance(data, dict):

@@ -9,8 +9,41 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, sta
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth.dependencies import dynamic_api_guard, get_current_user
-from app.api.studio import service
+from app.api.studio import agents_service, approvals_service, resources_service, service, tools_service
+from app.api.studio.approvals_schemas import (
+    ApprovalsDashboardResponse,
+    CreatePendingActionRequest,
+    DecidePendingActionRequest,
+    PendingActionSummary,
+)
+from app.api.studio.agent_schemas import (
+    AgentConfigResponse,
+    AgentTestRequest,
+    AgentTestResponse,
+    CreateAgentRequest,
+    UpdateAgentRequest,
+)
+from app.api.studio.resource_schemas import (
+    CreateTenantResourceRequest,
+    CreateV2ToolRequest,
+    DeleteTenantResourceResponse,
+    DeleteV2ToolResponse,
+    ExecuteV2ToolResponse,
+    ResolveToolRuntimeRequest,
+    ResolveToolRuntimeResponse,
+    TenantResourceDetailResponse,
+    TenantResourceListResponse,
+    TenantToolDetailResponse,
+    TenantToolListResponse,
+    UpdateTenantResourceRequest,
+    UpdateV2ToolRequest,
+)
 from app.api.studio.schemas import (
+    BaseToolBlueprintResponse,
+    CloneConfiguredToolRequest,
+    ConfiguredToolDetailResponse,
+    CreateConfiguredToolRequest,
+    DeleteConfiguredToolResponse,
     PinAssetRequest,
     PinAssetResponse,
     StudioAssetListResponse,
@@ -19,6 +52,10 @@ from app.api.studio.schemas import (
     StudioRunsListResponse,
     StudioSearchResponse,
     StudioToolsCatalogResponse,
+    TestConfiguredToolRequest,
+    TestConfiguredToolResponse,
+    ToggleConfiguredToolMcpRequest,
+    UpdateConfiguredToolRequest,
 )
 from app.core.database import get_db
 from app.core.types.users import User
@@ -37,10 +74,27 @@ async def require_studio_access(
         return current_user
 
     method = (request.method or "GET").upper()
+    # STORY-AGENT-002 & EPIC-RESOURCE-001: Tools, Resources & Agents mutations accept `studio:hub:tools`
+    is_tools_path = (
+        request.url.path.startswith("/api/studio/tools/configured")
+        or request.url.path.startswith("/api/studio/resources")
+        or request.url.path.startswith("/api/studio/v2/tools")
+        or request.url.path.startswith("/api/studio/agents")
+        or request.url.path.startswith("/api/studio/approvals")
+    )
+    is_invoke_path = request.url.path.endswith("/invoke") or request.url.path.endswith("/execute")
     required_any = (
         ("studio:hub:view", "workflows:builder:view", "admin:workflows:view")
         if method == "GET"
-        else ("studio:hub:execute", "studio:hub:manage", "workflows:builder:edit", "admin:workflows:edit")
+        else (
+            ("studio:hub:execute", "studio:hub:tools", "studio:hub:manage")
+            if is_invoke_path
+            else (
+                ("studio:hub:tools", "studio:hub:manage")
+                if is_tools_path
+                else ("studio:hub:execute", "studio:hub:manage", "workflows:builder:edit", "admin:workflows:edit")
+            )
+        )
     )
     if any(current_user.has_permission(p, method) for p in required_any):
         return current_user
@@ -205,4 +259,358 @@ async def unpin_asset(
         db=db,
         current_user=current_user,
         workflow_id=workflow_id,
+    )
+
+
+# ==============================================================================
+# BLOCK COMMENT: SINGLE-PURPOSE CONFIGURED TOOLS ENDPOINTS (STORY-AGENT-002)
+# ==============================================================================
+@router.get("/tools/base/{base_node_name}/blueprint", response_model=BaseToolBlueprintResponse)
+async def base_tool_blueprint(
+    base_node_name: str = Path(..., min_length=1, max_length=255),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await tools_service.get_base_tool_blueprint(db, current_user, base_node_name, customer_id)
+
+
+@router.post("/tools/configured", response_model=ConfiguredToolDetailResponse, status_code=status.HTTP_201_CREATED)
+async def create_configured_tool(
+    body: CreateConfiguredToolRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await tools_service.create_configured_tool(db, current_user, body)
+
+
+# NOTE: `/test` is declared before `/{tool_id}` routes so it is never shadowed.
+@router.post("/tools/configured/test", response_model=TestConfiguredToolResponse)
+async def test_configured_tool(
+    body: TestConfiguredToolRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await tools_service.test_configured_tool(db, current_user, body)
+
+
+@router.get("/tools/configured/{tool_id}", response_model=ConfiguredToolDetailResponse)
+async def get_configured_tool(
+    tool_id: str = Path(..., min_length=1, max_length=255),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await tools_service.get_configured_tool_detail(db, current_user, tool_id, customer_id)
+
+
+@router.put("/tools/configured/{tool_id}", response_model=ConfiguredToolDetailResponse)
+async def update_configured_tool(
+    body: UpdateConfiguredToolRequest,
+    tool_id: str = Path(..., min_length=1, max_length=255),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await tools_service.update_configured_tool(db, current_user, tool_id, body)
+
+
+@router.patch("/tools/configured/{tool_id}/mcp", response_model=ConfiguredToolDetailResponse)
+async def toggle_configured_tool_mcp(
+    body: ToggleConfiguredToolMcpRequest,
+    tool_id: str = Path(..., min_length=1, max_length=255),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await tools_service.toggle_configured_tool_mcp(db, current_user, tool_id, body)
+
+
+@router.post("/tools/configured/{tool_id}/clone", response_model=ConfiguredToolDetailResponse, status_code=status.HTTP_201_CREATED)
+async def clone_configured_tool(
+    body: CloneConfiguredToolRequest,
+    tool_id: str = Path(..., min_length=1, max_length=255),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await tools_service.clone_configured_tool(db, current_user, tool_id, body)
+
+
+@router.delete("/tools/configured/{tool_id}", response_model=DeleteConfiguredToolResponse)
+async def delete_configured_tool(
+    tool_id: str = Path(..., min_length=1, max_length=255),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await tools_service.delete_configured_tool(db, current_user, tool_id)
+
+
+# ==============================================================================
+# EPIC-RESOURCE-001 (Phase A): Tier-1 Tenant Resources & Tier-2 Versioned Tools
+# ==============================================================================
+
+@router.get("/resources", response_model=TenantResourceListResponse)
+async def list_studio_resources(
+    customer_id: Optional[str] = Query(default=None),
+    resource_mode: Optional[Literal["BASE_ONLY", "RUNNABLE"]] = Query(default=None),
+    q: Optional[str] = Query(default=None, max_length=100),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await resources_service.list_tenant_resources(
+        db=db,
+        current_user=current_user,
+        requested_customer_id=customer_id,
+        resource_mode=resource_mode,
+        q=q,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post("/resources", response_model=TenantResourceDetailResponse, status_code=status.HTTP_201_CREATED)
+async def create_studio_resource(
+    body: CreateTenantResourceRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await resources_service.create_tenant_resource(db, current_user, body)
+
+
+@router.get("/resources/{resource_id}", response_model=TenantResourceDetailResponse)
+async def get_studio_resource(
+    resource_id: str = Path(..., min_length=1, max_length=36),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await resources_service.get_tenant_resource(db, current_user, resource_id, customer_id)
+
+
+@router.put("/resources/{resource_id}", response_model=TenantResourceDetailResponse)
+async def update_studio_resource(
+    body: UpdateTenantResourceRequest,
+    resource_id: str = Path(..., min_length=1, max_length=36),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await resources_service.update_tenant_resource(db, current_user, resource_id, body, customer_id)
+
+
+@router.delete("/resources/{resource_id}", response_model=DeleteTenantResourceResponse)
+async def delete_studio_resource(
+    resource_id: str = Path(..., min_length=1, max_length=36),
+    force: bool = Query(default=False),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await resources_service.delete_tenant_resource(db, current_user, resource_id, force, customer_id)
+
+
+@router.get("/v2/tools", response_model=TenantToolListResponse)
+async def list_studio_v2_tools(
+    customer_id: Optional[str] = Query(default=None),
+    category_id: Optional[str] = Query(default=None),
+    lifecycle_status: Optional[Literal["DRAFT", "PENDING_APPROVAL", "PUBLISHED", "DEPRECATED"]] = Query(default=None),
+    q: Optional[str] = Query(default=None, max_length=100),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await resources_service.list_v2_tools(
+        db=db,
+        current_user=current_user,
+        requested_customer_id=customer_id,
+        category_id=category_id,
+        lifecycle_status=lifecycle_status,
+        q=q,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post("/v2/tools", response_model=TenantToolDetailResponse, status_code=status.HTTP_201_CREATED)
+async def create_studio_v2_tool(
+    body: CreateV2ToolRequest,
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await resources_service.create_v2_tool(db, current_user, body, customer_id)
+
+
+@router.get("/v2/tools/{tool_id}", response_model=TenantToolDetailResponse)
+async def get_studio_v2_tool(
+    tool_id: str = Path(..., min_length=1, max_length=36),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await resources_service.get_v2_tool(db, current_user, tool_id, customer_id)
+
+
+@router.put("/v2/tools/{tool_id}", response_model=TenantToolDetailResponse)
+async def update_studio_v2_tool(
+    body: UpdateV2ToolRequest,
+    tool_id: str = Path(..., min_length=1, max_length=36),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await resources_service.update_v2_tool(db, current_user, tool_id, body, customer_id)
+
+
+@router.delete("/v2/tools/{tool_id}", response_model=DeleteV2ToolResponse)
+async def delete_studio_v2_tool(
+    tool_id: str = Path(..., min_length=1, max_length=36),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await resources_service.delete_v2_tool(db, current_user, tool_id, customer_id)
+
+
+@router.post("/v2/tools/{tool_id}/resolve", response_model=ResolveToolRuntimeResponse)
+async def resolve_studio_v2_tool_runtime(
+    body: ResolveToolRuntimeRequest,
+    tool_id: str = Path(..., min_length=1, max_length=36),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await resources_service.resolve_tool_runtime_payload(
+        db=db,
+        current_user=current_user,
+        tool_id=tool_id,
+        runtime_inputs=body.runtime_inputs,
+        version_number=body.version_number,
+        requested_customer_id=customer_id,
+    )
+
+
+@router.post("/v2/tools/{tool_id}/execute", response_model=ExecuteV2ToolResponse)
+async def execute_studio_v2_tool(
+    body: ResolveToolRuntimeRequest,
+    tool_id: str = Path(..., min_length=1, max_length=36),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await resources_service.execute_v2_tool(
+        db=db,
+        current_user=current_user,
+        tool_id=tool_id,
+        runtime_inputs=body.runtime_inputs,
+        version_number=body.version_number,
+        requested_customer_id=customer_id,
+        source="studio_api",
+        bypass_hitl=False,
+    )
+
+
+# ==============================================================================
+# EPIC-RESOURCE-001 (Phase B): Dedicated No-Graph Agent Builder & Tool Bindings
+# ==============================================================================
+
+@router.post("/agents", response_model=AgentConfigResponse, status_code=status.HTTP_201_CREATED)
+async def create_studio_agent(
+    body: CreateAgentRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await agents_service.create_agent(db, current_user, body)
+
+
+@router.get("/agents/{agent_id}", response_model=AgentConfigResponse)
+async def get_studio_agent(
+    agent_id: str = Path(..., min_length=1, max_length=255),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await agents_service.get_agent_config(db, current_user, agent_id, customer_id)
+
+
+@router.put("/agents/{agent_id}", response_model=AgentConfigResponse)
+async def update_studio_agent(
+    body: UpdateAgentRequest,
+    agent_id: str = Path(..., min_length=1, max_length=255),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await agents_service.update_agent(db, current_user, agent_id, body, customer_id)
+
+
+@router.post("/agents/{agent_id}/test", response_model=AgentTestResponse)
+async def test_studio_agent(
+    body: AgentTestRequest,
+    agent_id: str = Path(..., min_length=1, max_length=255),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await agents_service.run_agent_test(db, current_user, agent_id, body, customer_id)
+
+
+@router.post("/agents/{agent_id}/invoke", response_model=AgentTestResponse)
+async def invoke_studio_agent(
+    body: AgentTestRequest,
+    agent_id: str = Path(..., min_length=1, max_length=255),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await agents_service.invoke_agent(db, current_user, agent_id, body, customer_id)
+
+
+# ==============================================================================
+# EPIC-RESOURCE-001 (Phase C): Unified HITL & Tool Publish Pending Actions
+# ==============================================================================
+
+@router.get("/approvals", response_model=ApprovalsDashboardResponse)
+async def list_studio_approvals(
+    status: Optional[Literal["ALL", "PENDING", "APPROVED", "REJECTED", "EXPIRED"]] = Query(default="ALL"),
+    customer_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await approvals_service.list_approvals_dashboard(
+        db=db,
+        current_user=current_user,
+        status_filter=status,
+        requested_customer_id=customer_id,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post("/approvals", response_model=PendingActionSummary, status_code=status.HTTP_201_CREATED)
+async def create_studio_approval(
+    body: CreatePendingActionRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await approvals_service.create_pending_action(db, current_user, body)
+
+
+@router.post("/approvals/{action_id}/decide", response_model=PendingActionSummary)
+async def decide_studio_approval(
+    body: DecidePendingActionRequest,
+    action_id: str = Path(..., min_length=1, max_length=36),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await approvals_service.decide_pending_action(
+        db=db,
+        current_user=current_user,
+        action_id=action_id,
+        payload=body,
+        requested_customer_id=customer_id,
     )

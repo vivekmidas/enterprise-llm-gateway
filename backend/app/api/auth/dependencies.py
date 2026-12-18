@@ -1036,19 +1036,39 @@ async def verify_node_tenant_access(
             detail="User is not associated with a customer tenant."
         )
 
-    from app.models.db_models import CustomerNodeDB
-    stmt = select(CustomerNodeDB).where(
+    from app.models.db_models import CustomerNodeDB, NodeDB
+    stmt = select(CustomerNodeDB.is_enabled).where(
         CustomerNodeDB.customer_id == current_user.customer_id,
         CustomerNodeDB.node_name == node_name
     )
-    result = await db.execute(stmt)
-    cust_node = result.scalar_one_or_none()
+    is_node_enabled = (await db.execute(stmt)).scalar_one_or_none()
 
-    if not cust_node or not cust_node.is_enabled:
+    if not is_node_enabled:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Node '{node_name}' is disabled or not assigned to your tenant."
         )
+
+    # STORY-AGENT-002: Parent Base Node entitlement cascade for Configured Tools
+    node_meta = (
+        await db.execute(
+            select(NodeDB.is_configured_tool, NodeDB.parent_node_name).where(NodeDB.name == node_name)
+        )
+    ).one_or_none()
+    if node_meta and node_meta[0] and node_meta[1]:
+        parent_enabled = (
+            await db.execute(
+                select(CustomerNodeDB.is_enabled).where(
+                    CustomerNodeDB.customer_id == current_user.customer_id,
+                    CustomerNodeDB.node_name == str(node_meta[1]),
+                )
+            )
+        ).scalar_one_or_none()
+        if not parent_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Parent Base Tool '{node_meta[1]}' is disabled or not assigned to your tenant.",
+            )
 
     return current_user
 

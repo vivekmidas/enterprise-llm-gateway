@@ -20,6 +20,7 @@ class CategoryUpdate(BaseModel):
 
 class CategoryResponse(CategoryBase):
     id: str
+    customer_id: Optional[str] = None
     model_config = ConfigDict(from_attributes=True)
 
 class CategoryListResponse(BaseModel):

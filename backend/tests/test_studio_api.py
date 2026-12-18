@@ -535,8 +535,8 @@ async def test_studio_tools_catalog_and_secret_scrubbing(studio_env):
     # Usage count computed via WorkflowNodeDB join
     crm = next(t for t in body["base_tools"] if t["name"] == "crm_lookup")
     assert crm["usage_count"] == 1
-    # Contract-ready Phase 1.2 / 1.5 metadata flags
-    assert body["configured_tools_feature_ready"] is False
+    # STORY-AGENT-002 live; Phase 1.5 MCP client connector still pre-005
+    assert body["configured_tools_feature_ready"] is True
     assert body["mcp_servers_feature_ready"] is False
     # Zero secret values or secret_to_non_admin keys leaked
     raw_text = json.dumps(body)

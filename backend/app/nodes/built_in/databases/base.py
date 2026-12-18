@@ -1,29 +1,120 @@
 import abc
 import json
-import time
-from typing import Any, Dict, Optional, List
+import re
+from typing import Any, Dict, List, Optional
 import structlog
-import jinja2  # Already in project
 
 from ...base import BaseNode
 from app.core.types.common import NodeInput, NodeOutput
 
 logger = structlog.get_logger(__name__)
 
+# Matches either a single-quoted SQL string literal (skipped) or a :named placeholder
+# (excluding PostgreSQL ::type casts).
+_NAMED_PARAM_TOKEN_RE = re.compile(
+    r"('(?:''|[^'])*')|(?<!:):([A-Za-z_][A-Za-z0-9_]*)"
+)
+
+# Strips an optional leading WHERE keyword (case-insensitive) from condition strings.
+_LEADING_WHERE_RE = re.compile(r"^\s*WHERE\s+", re.IGNORECASE)
+
+# Detects forbidden SELECT * / SELECT DISTINCT * / SELECT alias.* in raw SQL (outside string literals).
+_WILDCARD_SELECT_RE = re.compile(
+    r"\bSELECT\s+(?:DISTINCT\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?\*(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+
 class DBExecutor(BaseNode, abc.ABC):
     """
-    Abstract base for all Database Executor nodes.
-    Concrete implementations (PostgresDBExecutor, etc.) only load their specific driver.
-    Fully aligned with BaseNode contract, InputContract validation, and MELT observability.
+    Abstract base for all SQL Database Executor nodes.
+
+    Hoists unified SQL query generation, explicit-column enforcement (no ``SELECT *``),
+    and ``:named`` runtime parameter compilation so every SQL dialect (MySQL, SQLite,
+    PostgreSQL, etc.) shares one identical ``input_contract`` and execution flow.
+
+    Plugin Author Guide
+    -------------------
+    To add a new SQL database node, subclass ``DBExecutor`` and define:
+      1. ``db_type`` (e.g. ``"postgres"``, ``"mysql"``, ``"sqlite"``)
+      2. ``placeholder_style``:
+         - ``"qmark"``   -> ``?``       (SQLite)
+         - ``"format"``  -> ``%s``      (MySQL / psycopg2)
+         - ``"numeric"`` -> ``$1, $2``  (PostgreSQL / asyncpg)
+      3. ``identifier_quote`` (``'"'`` for SQLite/Postgres, ``'`'`` for MySQL)
+      4. ``get_connection(connection_config)``
+      5. ``execute_query(connection, query, query_type, params=None)``
+
+    Runtime Input Examples (``input_contract`` v2.0)
+    ------------------------------------------------
+    ``params`` always supplies runtime values bound to ``:named`` placeholders.
+
+    1. SELECT (``columns`` required; ``*`` is forbidden; ``limit`` defaults to 100):
+       ```json
+       {
+         "query_type": "select",
+         "table_name": "users",
+         "columns": ["id", "name", "email"],
+         "condition": "status = :status AND age >= :min_age",
+         "params": {"status": "active", "min_age": 21},
+         "limit": 50
+       }
+       ```
+
+    2. INSERT (``values`` key-value map required):
+       ```json
+       {
+         "query_type": "insert",
+         "table_name": "users",
+         "values": {"name": "Alice", "email": "alice@example.com", "status": "active"}
+       }
+       ```
+
+    3. UPDATE (``values`` and ``condition`` required):
+       ```json
+       {
+         "query_type": "update",
+         "table_name": "users",
+         "values": {"status": "inactive"},
+         "condition": "id = :id",
+         "params": {"id": 42}
+       }
+       ```
+
+    4. DELETE (``condition`` required):
+       ```json
+       {
+         "query_type": "delete",
+         "table_name": "users",
+         "condition": "id = :id",
+         "params": {"id": 42}
+       }
+       ```
+
+    5. RAW SQL (``query`` with ``:named`` placeholders; ``SELECT *`` forbidden):
+       ```json
+       {
+         "query_type": "raw",
+         "query": "SELECT id, name FROM users WHERE status = :status LIMIT 25",
+         "params": {"status": "active"}
+       }
+       ```
     """
 
     db_type: str = "generic_db"
+    placeholder_style: str = "qmark"  # "qmark" (?), "format" (%s), or "numeric" ($1)
+    identifier_quote: str = '"'
+    default_select_limit: int = 100
+
     category: str = "database"
     node_type: str = "NODE"
     group: str = "Data"
-    icon="database"
-    description: str = "Abstract base for database executor nodes. Concrete implementations must define their own connection and execution logic."
-    version: str = "1.0"
+    icon: str = "database"
+    description: str = (
+        "Abstract base for SQL database executor nodes. "
+        "Provides unified parameterized SQL generation and :named runtime parameter binding."
+    )
+    version: str = "2.0"
 
     def __init__(self, **data):
         super().__init__(**data)
@@ -37,24 +128,19 @@ class DBExecutor(BaseNode, abc.ABC):
         """Additional DB-specific validation beyond contract."""
         props = inp.config or self.properties
 
-        # Check connection
         has_connection = False
         if props.get("connection"):
             has_connection = True
-        elif any(k in props for k in ["host", "database", "path", "user"]):
+        elif any(k in props for k in ["host", "database", "path", "user", "username"]):
             has_connection = True
         elif self.db_type == "sqlite":
             has_connection = True
 
-        missing = []
         if not has_connection:
-            missing.append("connection")
-
-        if missing:
             error = {
                 "error_code": "VALIDATION_ERROR",
-                "error_message": f"Missing mandatory DB fields: {missing}",
-                "status": "failure"
+                "error_message": "Missing mandatory DB fields: ['connection']",
+                "status": "failure",
             }
             self.logger.warning("db_validation_failed", **error, trace_id=inp.trace_id)
             return NodeOutput(
@@ -63,137 +149,249 @@ class DBExecutor(BaseNode, abc.ABC):
                 status="failure",
                 error_message=error["error_message"],
                 error_code=400,
-                metadata=error
+                metadata=error,
             )
         return None
 
-    def _render_query(self, query_template: str, params: Dict[str, Any]) -> str:
-        """Safe Jinja templating (leverages existing project support)."""
-        try:
-            template = jinja2.Template(query_template, autoescape=True)
-            return template.render(**params)
-        except Exception as e:
-            raise ValueError(f"Query template render failed: {str(e)}")
+    def _quote_identifier(self, identifier: str) -> str:
+        """Quotes a table or column identifier to prevent SQL injection."""
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise ValueError("Identifier must be a non-empty string.")
+        cleaned = identifier.strip()
+        if "*" in cleaned:
+            raise ValueError("Wildcard '*' is not allowed; specify explicit column names.")
+        q = self.identifier_quote
+        return f"{q}{cleaned.replace(q, q + q)}{q}"
+
+    def _placeholder_for(self, index: int) -> str:
+        """Returns the driver-specific positional placeholder for 1-based index."""
+        if self.placeholder_style == "qmark":
+            return "?"
+        if self.placeholder_style == "format":
+            return "%s"
+        if self.placeholder_style == "numeric":
+            return f"${index}"
+        raise ValueError(f"Unsupported placeholder_style: {self.placeholder_style}")
+
+    def _compile_named_params(
+        self,
+        sql_fragment: str,
+        params: Optional[Dict[str, Any]],
+        start_index: int = 1,
+    ) -> tuple[str, List[Any]]:
+        """
+        Rewrites ``:name`` placeholders into driver-specific positional placeholders
+        and returns ``(compiled_sql, ordered_values)``.
+
+        Single-quoted SQL string literals (e.g. ``'12:30:00'``) and PostgreSQL casts
+        (e.g. ``::integer``) are preserved untouched.
+        """
+        param_map = params if isinstance(params, dict) else {}
+        bound_values: List[Any] = []
+        counter = start_index
+
+        def _replace(match: re.Match) -> str:
+            nonlocal counter
+            literal = match.group(1)
+            if literal is not None:
+                return literal
+            param_name = match.group(2)
+            if param_name not in param_map:
+                raise ValueError(f"Missing runtime parameter ':{param_name}' in params.")
+            bound_values.append(param_map[param_name])
+            token = self._placeholder_for(counter)
+            counter += 1
+            return token
+
+        compiled = _NAMED_PARAM_TOKEN_RE.sub(_replace, sql_fragment)
+        return compiled, bound_values
+
+    def _strip_string_literals(self, sql: str) -> str:
+        """Replaces single-quoted literals with empty quotes for safe structural checks."""
+        return re.sub(r"'(?:''|[^'])*'", "''", sql)
+
+    def _validate_no_wildcard_select(self, sql: str) -> None:
+        """Rejects SELECT * queries to avoid latency and over-exposure security issues."""
+        scrubbed = self._strip_string_literals(sql)
+        if _WILDCARD_SELECT_RE.search(scrubbed):
+            raise ValueError(
+                "Wildcard 'SELECT *' is not allowed due to latency and security risks; "
+                "specify explicit column names."
+            )
+
+    def _normalize_condition(self, condition: str) -> str:
+        """Strips an optional leading WHERE keyword so both 'WHERE x = :x' and 'x = :x' work."""
+        return _LEADING_WHERE_RE.sub("", condition.strip()).strip()
+
+    async def _generate_sql_query(
+        self,
+        query_type: str,
+        table_name: Optional[str] = None,
+        columns: Optional[List[str]] = None,
+        values: Optional[Dict[str, Any]] = None,
+        condition: Optional[str] = None,
+        params: Optional[Dict[str, Any]] = None,
+        limit: Optional[int] = None,
+        raw_query: Optional[str] = None,
+    ) -> tuple[str, List[Any]]:
+        """
+        Unified SQL builder shared by all SQL database nodes.
+
+        Generates a parameterized SQL statement and an ordered list of bind values
+        using the subclass's ``placeholder_style`` and ``identifier_quote``.
+        """
+        if not query_type or not isinstance(query_type, str):
+            raise ValueError("query_type is required.")
+
+        q_type = query_type.strip().lower()
+
+        if q_type == "raw":
+            if not raw_query or not isinstance(raw_query, str) or not raw_query.strip():
+                raise ValueError("query is required when query_type is 'raw'.")
+            self._validate_no_wildcard_select(raw_query)
+            return self._compile_named_params(raw_query.strip(), params)
+
+        if q_type not in {"select", "insert", "update", "delete"}:
+            raise ValueError(f"Unsupported query_type: {query_type}")
+
+        if not table_name or not isinstance(table_name, str) or not table_name.strip():
+            raise ValueError("table_name is required.")
+
+        quoted_table = self._quote_identifier(table_name)
+
+        if q_type == "select":
+            if not columns or not isinstance(columns, list):
+                raise ValueError(
+                    "columns is required for SELECT; wildcard '*' is not allowed. "
+                    "Provide explicit column names, e.g. [\"id\", \"name\"]."
+                )
+            quoted_cols = [self._quote_identifier(col) for col in columns]
+            sql = f"SELECT {', '.join(quoted_cols)} FROM {quoted_table}"
+            sql_params: List[Any] = []
+
+            if condition and str(condition).strip():
+                norm_cond = self._normalize_condition(str(condition))
+                compiled_cond, cond_params = self._compile_named_params(norm_cond, params)
+                sql += f" WHERE {compiled_cond}"
+                sql_params.extend(cond_params)
+
+            # Enforce a positive integer LIMIT on SELECT (default 100) to prevent unbounded scans.
+            effective_limit = self.default_select_limit if limit is None else limit
+            if isinstance(effective_limit, bool) or not isinstance(effective_limit, int) or effective_limit <= 0:
+                raise ValueError("limit must be a positive integer.")
+            sql += f" LIMIT {effective_limit}"
+            return sql, sql_params
+
+        if q_type == "insert":
+            if not values or not isinstance(values, dict):
+                raise ValueError(
+                    "values must be a non-empty object mapping column names to values for INSERT."
+                )
+            col_names = list(values.keys())
+            col_vals = list(values.values())
+            quoted_cols = [self._quote_identifier(c) for c in col_names]
+            placeholders = [self._placeholder_for(i) for i in range(1, len(col_vals) + 1)]
+            sql = (
+                f"INSERT INTO {quoted_table} ({', '.join(quoted_cols)}) "
+                f"VALUES ({', '.join(placeholders)})"
+            )
+            return sql, col_vals
+
+        if q_type == "update":
+            if not values or not isinstance(values, dict):
+                raise ValueError(
+                    "values must be a non-empty object mapping column names to values for UPDATE."
+                )
+            if not condition or not str(condition).strip():
+                raise ValueError("condition (WHERE clause) is required for UPDATE.")
+
+            col_names = list(values.keys())
+            col_vals = list(values.values())
+            set_clauses = [
+                f"{self._quote_identifier(c)} = {self._placeholder_for(i)}"
+                for i, c in enumerate(col_names, start=1)
+            ]
+            norm_cond = self._normalize_condition(str(condition))
+            compiled_cond, cond_params = self._compile_named_params(
+                norm_cond, params, start_index=len(col_vals) + 1
+            )
+            sql = f"UPDATE {quoted_table} SET {', '.join(set_clauses)} WHERE {compiled_cond}"
+            return sql, col_vals + cond_params
+
+        # q_type == "delete"
+        if not condition or not str(condition).strip():
+            raise ValueError("condition (WHERE clause) is required for DELETE.")
+        norm_cond = self._normalize_condition(str(condition))
+        compiled_cond, cond_params = self._compile_named_params(norm_cond, params)
+        sql = f"DELETE FROM {quoted_table} WHERE {compiled_cond}"
+        return sql, cond_params
 
     @abc.abstractmethod
     async def get_connection(self, connection_config: Dict[str, Any]):
-        """Return connection / engine. Supports pooling from node properties."""
+        """Return a DB connection / engine using node connection properties."""
         pass
 
     @abc.abstractmethod
-    async def execute_query(self, connection, query: str, query_type: str,columns: Optional[str]= None, params: Optional[Any] = None) -> Any:
-        """DB-specific execution with parameterization (prevents SQL injection)."""
-        pass
-
-    @abc.abstractmethod
-    async def _generate_sql_query(
+    async def execute_query(
         self,
-        field_names: List[str],
-        field_values: List[Any],
-        table_name: str,
+        connection,
+        query: str,
         query_type: str,
-        condition: Optional[str] = None,
-        condition_params: Optional[List[Any]] = None
-    ) -> tuple[str, List[Any]]:
-        """Generates parameterized SQL query and list of parameters for safe execution."""
+        params: Optional[Any] = None,
+    ) -> Any:
+        """DB-specific execution with positional parameterization (prevents SQL injection)."""
         pass
 
-    def _get_values_from_params(self, columns: Optional[str]= None, params: Optional[Any] = None) -> tuple[list[str], list[Any]]:
-        """ Converts dict params to list of values."""
-        values =[]
-        # Iterate through the list of tuples
-        for tup in params:
-            # Ensure tuple is not empty and first element is a dictionary
-            if tup and isinstance(tup, dict):
-                record = tup
-                extracted_values = []
-                for key in columns:
-                    # Use .get() to avoid KeyError if key is missing
-                    extracted_values.append(record.get(key, None))
-                values.append(extracted_values)
-                print(f"Extracted in order {columns}: {extracted_values}")
-            else:
-                print("Invalid tuple format or missing dictionary.")
-        return values
-        
     async def execute(self, inp: NodeInput) -> NodeOutput:
         """
-        Unified execution flow for database executor nodes.
-        Handles connection management, query resolution, execution, logging, and error handling.
+        Unified execution flow for all SQL database executor nodes.
+        Resolves config/runtime inputs, compiles parameterized SQL, executes, and closes connection.
         """
         trace_id = inp.trace_id
-
         self.logger.info("db_node_execution_started", trace_id=trace_id, node_name=self.name, db_type=self.db_type)
 
-        # 1. Parse flat JSON payload directly from inp.data
         try:
             data = json.loads(inp.data) if inp.data else {}
         except (json.JSONDecodeError, TypeError):
             data = {}
 
-        # Extract configuration and parameters
         config = inp.config or {}
         connection_config = config.get("connection") or config
 
-        def get_param(key: str):
+        def get_field(key: str):
             if isinstance(data, dict) and data.get(key) is not None:
                 return data.get(key)
             return config.get(key)
 
-        query_type = get_param("query_type")
-        table_name = get_param("table_name")
-        raw_query = get_param("query")
+        query_type = get_field("query_type")
+        table_name = get_field("table_name")
+        columns = get_field("columns")
+        values = get_field("values")
+        condition = get_field("condition")
+        limit = get_field("limit")
+        raw_query = get_field("query")
+        # Runtime params take precedence; merge config defaults if both are dicts.
+        cfg_params = config.get("params") if isinstance(config.get("params"), dict) else {}
+        rt_params = data.get("params") if isinstance(data, dict) and isinstance(data.get("params"), dict) else {}
+        params = {**cfg_params, **rt_params} if (cfg_params or rt_params) else None
 
-        # 4. Acquire Connection and Execute
         conn = None
         try:
-            field_names = None
-            field_values = None
-            if isinstance(data, dict):
-                field_names = data.get("columns") or data.get("field_names")
-                field_values = data.get("values") or data.get("field_values")
-                if not field_names and not field_values and isinstance(data.get("fields"), dict):
-                    field_names = list(data["fields"].keys())
-                    field_values = list(data["fields"].values())
-            if not field_names:
-                field_names = config.get("columns") or config.get("field_names")
-            if not field_values:
-                field_values = config.get("values") or config.get("field_values")
+            query, bound_params = await self._generate_sql_query(
+                query_type=query_type,
+                table_name=table_name,
+                columns=columns,
+                values=values,
+                condition=condition,
+                params=params,
+                limit=limit,
+                raw_query=raw_query,
+            )
+            conn = await self.get_connection(connection_config)
+            self.logger.info("db_query_executing", trace_id=trace_id, query_type=query_type)
+            result = await self.execute_query(conn, query, query_type, bound_params)
+            self.logger.info("db_query_executed_successfully", trace_id=trace_id, query_type=query_type)
 
-            condition = get_param("condition")
-            condition_params = get_param("condition_params")
-
-            q_type_norm = (query_type or "").strip().lower()
-            if q_type_norm in {"raw", "custom"} or (raw_query and not table_name):
-                rendered_query = self._render_query(raw_query or "", data if isinstance(data, dict) else {})
-                params = (data.get("params") if isinstance(data, dict) else None) or config.get("params")
-                conn = await self.get_connection(connection_config)
-                result = await self.execute_query(conn, rendered_query, query_type or "raw", params)
-            else:
-                query, params = await self._generate_sql_query(
-                    table_name=table_name,
-                    query_type=query_type,
-                    columns=field_names,
-                    values=field_values,
-                    condition=condition,
-                    condition_params=condition_params
-                )
-                if query:
-                    conn = await self.get_connection(connection_config)
-                    self.logger.info("db_query_executing", trace_id=trace_id, query_type=query_type)
-                    result = await self.execute_query(conn, query, query_type, params)
-                    self.logger.info("db_query_executed_successfully", trace_id=trace_id, query_type=query_type)
-                else:
-                    self.logger.info("db_query_not_formed", trace_id=trace_id)
-                    return NodeOutput(
-                        trace_id=trace_id,
-                        data=json.dumps({"error": "SQL query could not be generated"}),
-                        status="failure",
-                        error_message="SQL query could not be generated",
-                        error_code=500,
-                    )
-
-            # 5. Format success response directly as JSON matching output_contract (PRD-EXEC-001 / FE-9)
             output_payload = (
                 {"rows": result, "rowcount": len(result)}
                 if isinstance(result, list) and self.output_contract
@@ -206,7 +404,11 @@ class DBExecutor(BaseNode, abc.ABC):
                 metadata={
                     "query_type": query_type,
                     "db_type": self.db_type,
-                    "row_count": len(result) if isinstance(result, list) else (result.get("rowcount", 0) if isinstance(result, dict) else 0)
+                    "row_count": (
+                        len(result)
+                        if isinstance(result, list)
+                        else (result.get("rowcount", 0) if isinstance(result, dict) else 0)
+                    ),
                 },
             )
 

@@ -6,13 +6,12 @@ Read this index first when running the `product-manager` skill. Open **only** th
 
 | ID / Tag | File | Scope, Stories & Key Touchpoints |
 | --- | --- | --- |
-| `PRD-EXEC-001` / `FE-9` | [prd_workflow_execution_engine.md](./prd_workflow_execution_engine.md) | Core workflow execution engine, property precedence, per-node isolated I/O protocol, flat JSON contracts, ancestor tree field mapper |
-| `EPIC-AGENT-001` | [epic_agent_framework_and_studio_control_panel.md](./epic_agent_framework_and_studio_control_panel.md) | Enterprise Agent Framework, single-purpose tools, MCP support, unified `/studio` control panel & asset catalog |
+| `EPIC-RESOURCE-001` | [epic_unified_resource_tool_hitl_model.md](./epic_unified_resource_tool_hitl_model.md) | **Canonical Architecture SOT:** Base Nodes only (`nodes`, zero `system_properties`), Tier-1 `tenant_resources`, live-inheriting versioned Tier-2 `tenant_tools`/`tool_versions`, `agent_tool_bindings`, tenant `categories`, and unified `pending_actions` HITL (SLA/MTTR) |
+| `PRD-EXEC-001` / `FE-9` | [prd_workflow_execution_engine.md](./prd_workflow_execution_engine.md) | Core workflow execution engine, updated 5-layer property resolution (`EPIC-RESOURCE-001`), per-node isolated I/O protocol, flat JSON contracts, ancestor tree field mapper |
+| `EPIC-AGENT-001` | [epic_agent_framework_and_studio_control_panel.md](./epic_agent_framework_and_studio_control_panel.md) | Enterprise Agent Framework, MCP support, unified `/studio` control panel & asset catalog (`STORY-AGENT-002` storage superseded by `EPIC-RESOURCE-001`) |
 | `EPIC-PROPS-CONTRACT-001` | [epic_contract_definitions.md](./epic_contract_definitions.md) | Input/output contract schemas, `PropertiesPanel.tsx` & `FieldMapperModal.tsx` mapping protocol, `STORY-TRIGGER-CONTRACT-001` (`api_webhook_agent`) |
-| `EPIC-LLM-001` | [epic_llm_nodes.md](./epic_llm_nodes.md) | Standardized LLM nodes (`STORY-LLM-001..003`), `system_properties` lock, profile binding, `BaseLLMNode` assembly |
 | `EPIC-NLP-001` | [epic_nlp_query_analyzer.md](./epic_nlp_query_analyzer.md) | Engine-agnostic NER node (`STORY-NLP-PROVIDER-002`, `STORY-NLP-NER-003`, `STORY-NLP-UI-004`), LLM fallback |
-| Custom Nodes (Phase 2) | [epic_custom_node_publishing.md](./epic_custom_node_publishing.md) | 3-tier plugin path, dynamic loader, `POST/GET/DELETE /nodes`, `sync_workflows_runnability` auditor |
-| Customer Nodes | [epic_customer_nodes.md](./epic_customer_nodes.md) | Tenant onboarding node assignment, `/admin/nodes`, role-scoped node contract inheritance |
+| Custom Nodes (Phase 2) | [epic_custom_node_publishing.md](./epic_custom_node_publishing.md) | Path-B custom plugins (disabled by default; System Admin opt-in), dynamic loader, `sync_workflows_runnability` auditor |
 | Multiple Triggers | [epic_multiple_triggers.md](./epic_multiple_triggers.md) | Multiple trigger entry points and runtime trigger routing per workflow |
 | Node Relabeling | [epic_node_relabeling.md](./epic_node_relabeling.md) | Custom node display labels on React Flow canvas (`CustomNode.tsx`) |
 | Content Guard | [epic_unified_content_guard.md](./epic_unified_content_guard.md) | Unified Content Guard node, config blending, thread-safe pattern & PII guardrails |
@@ -53,3 +52,10 @@ Read this index first when running the `product-manager` skill. Open **only** th
 | --- | --- | --- |
 | AWS ECS Plan | [deployment_plan_aws_ecs.md](./deployment_plan_aws_ecs.md) | Container inventory, VPC/ALB/ECS Fargate architecture, secrets, and storage plan |
 | Low-Cost Cloud Eval | [aws_cheaper_alternatives_evaluation.md](./aws_cheaper_alternatives_evaluation.md) | Cost/architecture comparison of DigitalOcean, Railway, Render, and Fly.io vs AWS ECS |
+
+## 6. Deprecated / Superseded Epics (Historical Reference Only)
+
+| ID / Tag | File | Superseded By & Reason |
+| --- | --- | --- |
+| Customer Nodes | [epic_customer_nodes.md](./epic_customer_nodes.md) | **Superseded by `EPIC-RESOURCE-001`** — 1-to-1 `customer_nodes.properties` replaced by `tenant_capability_entitlements` + 1-to-many `tenant_resources`. |
+| `EPIC-LLM-001` | [epic_llm_nodes.md](./epic_llm_nodes.md) | **Superseded by `EPIC-RESOURCE-001`** — System Admin `nodes.system_properties` lock removed; Tenant Admin owns all tenant properties. Standardized LLM `context` & `output_contract` carried forward in `EPIC-RESOURCE-001` Section 4.5. |

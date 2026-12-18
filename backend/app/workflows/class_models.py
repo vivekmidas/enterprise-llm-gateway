@@ -28,5 +28,5 @@ class WorkflowDefinition(BaseModel):
     tags: List[str] = Field(default_factory=list)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
     model_config = ConfigDict(extra='allow')
-    user_id: str
+    user_id: Optional[str] = None
     customer_id: Optional[str] = None

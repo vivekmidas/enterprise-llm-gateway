@@ -7,12 +7,11 @@
 * **Version:** 1.0.0 (Living Document)
 * **Target Release:** v0.5.0 (Phase 1 MVP) → v0.6.0 (Phase 2) → v0.7.0 (Phase 3)
 * **Related Epics & PRDs:**
+  * [Epic: Unified Base Nodes, Tenant Resources, Versioned Tools & HITL (`EPIC-RESOURCE-001`)](file:///Users/vivekjain/projects/enterprise-llm-gateway/epic/epic_unified_resource_tool_hitl_model.md) *(Canonical Data Model SOT for `STORY-AGENT-002`, `003`, `011`, `012`)*
   * [PRD: Workflow Execution Engine (`PRD-EXEC-001`)](file:///Users/vivekjain/projects/enterprise-llm-gateway/epic/prd_workflow_execution_engine.md)
-  * [Epic: Standardized LLM Nodes (`EPIC-LLM-001`)](file:///Users/vivekjain/projects/enterprise-llm-gateway/epic/epic_llm_nodes.md)
-  * [Epic: Simple Customer Node Assignment & Onboarding Scoping](file:///Users/vivekjain/projects/enterprise-llm-gateway/epic/epic_customer_nodes.md)
   * [Epic: Workflow Observability, Run Control, and Multi-Version Commits](file:///Users/vivekjain/projects/enterprise-llm-gateway/epic/epic_workflow_observability_control.md)
   * [Epic: Tenant & Owner Scoped Observability Logging](file:///Users/vivekjain/projects/enterprise-llm-gateway/epic/epic_tenant_scoped_logging.md)
-  * [Epic: Independent Custom Node Publishing](file:///Users/vivekjain/projects/enterprise-llm-gateway/epic/epic_custom_node_publishing.md)
+  * [Epic: Independent Custom Node Publishing](file:///Users/vivekjain/projects/enterprise-llm-gateway/epic/epic_custom_node_publishing.md) *(Path B custom plugins — disabled by default)*
 
 ---
 
@@ -189,20 +188,49 @@ flowchart TB
 
 ---
 
-#### `STORY-AGENT-002` — Base Tools → Single-Purpose Configured Tools & LLM Tool Adapter
-**Goal:** Reframe action/capability nodes as **Base Tools** and allow Designers/Admins to configure reusable, single-purpose **Tools** that work seamlessly in both deterministic workflows and autonomous agents.
+#### `STORY-AGENT-002` — Base Tools → Single-Purpose Configured Tools, Category Alignment & Anthropic MCP Exposure
 
-**Functional & UX Requirements:**
-1. **Taxonomy Alignment in UI:** Sidebar and catalogs group items into **Triggers**, **Models / LLMs**, **Tools**, and **Agents & Guardrails**.
-2. **Single-Purpose Tool Creation Flow (Wizard / Modal from Studio or Builder):**
-   * Step 1: Select an entitled **Base Tool** (e.g., *CRM*, *Database*, *External API*, *Email*, *Knowledge Retrieval*, *Custom Plugin*).
-   * Step 2: Define **Tool Identity** — Name (e.g., *Get Customer Tickets*), Machine Slug (`get_customer_tickets`), and clear plain-English **Purpose Description** (used by the LLM to understand *what* the tool does and *when* to call it).
-   * Step 3: **Parameter Binding Table** — Lists every input parameter from the Base Tool's input contract. For each parameter, the designer selects:
-     * **Locked (Fixed Value):** Pre-filled by designer/admin (e.g., endpoint URL, table name, Slack channel, credentials); completely hidden from the LLM at runtime.
-     * **Dynamic (LLM / Caller Supplied):** Exposed to the LLM with an editable plain-English parameter description, data type, required flag, and optional default value.
-   * Step 4: **Test Tool** button — Executes the configured tool with sample dynamic inputs and displays validated output before saving.
-3. **Automatic LLM Tool Specification Generation:** The platform automatically compiles each saved single-purpose Tool's name, purpose description, and exposed dynamic parameters into the standard tool schema understood by LLMs.
-4. **Governance & Contract Inheritance:** Every tool call — whether triggered by a deterministic workflow or an autonomous Agent — executes through the standard node lifecycle: tenant entitlement verification, immutable system property enforcement, input/output contract validation, and telemetry capture.
+> [!IMPORTANT]
+> **Architecture Alignment (`EPIC-RESOURCE-001`):** The cloned-`NodeDB` storage mechanism below (`is_configured_tool = True` on `nodes`, `NodesRegistry._load_cloned_nodes_from_db`) is **superseded** by [`EPIC-RESOURCE-001`](./epic_unified_resource_tool_hitl_model.md): `nodes` stores Base Node blueprints only (zero `system_properties`), Tenant Admins create Tier-1 `tenant_resources`, and Configured Tools live in `tenant_tools` + immutable `tool_versions` with live parent inheritance. The `/studio/tools` UX, functional `CategoryDB` alignment, and Anthropic MCP exposure (`POST /api/mcp`) remain active.
+
+**Goal:** Reframe action/capability nodes as **Base Tools** and allow Workflow Designers, Tenant Admins, and System Admins to create reusable, single-purpose **Configured Tools** inside `/studio/tools` by repurposing the platform's cloned-node architecture (`NodesRegistry.register_cloned_node`) — ensuring every Node and Tool attaches to a valid `CategoryDB` category, reusing `/workflow-builder` as-is, and optionally exposing tools via Anthropic's Model Context Protocol (MCP).
+
+**Approved Implementation Decisions (Signed Off — Zero UI/CTR Drift):**
+* **Single Management Hub (`/studio/tools` Only — No Extra Routes or Canvas CTAs):**
+  * **No** `Create Tool` button on `PropertiesPanel.tsx` and **no** changes to `/studio/workflows` or new `/studio/tools/new` sub-routes.
+  * All Tool creation and editing happens strictly inside `/studio/tools` via a clean slide-over drawer triggered by the existing **`+ Create Tool`** button on Base Tools (`/studio/tools?subtab=base-mcp`), the **`+ Create Tool`** / **`Edit`** actions on `/studio/tools?subtab=configured`, and `StudioTopBar` **`+ Create → Configure New Tool`** (`/studio/tools?subtab=configured&action=create`).
+  * **100% Workflow Builder Reuse (`/workflow-builder`):** Once saved with a `CategoryDB` category, Configured Tools automatically appear in `AgentSidebar.tsx` under their category (badged `TOOL`). Dragging a Tool onto the canvas reuses the existing `PropertiesPanel.tsx` and builder execution/testing with zero duplicate UI.
+* **100% `CategoryDB` Attachment Across All Nodes & Tools:**
+  * Seed missing canonical `CategoryDB` rows (`fence` = *Safety Guardrails*, `cloud` = *External APIs & Cloud*, `tools` = *Tools & Integrations*) with icons and colors, backfill orphaned `NodeDB.category` rows (`fence`, `cloud`, `tools`, `test`, legacy `"1".."6"`), and require a valid `CategoryDB` category on every Node and Configured Tool.
+* **System-Wide (`system_admin`) & Tenant-Scoped Tools:**
+  * `workflow_designer` and `tenant_admin` create Tenant-Scoped Tools (`NodeDB.customer_id = <tenant_id>`, tenant-shared by default; edit/delete restricted to Creator, Tenant Admin, or System Admin).
+  * `system_admin` can create either Tenant-Scoped Tools (when a tenant is selected) or **System-Wide Global Tools** (`NodeDB.customer_id = NULL`), which are authorized per tenant via `/admin` → Customers → `Manage Nodes` (`customer_nodes`), consistent with `epic_customer_nodes.md`.
+* **Property & Secret Governance (`user_properties` vs. `input_contract`):**
+  * **Workflow Designers:** Inherit tenant-configured secret `user_properties` (`password`, `api_key`, `token`, `secret`) masked (`••••••••`) from the parent Base Node; edit non-secret `user_properties`, select `CategoryDB`, set LLM Purpose, and bind `input_contract` fields as **Locked (Fixed)** or **Dynamic (Exposed)**.
+  * **Tenant Admins & System Admins:** Can edit all `user_properties` including credentials/secrets.
+* **Explicit `Expose to MCP` Button (Anthropic Standard):**
+  * Each Configured Tool row/card in `/studio/tools?subtab=configured` includes an explicit **`Expose to MCP`** button (`is_mcp_exposed`, off by default; gated to Tenant Admin & System Admin) plus an **`MCP JSON`** viewer/copy modal showing the canonical Anthropic MCP `Tool` descriptor (`{ name, description, inputSchema }`) and Gateway MCP endpoint (`/api/mcp`).
+  * Backend serves Anthropic-compliant MCP JSON-RPC 2.0 on `POST /api/mcp` (`initialize`, `tools/list`, `tools/call`) authenticated by Tenant Bearer API Key (`gw_live_...`), returning only tools that are both tenant-enabled and `is_mcp_exposed = True`.
+* **Popout Test Drawer with Status, Formatted JSON & Copy:**
+  * Clicking **`Test`** opens a popout slide-over drawer with pre-seeded formatted JSON input (+ **Format** & **Copy JSON** buttons), execution status badge (`Completed` / `Failed`) + latency (`ms`), and pretty-formatted JSON output with a 1-click **Copy JSON** button. Honors parent Base Node `allow_node_testing` for `workflow_designer` (always allowed for `tenant_admin` / `system_admin`).
+
+**Backend API, Schema & Runtime Requirements:**
+1. **Additive `NodeDB` Columns & `CategoryDB` Integrity:**
+   * Additive columns on `NodeDB`: `is_configured_tool` (`Boolean`, default `False`, indexed), `parent_node_name` (`String(255)`, nullable, indexed), `tool_slug` (`String(255)`, nullable), `locked_inputs` (`JSON`, nullable), `is_mcp_exposed` (`Boolean`, default `False`, indexed), `created_by` (`String(36)`, nullable, indexed), `created_at` (`String(100)`), `updated_at` (`String(100)`).
+   * Clean LLM/MCP slug `tool_slug` (`get_customer_tickets`) paired with deterministically namespaced `NodeDB.name` (`tool_{short_tenant}_{tool_slug}` or `tool_global_{tool_slug}`).
+   * Startup hydration via unparked `NodesRegistry._load_cloned_nodes_from_db()` strictly for `is_configured_tool == True` rows (`manifest.json` stays immutable SOT for Base Nodes).
+2. **Configured Tools & Anthropic MCP Endpoints:**
+   * `POST /api/studio/tools/configured` — Create Configured Tool (`extra="forbid"` DTO).
+   * `GET /api/studio/tools/configured/{tool_id}` — Get full tool config, parameter bindings, masked secrets, and Anthropic MCP + LLM function-calling specs.
+   * `PUT /api/studio/tools/configured/{tool_id}` — Update Tool config, category, bindings, or `is_enabled`.
+   * `PATCH /api/studio/tools/configured/{tool_id}/mcp` — Toggle `is_mcp_exposed` (Tenant Admin / System Admin).
+   * `POST /api/studio/tools/configured/{tool_id}/clone` — Duplicate an existing Configured Tool.
+   * `POST /api/studio/tools/configured/test` — Execute isolated Tool test merging properties + `locked_inputs` + dynamic JSON input.
+   * `DELETE /api/studio/tools/configured/{tool_id}` — Delete Tool, evict from `NodesRegistry`, and audit workflow runnability.
+   * `POST /api/mcp` — Anthropic MCP JSON-RPC 2.0 server endpoint (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) scoped strictly to caller's tenant entitlements and `is_mcp_exposed == True`.
+3. **Runtime Lock Overlay & Parent Entitlement Cascade:**
+   * `BaseNode.run()` force-overlays `locked_inputs` onto `resolved_data` (`resolved_data = {**resolved_data, **locked_inputs}`) before `execute()` so neither LLM calls nor workflow mappings can tamper with locked values.
+   * Disabling either the Configured Tool or its `parent_node_name` Base Node in `customer_nodes` immediately hides the Tool and blocks execution (`403` / runtime halt).
 
 ---
 
@@ -287,8 +315,9 @@ flowchart TB
 
 ### Phase 3: Composable Enterprise Ecosystem & HITL
 
-* **`STORY-AGENT-010` — Workflow-as-a-Tool & Multi-Agent Delegation:** Allow publishing any deterministic workflow or specialized Agent as a single-purpose Tool callable by another orchestrator Agent.
+* **`STORY-AGENT-010` — Workflow-as-a-Tool, Portable Tool JSON Import/Export & Multi-Agent Delegation:** Allow publishing any deterministic workflow or specialized Agent as a single-purpose Tool callable by another orchestrator Agent, plus portable JSON copy/import/export across single-node and multi-step workflow tools.
 * **`STORY-AGENT-011` — Human-in-the-Loop (HITL) Approvals & OpenAPI Tool Importer:** Add tool risk classification (*Read-Only* vs. *Mutating/Sensitive*) with pause-and-approve workflows before executing sensitive actions, plus no-code OpenAPI/Swagger tool imports and per-tenant cost budgets.
+* **`STORY-AGENT-012` — Node & Configured Tool Edit Version History & Rollback:** Record immutable version snapshots (`v1, v2, ...`) on every node/tool edit with diff inspection and 1-click rollback.
 
 ---
 
@@ -315,7 +344,7 @@ Upon completing Phase 1, the product must cleanly pass the following 10-minute l
 | :--- | :--- |
 | **`PRD-EXEC-001` (`FE-9` Isolated I/O & Universal Response)** | Fully preserved. Agent Node participates in `FE-9` isolated per-node I/O and replaces `final_response` cleanly; full reasoning steps stay in execution trace storage rather than bloating synchronous API responses. |
 | **`EPIC-LLM-001` (Standardized LLM Nodes)** | Preserved for deterministic LLM nodes. **Alignment item to finalize before `STORY-AGENT-003` implementation:** Confirm exact role-permission boundaries for Agent Node prompts and model profile overrides between System Admin, Tenant Admin, and Workflow Designer (extending the existing 3-tier lock model). |
-| **`EPIC-CUSTOMER-NODES` (Tenant Entitlements)** | Directly reused. Single-purpose Tools inherit parent Base Tool tenant entitlements; MCP Servers follow the same tenant enablement model. |
+| **`EPIC-CUSTOMER-NODES` & `EPIC-NODE-SOT-001` (Tenant Entitlements & Manifest SOT)** | Directly reused and harmonized. Base Nodes remain strictly governed by `manifest.json` SOT, while `STORY-AGENT-002` unparks `NodesRegistry._load_cloned_nodes_from_db()` specifically for tenant-scoped **Configured Tools** (`is_configured_tool = True`), inheriting parent Base Tool tenant entitlements and credentials. |
 | **`EPIC-OBS-001` & Tenant-Scoped Logging** | Extended additively with nested agent reasoning steps; existing Stop, Replay, and tenant log partitioning remain intact. |
 
 ---

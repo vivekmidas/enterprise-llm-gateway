@@ -279,14 +279,13 @@ class NodesRegistry:
         await cls._load_customer_custom_plugins()
 
         # ======================================================================
-        # BLOCK COMMENT: PARKED CLONED NODE HYDRATION (MANIFEST SOT ENFORCEMENT)
-        # Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
+        # BLOCK COMMENT: CONFIGURED SINGLE-PURPOSE TOOL HYDRATION (STORY-AGENT-002)
         # Description:
-        #     UI/DB node cloning is parked/disabled; node extensions use shared
-        #     plugin directories with co-located manifest.json definitions.
+        #     Base Nodes remain strictly governed by manifest.json SOT.
+        #     Hydrates tenant-scoped and system-wide Configured Tools
+        #     (`NodeDB.is_configured_tool == True`) into `NodesRegistry._nodes`.
         # ======================================================================
-        # 4. Discover cloned / configured tenant nodes from NodeDB (EPIC-PROPS-CONTRACT-001 / STORY-PROPS-002)
-        # await cls._load_cloned_nodes_from_db()
+        await cls._load_cloned_nodes_from_db()
 
         # Log the "output" of the discovery process
         cls.logger.info(
@@ -378,6 +377,9 @@ class NodesRegistry:
 
         if not node.name or node.name == "base_node":
             return
+        # STORY-AGENT-002: Configured Tools are managed explicitly via Studio Tools CRUD
+        if getattr(node, "is_configured_tool", False):
+            return
 
         cls.logger.info("adding_node_to_db_started", node_name=node.name, version=node.version)
 
@@ -397,23 +399,38 @@ class NodesRegistry:
             else:
                 system_props_code = defn.get("system_properties") if defn.get("system_properties") is not None else []
 
-        # Map node category to the corresponding Category ID (preserving direct category IDs from manifest/DB)
-        node_category = str(getattr(node, "category", "") or "Node").strip()
-        known_category_ids = {"1", "2", "3", "4", "5", "6", "fence", "data", "cloud", "book", "voice", "brain", "key", "test"}
-        if node_category in known_category_ids:
-            category_id = node_category
-        elif node_category.lower() in ["guardrails", "safety guardrails"]:
-            category_id = "2"
-        elif node_category.lower() in ["external systems", "external"]:
-            category_id = "3"
-        elif node_category.lower() in ["data operations", "transform"]:
-            category_id = "4"
-        elif node_category.lower() in ["databases", "database"]:
-            category_id = "5"
-        elif node_category.lower() in ["triggers", "trigger"]:
-            category_id = "6"
+        # STORY-AGENT-002: Normalize every node category to a valid canonical CategoryDB.id
+        node_category = str(getattr(node, "category", "") or "").strip()
+        canonical_category_ids = {"book", "brain", "cloud", "data", "fence", "key", "text", "tools", "voice"}
+        lower_cat = node_category.lower()
+        if lower_cat in canonical_category_ids:
+            category_id = lower_cat
+        elif lower_cat in {"2", "guardrails", "safety guardrails", "guard"}:
+            category_id = "fence"
+        elif lower_cat in {"3", "external systems", "external", "test", "api"}:
+            category_id = "cloud"
+        elif lower_cat in {"4", "data operations", "transform", "nlp", "nlp & analysis"}:
+            category_id = "brain"
+        elif lower_cat in {"5", "databases", "database", "vectordb"}:
+            category_id = "data"
+        elif lower_cat in {"6", "triggers", "trigger"}:
+            category_id = "key"
         else:
-            category_id = "1"
+            hint = f"{node.name or ''} {getattr(node, 'group', '') or ''} {getattr(node, 'node_type', '') or ''}".lower()
+            if "nlp" in hint or "chunk" in hint or "sentiment" in hint or "transform" in hint:
+                category_id = "brain"
+            elif "guard" in hint:
+                category_id = "fence"
+            elif "rag" in hint or "knowledge" in hint:
+                category_id = "book"
+            elif "db" in hint or "sql" in hint or "vector" in hint:
+                category_id = "data"
+            elif "trigger" in hint or "webhook" in hint:
+                category_id = "cloud" if "api" in hint or "webhook" in hint else "key"
+            elif "llm" in hint or "openai" in hint or "gemini" in hint or "ollama" in hint:
+                category_id = "voice"
+            else:
+                category_id = "tools"
 
         raw_node_type = (node.node_type or "NODE").strip().upper()
         if raw_node_type == "DEFAULT" or not raw_node_type:
@@ -662,6 +679,9 @@ class NodesRegistry:
         color: Optional[str] = None,
         badge: Optional[str] = None,
         node_type: Optional[str] = None,
+        is_configured_tool: bool = False,
+        tool_slug: Optional[str] = None,
+        locked_inputs: Optional[Dict[str, Any]] = None,
     ) -> Optional[BaseNode]:
         import copy
         base_agent = cls.get_node(base_node_name)
@@ -720,9 +740,14 @@ class NodesRegistry:
                     instance.output_contract = copy.deepcopy(output_contract)
                     instance._definition_output_contract = copy.deepcopy(output_contract)
 
+            instance.is_configured_tool = bool(is_configured_tool)
+            instance.parent_node_name = str(base_node_name)
+            instance.tool_slug = tool_slug
+            instance.locked_inputs = copy.deepcopy(locked_inputs) if isinstance(locked_inputs, dict) else None
+
             await instance.init()
             cls._nodes[cloned_name] = instance
-            cls.logger.info("cloned_node_registered", cloned_name=cloned_name, base_node_name=base_node_name, customer_id=customer_id)
+            cls.logger.info("cloned_node_registered", cloned_name=cloned_name, base_node_name=base_node_name, customer_id=customer_id, is_configured_tool=is_configured_tool)
             return instance
         except Exception as e:
             cls.logger.error("failed_to_register_cloned_node", cloned_name=cloned_name, base_node_name=base_node_name, error=str(e))
@@ -737,13 +762,15 @@ class NodesRegistry:
 
         try:
             async with AsyncSessionLocal() as session:
-                result = await session.execute(select(NodeDB))
+                result = await session.execute(
+                    select(NodeDB).where(NodeDB.is_configured_tool == True)  # noqa: E712
+                )
                 db_nodes = result.scalars().all()
                 for db_node in db_nodes:
-                    if not db_node.name or db_node.name in cls._nodes:
+                    if not db_node.name:
                         continue
                     sys_dict = property_entries_to_dict(db_node.system_properties)
-                    base_node_name = sys_dict.get("__base_node__") or db_node.sub_label
+                    base_node_name = db_node.parent_node_name or sys_dict.get("__base_node__") or db_node.sub_label
                     if base_node_name and base_node_name in cls._nodes:
                         await cls.register_cloned_node(
                             cloned_name=db_node.name,
@@ -759,8 +786,11 @@ class NodesRegistry:
                             group=db_node.group,
                             icon=db_node.icon,
                             color=db_node.color,
-                            badge=db_node.badge,
+                            badge=db_node.badge or "Tool",
                             node_type=db_node.node_type,
+                            is_configured_tool=True,
+                            tool_slug=db_node.tool_slug,
+                            locked_inputs=db_node.locked_inputs if isinstance(db_node.locked_inputs, dict) else None,
                         )
         except Exception as e:
             cls.logger.error("error_loading_cloned_nodes_from_db", error=str(e))

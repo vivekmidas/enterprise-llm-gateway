@@ -2,8 +2,8 @@
     "name": "generic_mysql_query_executor",
     "label": "MySQL ",
     "node_type": "TOOL",
-    "description": "Executes SQL queries on MySQL databases. Supports parameterized queries and Jinja templating.",
-    "version": "1.0.5",
+    "description": "Executes parameterized SQL queries on MySQL databases using unified :named runtime parameters.",
+    "version": "2.0.1",
     "category": "database",
     "group": "Data",
     "icon": "database",
@@ -18,23 +18,25 @@
         {"key": "password", "type": "password", "label": "password", "value": "", "default": "", "description": "Database password"}
     ],
     "system_properties": [
-        {"key": "host", "type": "string", "label": "host", "value": "", "default": "", "description": "Database host / IP address"},
+        {"key": "host", "type": "string", "label": "host", "value": "", "default": "", "description": "Database host / IP address or qualified name"},
         {"key": "port", "type": "integer", "label": "port", "value": 3306, "default": 3306, "description": "Database port"},
-        {"key": "server", "type": "string", "label": "server", "value": "", "default": "", "description": "server address or qualified domain name"},
-        {"key": "database", "type": "string", "label": "database", "value": "", "default": "", "description": "Target database name"}
+        {"key": "database", "type": "string", "label": "database", "value": "", "default": "", "description": "Target database name"},
+        {"key": "ssl", "type": "boolean", "label": "ssl", "value": false, "default": false, "description": "Use SSL for database connection"} ,
+        {"key": "connect_timeout", "type": "integer", "label": "connect_timeout", "value": 10, "default": 10, "description": "Connection timeout in seconds"},
+        {"key": "read_timeout", "type": "integer", "label": "read_timeout", "value": 30, "default": 30, "description": "Read timeout in seconds"},
+        {"key": "write_timeout", "type": "integer", "label": "write_timeout", "value": 30, "default": 30, "description": "Write timeout in seconds"}
     ],
     "input_contract": {
-        "version": "1.0",
+        "version": "2.0",
         "rules": [
-            {"field_name": "query_type", "field_type": "string", "required": false, "allowed_values": ["select", "insert", "update", "delete", "raw"], "default": "select", "description": "SQL operation type (select, insert, update, delete, raw)"},
-            {"field_name": "query", "field_type": "string", "required": false, "description": "Raw SQL query string (used when query_type is raw)", "placeholder": "SELECT * FROM users WHERE status = %s"},
-            {"field_name": "table_name", "field_type": "string", "required": false, "description": "Target database table name", "placeholder": "e.g. users"},
-            {"field_name": "fields", "field_type": "object", "required": false, "description": "Key-value column map for insert/update", "placeholder": "{\"name\": \"John\", \"status\": \"active\"}"},
-            {"field_name": "field_names", "field_type": "array", "required": false, "description": "Column names to select or insert", "placeholder": "[\"id\", \"name\", \"email\"]"},
-            {"field_name": "field_values", "field_type": "array", "required": false, "description": "Values corresponding to field_names", "placeholder": "[\"John\", \"active\"]"},
-            {"field_name": "condition", "field_type": "string", "required": false, "description": "SQL WHERE clause condition (e.g. customer_id = %s AND priority = %s)", "placeholder": "e.g. customer_id = %s AND priority = %s"},
-            {"field_name": "condition_params", "field_type": "array", "required": false, "description": "Parameters for WHERE clause placeholders in order", "placeholder": "[\"cust_123\", \"high\"]"},
-            {"field_name": "params", "field_type": "object", "required": false, "description": "Named parameters for raw SQL query", "placeholder": "{\"id\": 10, \"status\": \"active\"}"}
+            {"field_name": "query_type", "field_type": "string", "required": true, "allowed_values": ["select", "insert", "update", "delete", "raw"], "default": "select", "description": "SQL operation type: select, insert, update, delete, or raw"},
+            {"field_name": "table_name", "field_type": "string", "required": false, "description": "Target database table name (required for select, insert, update, delete)", "placeholder": "users"},
+            {"field_name": "columns", "field_type": "array", "required": false, "description": "Explicit column names for SELECT (required for select; wildcard '*' is not allowed)", "placeholder": "[\"id\", \"name\", \"email\"]"},
+            {"field_name": "values", "field_type": "object", "required": false, "description": "Key-value column map required for INSERT and UPDATE", "placeholder": "required for insert and update: {\"name\": \"John\", \"status\": \"active\"}"},
+            {"field_name": "condition", "field_type": "string", "required": false, "description": "WHERE clause using :named placeholders (optional for select, required for update/delete). Leading 'WHERE' is optional.", "placeholder": "customer_id = :customer_id AND status = :status"},
+            {"field_name": "limit", "field_type": "integer", "required": false, "default": 100, "description": "Maximum rows to return (used only for select; default 100)", "placeholder": "100"},
+            {"field_name": "query", "field_type": "string", "required": false, "description": "Raw SQL query using :named placeholders (used when query_type is raw; SELECT * is not allowed)", "placeholder": "use raw as query_type: SELECT id, name FROM users WHERE status = :status LIMIT 100"},
+            {"field_name": "params", "field_type": "object", "required": false, "description": "Runtime parameter values bound to :named placeholders in condition or raw query", "placeholder": "{\"customer_id\": \"cust_123\", \"status\": \"active\"}"}
         ],
         "additional_fields": false
     },

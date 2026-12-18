@@ -90,9 +90,12 @@ from app.api.knowledge.ekp_router import router as ekp_router
 
 from app.api.roles.router import router as roles_router
 from app.api.studio.router import router as studio_router
+from app.api.mcp.router import router as mcp_router
 
 app.include_router(root_router)
 app.include_router(studio_router)
+# STORY-AGENT-002: Anthropic MCP JSON-RPC server for MCP-exposed Configured Tools
+app.include_router(mcp_router)
 app.include_router(agents_router)
 app.include_router(agents_router, prefix="/api")
 app.include_router(agents_router, prefix="/api/admin")

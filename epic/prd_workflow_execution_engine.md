@@ -48,18 +48,16 @@ The execution engine implementation coordinates several features defined in the 
 
 ## 4. Property Resolution & Configuration Precedence
 
-Properties define how nodes behave. The gateway enforces three layers of configuration:
-1. **Global Default Properties (`NodeDB`):** Set by System Admins.
-2. **Tenant Overrides (`CustomerNodeDB`):** Configured by Tenant Admins (excluding locked system properties).
-3. **Workflow Instance Properties (`WorkflowNodePropertyDB`):** Custom parameters set on the canvas.
-
-During runtime, the execution engine resolves properties using the following strict priority order (higher priority overrides lower priority):
-
-$$\text{Instance-Level Overrides} \succ \text{Tenant-Level Custom Configuration} \succ \text{Global Node Defaults}$$
-
 > [!IMPORTANT]
-> **System Properties Isolation:**  
-> Infrastructure settings (e.g., `port`, `host`, `timeout_ms`) are defined under `system_properties` in `NodeDB`. These are sacrosanct and cannot be overridden by tenant admins or workflow designers. The system explicitly strips them from save requests made by non-system-admins.
+> **Updated per [`EPIC-RESOURCE-001`](./epic_unified_resource_tool_hitl_model.md):** `NodeDB` (`nodes`) no longer stores `system_properties` or System Admin defaults. **Tenant Admin** owns all locked tenant `system_properties` via Tier-1 `tenant_resources`.
+
+Runtime configuration resolves strictly top-down with **one-way narrowing** (lower layers may lock additional inputs, never unlock or widen parent `system_properties`):
+
+1. **Layer 0 — Base Node (`nodes`):** Platform schema & immutable `platform_safety_caps` only (zero tenant properties).
+2. **Layer 1 — Tenant Base Resource (`tenant_resources`):** Tenant Admin locked `system_properties` (URLs, credentials, allowed tables) and overridable `default_properties`.
+3. **Layer 2 — Versioned Tool (`tool_versions`):** Locked functional configuration (parameterized queries, endpoints) and `exposed_input_schema`.
+4. **Layer 3 — Workflow Step / Agent Binding (`workflow_node_properties` / `agent_tool_bindings`):** Optional extra step/agent locks, opt-in HITL, and SLA overrides.
+5. **Layer 4 — Runtime Inputs:** Mapped upstream data or LLM-supplied tool arguments (validated against `exposed_input_schema`).
 
 ---
 

@@ -2,8 +2,8 @@
     "name": "sqlite_query_executor",
     "label": "SQLite Node",
     "node_type": "TOOL",
-    "description": "Executes SQL queries on SQLite databases. Supports parameterized queries and Jinja templating.",
-    "version": "1.0.0",
+    "description": "Executes parameterized SQL queries on SQLite databases using unified :named runtime parameters.",
+    "version": "2.0.0",
     "category": "data",
     "group": "Data",
     "icon": "database",
@@ -12,8 +12,34 @@
     "sub_label": null,
     "file_name": "sqlite_node.py",
     "class_name": "SQLiteDBExecutor",
-    "user_properties": {},
-    "system_properties": {},
-    "input_contract": {},
-    "output_contract": {}
+    "user_properties": [
+        {"key": "allow_node_testing", "type": "boolean", "label": "Allow Node Testing", "value": true, "default": true, "description": "Allow isolated testing of SQLite tools"}
+    ],
+    "system_properties": [
+        {"key": "path", "type": "string", "label": "Database File Path", "value": "", "default": "./database.db", "description": "Filesystem path to SQLite database file"},
+        {"key": "timeout", "type": "number", "label": "Connection Timeout (s)", "value": 5.0, "default": 5.0, "description": "SQLite lock wait timeout in seconds"}
+    ],
+    "input_contract": {
+        "version": "2.0",
+        "rules": [
+            {"field_name": "query_type", "field_type": "string", "required": true, "allowed_values": ["select", "insert", "update", "delete", "raw"], "default": "select", "description": "SQL operation type: select, insert, update, delete, or raw"},
+            {"field_name": "table_name", "field_type": "string", "required": false, "description": "Target database table name (required for select, insert, update, delete)", "placeholder": "users"},
+            {"field_name": "columns", "field_type": "array", "required": false, "description": "Explicit column names for SELECT (required for select; wildcard '*' is not allowed)", "placeholder": "[\"id\", \"name\", \"email\"]"},
+            {"field_name": "values", "field_type": "object", "required": false, "description": "Key-value column map required for INSERT and UPDATE", "placeholder": "{\"name\": \"John\", \"status\": \"active\"}"},
+            {"field_name": "condition", "field_type": "string", "required": false, "description": "WHERE clause using :named placeholders (optional for select, required for update/delete). Leading 'WHERE' is optional.", "placeholder": "customer_id = :customer_id AND status = :status"},
+            {"field_name": "limit", "field_type": "integer", "required": false, "default": 100, "description": "Maximum rows to return (used only for select; default 100)", "placeholder": "100"},
+            {"field_name": "query", "field_type": "string", "required": false, "description": "Raw SQL query using :named placeholders (used when query_type is raw; SELECT * is not allowed)", "placeholder": "SELECT id, name FROM users WHERE status = :status LIMIT 100"},
+            {"field_name": "params", "field_type": "object", "required": false, "description": "Runtime parameter values bound to :named placeholders in condition or raw query", "placeholder": "{\"customer_id\": \"cust_123\", \"status\": \"active\"}"}
+        ],
+        "additional_fields": false
+    },
+    "output_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "rows", "field_type": "array", "required": false},
+            {"field_name": "rowcount", "field_type": "integer", "required": false},
+            {"field_name": "lastrowid", "field_type": "integer", "required": false}
+        ],
+        "additional_fields": true
+    }
 }
