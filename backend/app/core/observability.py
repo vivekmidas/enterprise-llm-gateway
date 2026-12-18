@@ -45,6 +45,24 @@ TOKEN_USAGE = Counter(
     ['provider', 'model', 'direction']  # direction: input/output
 )
 
+EXECUTION_COUNTER = Counter(
+    'gateway_executions_total',
+    'Total executions across agents, tools, resources, MCP, and workflows',
+    ['entity_type', 'entity_slug', 'source', 'status']
+)
+
+EXECUTION_LATENCY = Histogram(
+    'gateway_execution_duration_seconds',
+    'Execution duration in seconds across agents, tools, resources, MCP, and workflows',
+    ['entity_type', 'entity_slug', 'source']
+)
+
+HITL_EVENTS_COUNTER = Counter(
+    'gateway_hitl_events_total',
+    'Human-in-the-loop pause and decision events',
+    ['event', 'tool_slug']
+)
+
 # ========================= STRUCTLOG SETUP (L + E in MELT) =========================
 def setup_structlog():
     """Configure structlog - single place for all logging config"""
@@ -74,17 +92,55 @@ logger = structlog.get_logger("enterprise_llm_gateway")
 
 
 # ========================= TRACING (T in MELT) =========================
+def _parse_otlp_headers(raw: str | None) -> dict[str, str]:
+    """Parse OTEL_EXPORTER_OTLP_HEADERS ('k1=v1,k2=v2') into a header dict."""
+    headers: dict[str, str] = {}
+    if not raw:
+        return headers
+    for part in raw.split(","):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k:
+                headers[k] = v
+    return headers
+
+
 def setup_tracing():
-    """OpenTelemetry tracing setup"""
+    """
+    OpenTelemetry tracing setup supporting both OTLP/HTTP (Langfuse v3, Phoenix, Tempo)
+    and OTLP/gRPC (Tempo, Jaeger, OTel Collector) via standard OTEL_* env vars.
+    """
     import os
-    trace.set_tracer_provider(TracerProvider())
+    from opentelemetry.sdk.resources import Resource
+
+    service_name = os.getenv("OTEL_SERVICE_NAME", "enterprise-llm-gateway")
+    provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
+    trace.set_tracer_provider(provider)
+
     if os.getenv("ENABLE_TRACING", "false").lower() == "true":
+        protocol = os.getenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf").strip().lower()
+        endpoint = os.getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+        headers = _parse_otlp_headers(os.getenv("OTEL_EXPORTER_OTLP_HEADERS"))
         try:
-            trace.get_tracer_provider().add_span_processor(
-                BatchSpanProcessor(OTLPSpanExporter(endpoint="http://127.0.0.1:4317"))
-            )
+            if protocol in ("http/protobuf", "http", "http/json"):
+                from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+                    OTLPSpanExporter as HTTPOTLPSpanExporter,
+                )
+
+                http_endpoint = endpoint or "http://127.0.0.1:4318/v1/traces"
+                if endpoint and not endpoint.rstrip("/").endswith("/v1/traces"):
+                    http_endpoint = f"{endpoint.rstrip('/')}/v1/traces"
+                exporter = HTTPOTLPSpanExporter(endpoint=http_endpoint, headers=headers or None)
+            else:
+                grpc_endpoint = endpoint or "http://127.0.0.1:4317"
+                exporter = OTLPSpanExporter(endpoint=grpc_endpoint, headers=tuple(headers.items()) if headers else None)
+
+            provider.add_span_processor(BatchSpanProcessor(exporter))
+            logger.info("otel_exporter_initialized", protocol=protocol, endpoint=endpoint or "default")
         except Exception as e:
-            logger.warning("Failed to initialize OTLPSpanExporter", error=str(e))
+            logger.warning("Failed to initialize OTLPSpanExporter", protocol=protocol, error=str(e))
 
 
 # ========================= MAIN SETUP =========================

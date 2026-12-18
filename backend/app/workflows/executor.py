@@ -278,12 +278,18 @@ class WorkflowExecutor:
             WorkflowExecutor.active_tasks[trace_id] = active_task
             
         # 2. Save initial "running" state to Redis trace store
+        from app.core.telemetry import sanitize_payload, telemetry_span
+
+        wf_name = self.agent_config.get("name") if self.agent_config else None
+        wf_source = (ctx.get("metadata") or {}).get("source") if isinstance(ctx.get("metadata"), dict) else None
+        caller_auth_method = "api_key" if caller_api_key_id else "jwt"
+
         initial_trace = {
             "trace_id": trace_id,
             "workflow_id": self.agent_id,
-            "workflow_name": self.agent_config.get("name") if self.agent_config else None,
+            "workflow_name": wf_name,
             "status": "running",
-            "input": input_content,
+            "input": sanitize_payload(input_content),
             "output": "",
             "customer_id": self.customer_id,
             "user_id": self.user_id,
@@ -292,130 +298,164 @@ class WorkflowExecutor:
             "start_time_iso": to_iso_utc(start_time),  # DESIGN CHANGE: epoch + ISO-8601 timing
             "latency_ms": 0.0,
             # Per-node records (input, output, metadata) live in agents_executed; shared variables in context["state"]
-            "context": context or {},
+            "context": sanitize_payload(context or {}),
             "agents_executed": []
         }
         await trace_store.save_trace(trace_id, initial_trace)
-        # NOW RUN THE COMPILED GRAPH
-        try:
-            logger.debug("invoking_complied_graph", compiled_graph=self.compiled_graph, trace_id=trace_id, agent_id=self.agent_id  )
-            result = await self.compiled_graph.ainvoke(state)
-        except asyncio.CancelledError as ce:
-            log.warn("graph_execution_cancelled", error=str(ce),trace_id=trace_id, agent_id=self.agent_id)
-            result_dict = state.model_dump()
-            result_dict.update({
-                "status": "stopped",
-                "error_code": 499,
-                "error_message": "Execution stopped by user",
-                "final_response": {
-                    "error": "Execution stopped by user",
-                    "error_code": 499,
-                    "violations": [],
-                },
-                "trace_id": trace_id,
-                "workflow_id": self.agent_id,
-                "workflow_name": self.agent_config.get("name") if self.agent_config else None,
-                "customer_id": self.customer_id,
-                "user_id": self.user_id,
-                # DESIGN CHANGE: start/end (epoch + ISO-8601) + latency_ms
-                **build_timing_metadata(start_time),
-                "timestamp": time.time()
-            })
-            await trace_store.save_trace(trace_id, result_dict)
-            raise ce
-        except Exception as e:
-            log.error("graph_execution_failed", error=str(e),trace_id=trace_id, agent_id=self.agent_id)
-            result_dict = state.model_dump()
-            result_dict.update({
-                "status": "failure",
-                "error_code": 500,
-                "error_message": str(e),
-                "final_response": {
-                    "error": str(e),
-                    "error_code": 500,
-                    "violations": [],
-                },
-                "trace_id": trace_id,
-                "workflow_id": self.agent_id,
-                "workflow_name": self.agent_config.get("name") if self.agent_config else None,
-                "customer_id": self.customer_id,
-                "user_id": self.user_id,
-                # DESIGN CHANGE: start/end (epoch + ISO-8601) + latency_ms
-                **build_timing_metadata(start_time),
-                "timestamp": time.time()
-            })
-            await trace_store.save_trace(trace_id, result_dict)
-            raise e
-        finally:
-            WorkflowExecutor.active_tasks.pop(trace_id, None)
+
+        async with telemetry_span(
+            f"workflow.execute:{wf_name or self.agent_id or 'unnamed'}",
+            span_type="workflow",
+            trace_id=trace_id,
+            customer_id=self.customer_id,
+            user_id=user_data.get("user_id") if isinstance(user_data, dict) else self.user_id,
+            auth_method=caller_auth_method,
+            entity_type="workflow",
+            entity_id=self.agent_id,
+            entity_slug=wf_name,
+            entity_name=wf_name,
+            entity_version=self.agent_config.get("version") if self.agent_config else None,
+            source=wf_source or "workflow",
+            input_payload=input_content,
+        ) as wf_span:
+            # NOW RUN THE COMPILED GRAPH
             try:
-                from app.workflows.service import clear_execution_cache
-                clear_execution_cache(trace_id)
+                logger.debug("invoking_complied_graph", compiled_graph=self.compiled_graph, trace_id=trace_id, agent_id=self.agent_id  )
+                result = await self.compiled_graph.ainvoke(state)
+            except asyncio.CancelledError as ce:
+                log.warn("graph_execution_cancelled", error=str(ce),trace_id=trace_id, agent_id=self.agent_id)
+                result_dict = state.model_dump()
+                result_dict.update({
+                    "status": "stopped",
+                    "error_code": 499,
+                    "error_message": "Execution stopped by user",
+                    "final_response": {
+                        "error": "Execution stopped by user",
+                        "error_code": 499,
+                        "violations": [],
+                    },
+                    "trace_id": trace_id,
+                    "workflow_id": self.agent_id,
+                    "workflow_name": wf_name,
+                    "customer_id": self.customer_id,
+                    "user_id": self.user_id,
+                    # DESIGN CHANGE: start/end (epoch + ISO-8601) + latency_ms
+                    **build_timing_metadata(start_time),
+                    "timestamp": time.time()
+                })
+                wf_span.set_status("cancelled")
+                wf_span.set_output(result_dict["final_response"])
+                await trace_store.save_trace(trace_id, result_dict)
+                raise ce
             except Exception as e:
-                logger.warning("failed_to_clear_execution_cache", error=str(e),trace_id=trace_id, agent_id=self.agent_id)
+                log.error("graph_execution_failed", error=str(e),trace_id=trace_id, agent_id=self.agent_id)
+                result_dict = state.model_dump()
+                result_dict.update({
+                    "status": "failure",
+                    "error_code": 500,
+                    "error_message": str(e),
+                    "final_response": {
+                        "error": str(e),
+                        "error_code": 500,
+                        "violations": [],
+                    },
+                    "trace_id": trace_id,
+                    "workflow_id": self.agent_id,
+                    "workflow_name": wf_name,
+                    "customer_id": self.customer_id,
+                    "user_id": self.user_id,
+                    # DESIGN CHANGE: start/end (epoch + ISO-8601) + latency_ms
+                    **build_timing_metadata(start_time),
+                    "timestamp": time.time()
+                })
+                wf_span.set_error(str(e), error_type=type(e).__name__)
+                wf_span.set_output(result_dict["final_response"])
+                await trace_store.save_trace(trace_id, result_dict)
+                raise e
+            finally:
+                WorkflowExecutor.active_tasks.pop(trace_id, None)
+                try:
+                    from app.workflows.service import clear_execution_cache
+                    clear_execution_cache(trace_id)
+                except Exception as e:
+                    logger.warning("failed_to_clear_execution_cache", error=str(e),trace_id=trace_id, agent_id=self.agent_id)
 
-        if isinstance(result, AgentState):
-            result_dict = result.model_dump()
-        elif isinstance(result, dict):
-            result_dict = result.copy()
-        else:
-            result_dict = {}
-
-        executed_records = result_dict.get("agents_executed") or []
-        result_dict["final_node_id"] = (
-            executed_records[-1].get("node_id")
-            if executed_records and isinstance(executed_records[-1], dict)
-            else None
-        )
-
-        if result_dict.get("violations"):
-            result_dict["status"] = "failure"
-
-        # Keep WorkflowState.final_response set by each node's replacement (last-node-wins);
-        # fall back only when no node populated final_response (e.g. empty workflow).
-        if result_dict.get("final_response") is None:
-            if executed_records and isinstance(executed_records[-1], dict):
-                result_dict["final_response"] = executed_records[-1].get("output")
+            if isinstance(result, AgentState):
+                result_dict = result.model_dump()
+            elif isinstance(result, dict):
+                result_dict = result.copy()
             else:
-                raw_fallback = result_dict.get("content", input_content)
-                if isinstance(raw_fallback, str) and (raw_fallback.startswith("{") or raw_fallback.startswith("[")):
-                    try:
-                        raw_fallback = json.loads(raw_fallback)
-                    except Exception:
-                        pass
-                result_dict["final_response"] = raw_fallback
+                result_dict = {}
 
-        if result_dict.get("status") == "failure":
-            if not result_dict.get("error_message"):
-                if isinstance(result_dict.get("final_response"), dict) and result_dict["final_response"].get("error"):
-                    result_dict["error_message"] = result_dict["final_response"]["error"]
-                elif executed_records and isinstance(executed_records[-1], dict):
-                    result_dict["error_message"] = (executed_records[-1].get("metadata") or {}).get("error")
-            if not result_dict.get("error_code"):
-                if isinstance(result_dict.get("final_response"), dict) and result_dict["final_response"].get("error_code"):
-                    result_dict["error_code"] = result_dict["final_response"]["error_code"]
+            executed_records = result_dict.get("agents_executed") or []
+            result_dict["final_node_id"] = (
+                executed_records[-1].get("node_id")
+                if executed_records and isinstance(executed_records[-1], dict)
+                else None
+            )
+
+            if result_dict.get("violations"):
+                result_dict["status"] = "failure"
+
+            # Keep WorkflowState.final_response set by each node's replacement (last-node-wins);
+            # fall back only when no node populated final_response (e.g. empty workflow).
+            if result_dict.get("final_response") is None:
+                if executed_records and isinstance(executed_records[-1], dict):
+                    result_dict["final_response"] = executed_records[-1].get("output")
                 else:
-                    result_dict["error_code"] = 500
-        result_dict["trace_id"] = trace_id
-        result_dict["workflow_id"] = self.agent_id
-        result_dict["workflow_name"] = self.agent_config.get("name") if self.agent_config else None
-        result_dict["customer_id"] = self.customer_id
-        result_dict["user_id"] = self.user_id
-        # DESIGN CHANGE: start/end (epoch + ISO-8601) + latency_ms
-        result_dict.update(build_timing_metadata(start_time))
-        result_dict["timestamp"] = result_dict["end_time"]
-        
-        # Set status as completed if it didn't fail
-        if result_dict.get("status") not in ["failure", "stopped"]:
-            result_dict["status"] = "completed"
+                    raw_fallback = result_dict.get("content", input_content)
+                    if isinstance(raw_fallback, str) and (raw_fallback.startswith("{") or raw_fallback.startswith("[")):
+                        try:
+                            raw_fallback = json.loads(raw_fallback)
+                        except Exception:
+                            pass
+                    result_dict["final_response"] = raw_fallback
 
-        log.info("agent_execution_completed",
-                 latency_ms=result_dict["latency_ms"],
-                 violations_count=len(result_dict.get("violations", [])),
-                 agents_count=len(result_dict.get("agents_executed", [])))
+            if result_dict.get("status") == "failure":
+                if not result_dict.get("error_message"):
+                    if isinstance(result_dict.get("final_response"), dict) and result_dict["final_response"].get("error"):
+                        result_dict["error_message"] = result_dict["final_response"]["error"]
+                    elif executed_records and isinstance(executed_records[-1], dict):
+                        result_dict["error_message"] = (executed_records[-1].get("metadata") or {}).get("error")
+                if not result_dict.get("error_code"):
+                    if isinstance(result_dict.get("final_response"), dict) and result_dict["final_response"].get("error_code"):
+                        result_dict["error_code"] = result_dict["final_response"]["error_code"]
+                    else:
+                        result_dict["error_code"] = 500
+            result_dict["trace_id"] = trace_id
+            result_dict["workflow_id"] = self.agent_id
+            result_dict["workflow_name"] = wf_name
+            result_dict["customer_id"] = self.customer_id
+            result_dict["user_id"] = self.user_id
+            # DESIGN CHANGE: start/end (epoch + ISO-8601) + latency_ms
+            result_dict.update(build_timing_metadata(start_time))
+            result_dict["timestamp"] = result_dict["end_time"]
+            
+            # Set status as completed if it didn't fail
+            if result_dict.get("status") not in ["failure", "stopped"]:
+                result_dict["status"] = "completed"
 
-        await trace_store.save_trace(trace_id, result_dict)
-        return result_dict
+            wf_span.set_output(result_dict.get("final_response"))
+            wf_span.set_violations(result_dict.get("violations"))
+            wf_span.set_metadata(
+                nodes_executed=len(executed_records),
+                final_node_id=result_dict.get("final_node_id"),
+            )
+            if result_dict.get("status") == "failure":
+                wf_span.set_error(
+                    result_dict.get("error_message") or "Workflow execution failed",
+                    error_type=f"WorkflowFailure({result_dict.get('error_code') or 500})",
+                )
+            else:
+                wf_span.set_status("completed")
+
+            log.info("agent_execution_completed",
+                     latency_ms=result_dict["latency_ms"],
+                     violations_count=len(result_dict.get("violations", [])),
+                     agents_count=len(result_dict.get("agents_executed", [])))
+
+            await trace_store.save_trace(trace_id, result_dict)
+            return result_dict
 
     def execute_sync(self, input_content: str, trace_id: str, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Synchronous entry point for the executor."""

@@ -1398,121 +1398,159 @@ async def execute_v2_tool(
     if not tool_meta:
         raise HTTPException(status_code=404, detail="Tool not found")
 
-    if resolved.effective_hitl_required and not bypass_hitl:
-        from app.api.studio.approvals_schemas import CreatePendingActionRequest
-        from app.api.studio.approvals_service import create_pending_action
+    from app.core.telemetry import telemetry_span
 
-        sla_seconds = resolved.effective_sla_seconds or 1800
-        created_pa = await create_pending_action(
-            db,
-            current_user,
-            CreatePendingActionRequest(
-                action_type="RUNTIME_EXECUTION",
-                workflow_id=None,
-                workflow_name=f"Direct ({source})",
-                run_id=f"{source}_{uuid.uuid4().hex[:10]}",
-                tool_id=tool_id,
-                tool_slug=tool_meta["slug"],
-                tool_version_number=resolved.version_number,
-                summary=f"{tool_meta['name']} ({tool_meta['slug']}) invoked via {source} requires Human Approval",
-                proposed_payload=dict(runtime_inputs or {}),
-                sla_seconds=sla_seconds,
-                customer_id=tenant_id,
-            ),
-        )
-        return ExecuteV2ToolResponse(
-            tool_id=tool_id,
-            tool_slug=tool_meta["slug"],
-            version_number=resolved.version_number,
-            base_node_name=resolved.base_node_name,
-            status="paused_hitl",
-            output={
+    auth_method = "api_key" if getattr(current_user, "api_key_id", None) else "jwt"
+    async with telemetry_span(
+        f"tool.execute:{tool_meta['slug']}",
+        span_type="tool",
+        customer_id=tenant_id,
+        user_id=current_user.id,
+        auth_method=auth_method,
+        entity_type="tool",
+        entity_id=tool_id,
+        entity_slug=tool_meta["slug"],
+        entity_name=tool_meta["name"],
+        entity_version=resolved.version_number,
+        base_node_name=resolved.base_node_name,
+        source=source,
+        input_payload=runtime_inputs or {},
+        metadata={
+            "parent_resource_id": tool_meta["parent_resource_id"],
+            "resolved_manifest_inputs": resolved.resolved_manifest_inputs,
+            "bypass_hitl": bypass_hitl,
+        },
+    ) as tool_sp:
+        if resolved.effective_hitl_required and not bypass_hitl:
+            from app.api.studio.approvals_schemas import CreatePendingActionRequest
+            from app.api.studio.approvals_service import create_pending_action
+
+            sla_seconds = resolved.effective_sla_seconds or 1800
+            created_pa = await create_pending_action(
+                db,
+                current_user,
+                CreatePendingActionRequest(
+                    action_type="RUNTIME_EXECUTION",
+                    workflow_id=None,
+                    workflow_name=f"Direct ({source})",
+                    run_id=tool_sp.trace_id,
+                    tool_id=tool_id,
+                    tool_slug=tool_meta["slug"],
+                    tool_version_number=resolved.version_number,
+                    summary=f"{tool_meta['name']} ({tool_meta['slug']}) invoked via {source} requires Human Approval",
+                    proposed_payload=dict(runtime_inputs or {}),
+                    sla_seconds=sla_seconds,
+                    customer_id=tenant_id,
+                ),
+            )
+            hitl_out = {
                 "status": "PAUSED_HITL",
                 "message": f"Action '{tool_meta['name']}' requires human approval before execution.",
                 "pending_action_id": created_pa.id,
                 "short_code": created_pa.short_code,
                 "sla_seconds": sla_seconds,
-            },
-            pending_action_id=created_pa.id,
-            pending_action_short_code=created_pa.short_code,
-            sla_seconds=sla_seconds,
-        )
-
-    parent_props = (
-        await db.execute(
-            select(
-                TenantResourceDB.default_properties,
-                TenantResourceDB.system_properties,
-            ).where(
-                TenantResourceDB.id == tool_meta["parent_resource_id"],
-                TenantResourceDB.customer_id == tenant_id,
+            }
+            tool_sp.set_status("paused_hitl")
+            tool_sp.set_hitl(created_pa.id)
+            tool_sp.set_output(hitl_out)
+            return ExecuteV2ToolResponse(
+                tool_id=tool_id,
+                tool_slug=tool_meta["slug"],
+                version_number=resolved.version_number,
+                base_node_name=resolved.base_node_name,
+                status="paused_hitl",
+                output=hitl_out,
+                pending_action_id=created_pa.id,
+                pending_action_short_code=created_pa.short_code,
+                sla_seconds=sla_seconds,
             )
+
+        parent_props = (
+            await db.execute(
+                select(
+                    TenantResourceDB.default_properties,
+                    TenantResourceDB.system_properties,
+                ).where(
+                    TenantResourceDB.id == tool_meta["parent_resource_id"],
+                    TenantResourceDB.customer_id == tenant_id,
+                )
+            )
+        ).mappings().first()
+
+        # Merge parent defaults < locked system_properties (one-way narrowing; never returned)
+        node_config: Dict[str, Any] = {}
+        if parent_props:
+            if isinstance(parent_props["default_properties"], dict):
+                node_config.update(parent_props["default_properties"])
+            if isinstance(parent_props["system_properties"], dict):
+                node_config.update(parent_props["system_properties"])
+
+        base_node = _resolve_executable_base_node(resolved.base_node_name)
+        if base_node is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Executable Base Node '{resolved.base_node_name}' is not loaded in NodesRegistry",
+            )
+
+        node_inp = NodeInput(
+            trace_id=tool_sp.trace_id,
+            data=json.dumps(resolved.resolved_manifest_inputs, default=str),
+            config=node_config,
+            context={
+                "customer_id": tenant_id,
+                "user_id": str(current_user.id),
+                "source": source,
+                "tool_id": tool_id,
+                "tool_slug": tool_meta["slug"],
+                "tool_version": resolved.version_number,
+            },
         )
-    ).mappings().first()
 
-    # Merge parent defaults < locked system_properties (one-way narrowing; never returned)
-    node_config: Dict[str, Any] = {}
-    if parent_props:
-        if isinstance(parent_props["default_properties"], dict):
-            node_config.update(parent_props["default_properties"])
-        if isinstance(parent_props["system_properties"], dict):
-            node_config.update(parent_props["system_properties"])
-
-    base_node = _resolve_executable_base_node(resolved.base_node_name)
-    if base_node is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Executable Base Node '{resolved.base_node_name}' is not loaded in NodesRegistry",
-        )
-
-    node_inp = NodeInput(
-        trace_id=f"{source}_{uuid.uuid4().hex[:12]}",
-        data=json.dumps(resolved.resolved_manifest_inputs, default=str),
-        config=node_config,
-        context={
-            "customer_id": tenant_id,
-            "user_id": str(current_user.id),
-            "source": source,
-            "tool_id": tool_id,
-            "tool_slug": tool_meta["slug"],
-        },
-    )
-
-    t0 = time.perf_counter()
-    try:
-        res = await base_node.run(node_inp)
-    except Exception as exc:
+        t0 = time.perf_counter()
+        try:
+            res = await base_node.run(node_inp)
+        except Exception as exc:
+            elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
+            tool_sp.set_error(str(exc), error_type=type(exc).__name__)
+            logger.error("v2_tool_execution_exception", tool_slug=tool_meta["slug"], error=str(exc))
+            return ExecuteV2ToolResponse(
+                tool_id=tool_id,
+                tool_slug=tool_meta["slug"],
+                version_number=resolved.version_number,
+                base_node_name=resolved.base_node_name,
+                status="failed",
+                error=str(exc),
+                latency_ms=elapsed,
+            )
         elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
-        logger.error("v2_tool_execution_exception", tool_slug=tool_meta["slug"], error=str(exc))
+
+        out_val: Any = res.response
+        if out_val is None and res.data:
+            try:
+                out_val = json.loads(res.data) if isinstance(res.data, str) else res.data
+            except Exception:
+                out_val = res.data
+
+        ok = res.status == "success" and not res.error_message and not res.violations
+        err_msg = res.error_message or ("; ".join(str(v) for v in (res.violations or [])) or None)
+        tool_sp.set_output(out_val)
+        if res.violations:
+            tool_sp.set_violations(res.violations)
+        if not ok:
+            tool_sp.set_error(err_msg or "Tool execution failed", error_type="ToolExecutionError")
+        else:
+            tool_sp.set_status("completed")
+
         return ExecuteV2ToolResponse(
             tool_id=tool_id,
             tool_slug=tool_meta["slug"],
             version_number=resolved.version_number,
             base_node_name=resolved.base_node_name,
-            status="failed",
-            error=str(exc),
+            status="completed" if ok else "failed",
+            output=out_val,
+            error=err_msg,
             latency_ms=elapsed,
         )
-    elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
-
-    out_val: Any = res.response
-    if out_val is None and res.data:
-        try:
-            out_val = json.loads(res.data) if isinstance(res.data, str) else res.data
-        except Exception:
-            out_val = res.data
-
-    ok = res.status == "success" and not res.error_message and not res.violations
-    return ExecuteV2ToolResponse(
-        tool_id=tool_id,
-        tool_slug=tool_meta["slug"],
-        version_number=resolved.version_number,
-        base_node_name=resolved.base_node_name,
-        status="completed" if ok else "failed",
-        output=out_val,
-        error=res.error_message or ("; ".join(str(v) for v in (res.violations or [])) or None),
-        latency_ms=elapsed,
-    )
 
 
 async def execute_runnable_resource(
@@ -1576,54 +1614,83 @@ async def execute_runnable_resource(
             detail=f"Executable Base Node '{res_row['base_node_name']}' is not loaded in NodesRegistry",
         )
 
-    node_inp = NodeInput(
-        trace_id=f"{source}_{uuid.uuid4().hex[:12]}",
-        data=json.dumps(runtime_inputs or {}, default=str),
-        config=node_config,
-        context={
-            "customer_id": tenant_id,
-            "user_id": str(current_user.id),
-            "source": source,
-            "resource_id": resource_id,
-            "resource_slug": res_row["slug"],
-        },
-    )
+    from app.core.telemetry import telemetry_span
 
-    t0 = time.perf_counter()
-    try:
-        res = await base_node.run(node_inp)
-    except Exception as exc:
+    auth_method = "api_key" if getattr(current_user, "api_key_id", None) else "jwt"
+    async with telemetry_span(
+        f"resource.execute:{res_row['slug']}",
+        span_type="resource",
+        customer_id=tenant_id,
+        user_id=current_user.id,
+        auth_method=auth_method,
+        entity_type="resource",
+        entity_id=resource_id,
+        entity_slug=res_row["slug"],
+        entity_name=res_row["name"],
+        entity_version=1,
+        base_node_name=res_row["base_node_name"],
+        source=source,
+        input_payload=runtime_inputs or {},
+        metadata={"config_keys": sorted(node_config.keys())},
+    ) as res_sp:
+        node_inp = NodeInput(
+            trace_id=res_sp.trace_id,
+            data=json.dumps(runtime_inputs or {}, default=str),
+            config=node_config,
+            context={
+                "customer_id": tenant_id,
+                "user_id": str(current_user.id),
+                "source": source,
+                "resource_id": resource_id,
+                "resource_slug": res_row["slug"],
+            },
+        )
+
+        t0 = time.perf_counter()
+        try:
+            res = await base_node.run(node_inp)
+        except Exception as exc:
+            elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
+            res_sp.set_error(str(exc), error_type=type(exc).__name__)
+            logger.error("runnable_resource_execution_exception", resource_slug=res_row["slug"], error=str(exc))
+            return ExecuteV2ToolResponse(
+                tool_id=resource_id,
+                tool_slug=res_row["slug"],
+                version_number=1,
+                base_node_name=res_row["base_node_name"],
+                status="failed",
+                error=str(exc),
+                latency_ms=elapsed,
+            )
         elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
-        logger.error("runnable_resource_execution_exception", resource_slug=res_row["slug"], error=str(exc))
+
+        out_val: Any = res.response
+        if out_val is None and res.data:
+            try:
+                out_val = json.loads(res.data) if isinstance(res.data, str) else res.data
+            except Exception:
+                out_val = res.data
+
+        ok = res.status == "success" and not res.error_message and not res.violations
+        err_msg = res.error_message or ("; ".join(str(v) for v in (res.violations or [])) or None)
+        res_sp.set_output(out_val)
+        if res.violations:
+            res_sp.set_violations(res.violations)
+        if not ok:
+            res_sp.set_error(err_msg or "Resource execution failed", error_type="ResourceExecutionError")
+        else:
+            res_sp.set_status("completed")
+
         return ExecuteV2ToolResponse(
             tool_id=resource_id,
             tool_slug=res_row["slug"],
             version_number=1,
             base_node_name=res_row["base_node_name"],
-            status="failed",
-            error=str(exc),
+            status="completed" if ok else "failed",
+            output=out_val,
+            error=err_msg,
             latency_ms=elapsed,
         )
-    elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
-
-    out_val: Any = res.response
-    if out_val is None and res.data:
-        try:
-            out_val = json.loads(res.data) if isinstance(res.data, str) else res.data
-        except Exception:
-            out_val = res.data
-
-    ok = res.status == "success" and not res.error_message and not res.violations
-    return ExecuteV2ToolResponse(
-        tool_id=resource_id,
-        tool_slug=res_row["slug"],
-        version_number=1,
-        base_node_name=res_row["base_node_name"],
-        status="completed" if ok else "failed",
-        output=out_val,
-        error=res.error_message or ("; ".join(str(v) for v in (res.violations or [])) or None),
-        latency_ms=elapsed,
-    )
 
 
 async def list_mcp_v2_tools(

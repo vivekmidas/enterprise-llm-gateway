@@ -96,49 +96,75 @@ async def _handle_single(msg: Any, current_user: User, db: AsyncSession) -> Opti
                 mcp_tools.append(t.mcp_tool_spec)
             result = {"tools": mcp_tools}
         elif method == "tools/call":
+            from app.core.telemetry import telemetry_span
+
             name = params.get("name")
             if not isinstance(name, str) or not name:
                 return _rpc_error(req_id, -32602, "Invalid params: 'name' is required")
             args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-
-            # 1. Try Tier-2 Versioned Tool first (enforces kill-switch + HITL)
             tenant_id = str(current_user.customer_id) if current_user.customer_id is not None else None
-            v2_res = None
-            if tenant_id is not None:
-                v2_res = await resources_service.execute_mcp_v2_tool(
-                    db=db,
-                    current_user=current_user,
-                    tool_slug=name,
-                    arguments=args,
-                    requested_customer_id=tenant_id,
-                )
+            auth_method = "api_key" if getattr(current_user, "api_key_id", None) else "jwt"
 
-            if v2_res is not None:
-                is_err = v2_res.status == "failed"
-                payload = v2_res.output if not is_err else {"error": v2_res.error}
-                result = {
-                    "content": [{"type": "text", "text": json.dumps(payload, default=str)}],
-                    "isError": is_err,
-                }
-                if isinstance(payload, dict) and not is_err:
-                    result["structuredContent"] = payload
-            else:
-                # 2. Fall back to legacy Configured Tool
-                try:
-                    res = await tools_service.execute_mcp_tool_call(db, current_user, name, args)
-                except HTTPException as he:
-                    if he.status_code == status.HTTP_404_NOT_FOUND:
-                        return _rpc_error(req_id, -32602, f"Unknown tool: {name}")
-                    raise
-                # Per MCP spec: tool execution errors are reported in result with isError=true
-                is_err = res.status != "completed"
-                payload = res.output if not is_err else {"error": res.error, "violations": res.violations}
-                result = {
-                    "content": [{"type": "text", "text": json.dumps(payload, default=str)}],
-                    "isError": is_err,
-                }
-                if isinstance(payload, dict) and not is_err:
-                    result["structuredContent"] = payload
+            async with telemetry_span(
+                f"mcp.tools_call:{name}",
+                span_type="mcp",
+                customer_id=tenant_id,
+                user_id=current_user.id,
+                auth_method=auth_method,
+                entity_type="mcp",
+                entity_slug=name,
+                entity_name=name,
+                source="mcp",
+                input_payload=args,
+                metadata={"rpc_method": method, "rpc_id": req_id},
+            ) as mcp_sp:
+                # 1. Try Tier-2 Versioned Tool first (enforces kill-switch + HITL)
+                v2_res = None
+                if tenant_id is not None:
+                    v2_res = await resources_service.execute_mcp_v2_tool(
+                        db=db,
+                        current_user=current_user,
+                        tool_slug=name,
+                        arguments=args,
+                        requested_customer_id=tenant_id,
+                    )
+
+                if v2_res is not None:
+                    is_err = v2_res.status == "failed"
+                    payload = v2_res.output if not is_err else {"error": v2_res.error}
+                    mcp_sp.set_output(payload)
+                    if v2_res.status == "paused_hitl":
+                        mcp_sp.set_status("paused_hitl")
+                        mcp_sp.set_hitl(v2_res.pending_action_id)
+                    elif is_err:
+                        mcp_sp.set_error(v2_res.error or "MCP tool execution failed", error_type="MCPToolError")
+                    result = {
+                        "content": [{"type": "text", "text": json.dumps(payload, default=str)}],
+                        "isError": is_err,
+                    }
+                    if isinstance(payload, dict) and not is_err:
+                        result["structuredContent"] = payload
+                else:
+                    # 2. Fall back to legacy Configured Tool
+                    try:
+                        res = await tools_service.execute_mcp_tool_call(db, current_user, name, args)
+                    except HTTPException as he:
+                        mcp_sp.set_error(str(he.detail), error_type=f"HTTPException({he.status_code})")
+                        if he.status_code == status.HTTP_404_NOT_FOUND:
+                            return _rpc_error(req_id, -32602, f"Unknown tool: {name}")
+                        raise
+                    # Per MCP spec: tool execution errors are reported in result with isError=true
+                    is_err = res.status != "completed"
+                    payload = res.output if not is_err else {"error": res.error, "violations": res.violations}
+                    mcp_sp.set_output(payload)
+                    if is_err:
+                        mcp_sp.set_error(res.error or "MCP legacy tool failed", error_type="MCPToolError")
+                    result = {
+                        "content": [{"type": "text", "text": json.dumps(payload, default=str)}],
+                        "isError": is_err,
+                    }
+                    if isinstance(payload, dict) and not is_err:
+                        result["structuredContent"] = payload
         else:
             return None if is_notification else _rpc_error(req_id, -32601, f"Method not found: {method}")
     except HTTPException as he:

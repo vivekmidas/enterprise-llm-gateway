@@ -819,41 +819,85 @@ async def _call_llm_chat(
             payload["tools"] = openai_tools
             payload["tool_choice"] = "auto"
 
-    try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(endpoint, headers=headers, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-    except Exception as exc:
-        logger.warning("agent_llm_call_fallback", model_profile_id=model_profile_id, error=str(exc))
-        return None
+    from app.core.telemetry import telemetry_span
 
-    # Parse OpenAI-compatible or Ollama response into unified {content, tool_calls}
-    msg_obj: Dict[str, Any] = {}
-    if isinstance(data.get("choices"), list) and data["choices"]:
-        msg_obj = data["choices"][0].get("message") or {}
-    elif isinstance(data.get("message"), dict):
-        msg_obj = data["message"]
+    effective_provider = provider or ("ollama" if is_ollama else "openai_compatible")
+    tool_names = [t.get("function", {}).get("name") for t in openai_tools if isinstance(t, dict)]
 
-    raw_calls = msg_obj.get("tool_calls") or []
-    parsed_calls: List[Dict[str, Any]] = []
-    for tc in raw_calls:
-        fn = tc.get("function") if isinstance(tc, dict) else None
-        if not isinstance(fn, dict) or not fn.get("name"):
-            continue
-        raw_args = fn.get("arguments", {})
-        if isinstance(raw_args, str):
-            try:
-                raw_args = json.loads(raw_args)
-            except Exception:
-                raw_args = {}
-        parsed_calls.append({"name": str(fn["name"]), "arguments": raw_args if isinstance(raw_args, dict) else {}})
+    async with telemetry_span(
+        f"gen_ai.chat:{model}",
+        span_type="llm_call",
+        customer_id=tenant_id,
+        entity_type="llm",
+        entity_id=model_profile_id,
+        entity_slug=model,
+        entity_name=model,
+        source="agent",
+        input_payload={"messages": messages, "tool_names": tool_names},
+        metadata={"endpoint": endpoint, "provider": effective_provider},
+    ) as llm_sp:
+        llm_sp.set_llm_usage(provider=effective_provider, model=model)
+        try:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                resp = await client.post(endpoint, headers=headers, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception as exc:
+            llm_sp.set_error(str(exc), error_type=type(exc).__name__)
+            logger.warning("agent_llm_call_fallback", model_profile_id=model_profile_id, error=str(exc))
+            return None
 
-    return {
-        "content": str(msg_obj.get("content") or "").strip(),
-        "tool_calls": parsed_calls,
-        "raw_tool_calls": raw_calls,
-    }
+        # Parse OpenAI-compatible or Ollama response into unified {content, tool_calls, usage}
+        msg_obj: Dict[str, Any] = {}
+        if isinstance(data.get("choices"), list) and data["choices"]:
+            msg_obj = data["choices"][0].get("message") or {}
+        elif isinstance(data.get("message"), dict):
+            msg_obj = data["message"]
+
+        raw_calls = msg_obj.get("tool_calls") or []
+        parsed_calls: List[Dict[str, Any]] = []
+        for tc in raw_calls:
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            if not isinstance(fn, dict) or not fn.get("name"):
+                continue
+            raw_args = fn.get("arguments", {})
+            if isinstance(raw_args, str):
+                try:
+                    raw_args = json.loads(raw_args)
+                except Exception:
+                    raw_args = {}
+            parsed_calls.append({"name": str(fn["name"]), "arguments": raw_args if isinstance(raw_args, dict) else {}})
+
+        # Extract token usage (OpenAI `usage` or Ollama `prompt_eval_count`/`eval_count`)
+        usage_raw = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        prompt_tokens = usage_raw.get("prompt_tokens") if usage_raw.get("prompt_tokens") is not None else data.get("prompt_eval_count")
+        completion_tokens = usage_raw.get("completion_tokens") if usage_raw.get("completion_tokens") is not None else data.get("eval_count")
+        total_tokens = usage_raw.get("total_tokens")
+        if total_tokens is None and (prompt_tokens is not None or completion_tokens is not None):
+            total_tokens = int(prompt_tokens or 0) + int(completion_tokens or 0)
+
+        llm_sp.set_llm_usage(
+            provider=effective_provider,
+            model=model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+        )
+        content_str = str(msg_obj.get("content") or "").strip()
+        llm_sp.set_output({"content": content_str, "tool_calls": parsed_calls})
+
+        return {
+            "content": content_str,
+            "tool_calls": parsed_calls,
+            "raw_tool_calls": raw_calls,
+            "usage": {
+                "provider": effective_provider,
+                "model": model,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": total_tokens,
+            },
+        }
 
 
 async def _execute_bound_tool(
@@ -934,6 +978,7 @@ async def invoke_agent(
     agent_id: str,
     payload: AgentTestRequest,
     requested_customer_id: Optional[str] = None,
+    source: str = "agent_invoke",
 ) -> AgentTestResponse:
     """
     Production & interactive Agent invocation engine (`POST /api/studio/agents/{id}/invoke` & `/test`).
@@ -942,6 +987,8 @@ async def invoke_agent(
     3. Always enforces Designer-pinned `agent_locked_inputs` (LLM cannot spoof them) and HITL pause semantics.
     4. Executes bound Tier-2 tools live against their parent TenantResource + Base Node.
     """
+    from app.core.telemetry import telemetry_span
+
     cfg = await get_agent_config(db, current_user, agent_id, requested_customer_id)
     if not cfg.is_enabled:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agent is currently disabled")
@@ -950,56 +997,200 @@ async def invoke_agent(
     merged_ctx = {**(payload.context or {}), **(payload.session_context or {})}
     active_bindings = [b for b in cfg.tool_bindings if b.is_available]
     binding_by_slug = {b.target_slug: b for b in active_bindings}
+    auth_method = "api_key" if getattr(current_user, "api_key_id", None) else "jwt"
 
-    steps: List[AgentReasoningStep] = []
-    tools_used: List[str] = []
-    paused_for_hitl = False
-    pending_action_id: Optional[str] = None
-    pending_action_short_code: Optional[str] = None
-    llm_mode: str = "deterministic_fallback"
-    final_answer = ""
+    async with telemetry_span(
+        f"agent.invoke:{cfg.name}",
+        span_type="agent",
+        session_id=session_id,
+        customer_id=cfg.customer_id,
+        user_id=current_user.id,
+        auth_method=auth_method,
+        entity_type="agent",
+        entity_id=agent_id,
+        entity_slug=cfg.name,
+        entity_name=cfg.name,
+        source=source,
+        input_payload={
+            "message": payload.message,
+            "context": payload.context,
+            "session_context": payload.session_context,
+        },
+        metadata={
+            "model_profile_id": cfg.model_profile_id,
+            "active_tool_count": len(active_bindings),
+            "max_iterations": cfg.max_iterations,
+        },
+    ) as agent_sp:
+        steps: List[AgentReasoningStep] = []
+        tools_used: List[str] = []
+        paused_for_hitl = False
+        pending_action_id: Optional[str] = None
+        pending_action_short_code: Optional[str] = None
+        llm_mode: str = "deterministic_fallback"
+        final_answer = ""
+        total_prompt_tokens = 0
+        total_completion_tokens = 0
+        last_model_provider: Optional[str] = None
+        last_model_name: Optional[str] = None
 
-    # --- Path 1: Real LLM Function-Calling Loop (if model_profile_id configured & reachable) ---
-    llm_messages: List[Dict[str, Any]] = []
-    if cfg.instructions:
-        llm_messages.append({"role": "system", "content": cfg.instructions})
-    user_content = payload.message
-    if payload.context:
-        user_content += f"\n\nContext:\n{json.dumps(payload.context, default=str)}"
-    llm_messages.append({"role": "user", "content": user_content})
+        def _accumulate_usage(resp_dict: Optional[Dict[str, Any]]) -> None:
+            nonlocal total_prompt_tokens, total_completion_tokens, last_model_provider, last_model_name
+            if not isinstance(resp_dict, dict):
+                return
+            u = resp_dict.get("usage")
+            if not isinstance(u, dict):
+                return
+            if u.get("provider"):
+                last_model_provider = u["provider"]
+            if u.get("model"):
+                last_model_name = u["model"]
+            if u.get("prompt_tokens") is not None:
+                total_prompt_tokens += int(u["prompt_tokens"])
+            if u.get("completion_tokens") is not None:
+                total_completion_tokens += int(u["completion_tokens"])
 
-    llm_first = await _call_llm_chat(db, cfg.customer_id, cfg.model_profile_id, llm_messages, cfg.llm_tool_specs)
-    if llm_first is not None:
-        llm_mode = "llm"
-        llm_resp = llm_first
-        for iteration in range(1, cfg.max_iterations + 1):
-            tool_calls = llm_resp.get("tool_calls") or []
-            if not tool_calls:
-                final_answer = llm_resp.get("content") or f"[{cfg.name}] Completed."
-                break
+        # --- Path 1: Real LLM Function-Calling Loop (if model_profile_id configured & reachable) ---
+        llm_messages: List[Dict[str, Any]] = []
+        if cfg.instructions:
+            llm_messages.append({"role": "system", "content": cfg.instructions})
+        user_content = payload.message
+        if payload.context:
+            user_content += f"\n\nContext:\n{json.dumps(payload.context, default=str)}"
+        llm_messages.append({"role": "user", "content": user_content})
 
-            for tc in tool_calls:
-                slug = tc["name"]
-                binding = binding_by_slug.get(slug)
-                if not binding:
+        llm_first = await _call_llm_chat(db, cfg.customer_id, cfg.model_profile_id, llm_messages, cfg.llm_tool_specs)
+        _accumulate_usage(llm_first)
+        if llm_first is not None:
+            llm_mode = "llm"
+            llm_resp = llm_first
+            for iteration in range(1, cfg.max_iterations + 1):
+                tool_calls = llm_resp.get("tool_calls") or []
+                if not tool_calls:
+                    final_answer = llm_resp.get("content") or f"[{cfg.name}] Completed."
+                    break
+
+                for tc in tool_calls:
+                    slug = tc["name"]
+                    binding = binding_by_slug.get(slug)
+                    if not binding:
+                        steps.append(
+                            AgentReasoningStep(
+                                iteration=iteration,
+                                thought=f"LLM requested unknown/unavailable tool '{slug}'.",
+                                tool_slug=slug,
+                                status="SKIPPED",
+                                observation=f"Tool '{slug}' is not bound or available.",
+                            )
+                        )
+                        continue
+
+                    # Merge LLM arguments with Designer-pinned `agent_locked_inputs` (pinned ALWAYS wins)
+                    pinned = _resolve_pinned_inputs(binding.agent_locked_inputs, merged_ctx)
+                    proposed = {**tc.get("arguments", {}), **pinned}
+
+                    if binding.effective_hitl_required:
+                        paused_for_hitl = True
+                        effective_sla = binding.effective_sla_seconds or DEFAULT_TENANT_SLA_SECONDS
+                        created_pa = await create_pending_action(
+                            db,
+                            current_user,
+                            CreatePendingActionRequest(
+                                action_type="RUNTIME_EXECUTION",
+                                workflow_id=agent_id,
+                                workflow_name=cfg.name,
+                                run_id=session_id,
+                                agent_node_id=DEFAULT_AGENT_NODE_ID,
+                                tool_id=binding.target_id if binding.target_type == "TENANT_TOOL" else None,
+                                tool_slug=binding.target_slug,
+                                tool_version_number=binding.pinned_version_number,
+                                summary=f"{binding.target_name} requested by {cfg.name}: \"{payload.message[:140]}\"",
+                                proposed_payload=proposed,
+                                sla_seconds=effective_sla,
+                                customer_id=cfg.customer_id,
+                            ),
+                        )
+                        pending_action_id = created_pa.id
+                        pending_action_short_code = created_pa.short_code
+                        steps.append(
+                            AgentReasoningStep(
+                                iteration=iteration,
+                                thought=f"LLM chose '{binding.target_name}' which requires Human Approval (HITL).",
+                                tool_slug=binding.target_slug,
+                                tool_name=binding.target_name,
+                                proposed_inputs=proposed,
+                                status="PAUSED_HITL",
+                                sla_seconds=effective_sla,
+                                observation=f"Paused for human approval ({created_pa.short_code} · SLA: {effective_sla}s).",
+                                pending_action_id=created_pa.id,
+                            )
+                        )
+                        break
+
+                    step_status, tool_output, obs = await _execute_bound_tool(
+                        db, current_user, cfg.customer_id, binding, proposed
+                    )
+                    tools_used.append(binding.target_slug)
                     steps.append(
                         AgentReasoningStep(
                             iteration=iteration,
-                            thought=f"LLM requested unknown/unavailable tool '{slug}'.",
-                            tool_slug=slug,
-                            status="SKIPPED",
-                            observation=f"Tool '{slug}' is not bound or available.",
+                            thought=f"LLM invoked '{binding.target_name}' (v{binding.pinned_version_number or 1}).",
+                            tool_slug=binding.target_slug,
+                            tool_name=binding.target_name,
+                            proposed_inputs=proposed,
+                            status=step_status,  # type: ignore[arg-type]
+                            observation=obs,
+                            output=tool_output,
                         )
                     )
-                    continue
+                    llm_messages.append(
+                        {
+                            "role": "assistant",
+                            "content": llm_resp.get("content") or "",
+                            "tool_calls": llm_resp.get("raw_tool_calls") or [],
+                        }
+                    )
+                    llm_messages.append({"role": "tool", "name": slug, "content": obs})
 
-                # Merge LLM arguments with Designer-pinned `agent_locked_inputs` (pinned ALWAYS wins)
-                pinned = _resolve_pinned_inputs(binding.agent_locked_inputs, merged_ctx)
-                proposed = {**tc.get("arguments", {}), **pinned}
+                if paused_for_hitl:
+                    break
+                next_resp = await _call_llm_chat(db, cfg.customer_id, cfg.model_profile_id, llm_messages, cfg.llm_tool_specs)
+                _accumulate_usage(next_resp)
+                if next_resp is None:
+                    final_answer = f"[{cfg.name}] Executed {', '.join(tools_used)}."
+                    break
+                llm_resp = next_resp
+            else:
+                final_answer = llm_resp.get("content") or f"[{cfg.name}] Reached max iterations ({cfg.max_iterations})."
 
-                if binding.effective_hitl_required:
+        # --- Path 2: Deterministic Fallback (no LLM profile configured or offline local testing) ---
+        else:
+            msg_lower = payload.message.lower()
+            # Rank tools by keyword overlap with slug/name
+            scored: List[Tuple[int, AgentToolBindingDetail]] = []
+            for b in active_bindings:
+                tokens = [
+                    tok
+                    for tok in (b.target_slug.replace("_", " ").lower().split() + b.target_name.lower().split())
+                    if len(tok) > 2
+                ]
+                score = sum(1 for tok in set(tokens) if tok in msg_lower)
+                if score > 0:
+                    scored.append((score, b))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            matched = [b for _, b in scored]
+            if not matched and active_bindings:
+                matched = [active_bindings[0]]
+
+            # Execute the best-matching tool (or matching chain up to max_iterations)
+            for idx, b in enumerate(matched[: cfg.max_iterations], start=1):
+                extracted = _extract_args_from_message(payload.message, merged_ctx, b.llm_visible_param_names)
+                pinned = _resolve_pinned_inputs(b.agent_locked_inputs, merged_ctx)
+                proposed = {**extracted, **pinned}
+
+                if b.effective_hitl_required:
                     paused_for_hitl = True
-                    effective_sla = binding.effective_sla_seconds or DEFAULT_TENANT_SLA_SECONDS
+                    effective_sla = b.effective_sla_seconds or DEFAULT_TENANT_SLA_SECONDS
                     created_pa = await create_pending_action(
                         db,
                         current_user,
@@ -1009,10 +1200,10 @@ async def invoke_agent(
                             workflow_name=cfg.name,
                             run_id=session_id,
                             agent_node_id=DEFAULT_AGENT_NODE_ID,
-                            tool_id=binding.target_id if binding.target_type == "TENANT_TOOL" else None,
-                            tool_slug=binding.target_slug,
-                            tool_version_number=binding.pinned_version_number,
-                            summary=f"{binding.target_name} requested by {cfg.name}: \"{payload.message[:140]}\"",
+                            tool_id=b.target_id if b.target_type == "TENANT_TOOL" else None,
+                            tool_slug=b.target_slug,
+                            tool_version_number=b.pinned_version_number,
+                            summary=f"{b.target_name} requested by {cfg.name}: \"{payload.message[:140]}\"",
                             proposed_payload=proposed,
                             sla_seconds=effective_sla,
                             customer_id=cfg.customer_id,
@@ -1022,10 +1213,10 @@ async def invoke_agent(
                     pending_action_short_code = created_pa.short_code
                     steps.append(
                         AgentReasoningStep(
-                            iteration=iteration,
-                            thought=f"LLM chose '{binding.target_name}' which requires Human Approval (HITL).",
-                            tool_slug=binding.target_slug,
-                            tool_name=binding.target_name,
+                            iteration=idx,
+                            thought=f"Tool '{b.target_name}' matches user request and requires Human Approval (HITL).",
+                            tool_slug=b.target_slug,
+                            tool_name=b.target_name,
                             proposed_inputs=proposed,
                             status="PAUSED_HITL",
                             sla_seconds=effective_sla,
@@ -1036,149 +1227,70 @@ async def invoke_agent(
                     break
 
                 step_status, tool_output, obs = await _execute_bound_tool(
-                    db, current_user, cfg.customer_id, binding, proposed
+                    db, current_user, cfg.customer_id, b, proposed
                 )
-                tools_used.append(binding.target_slug)
+                tools_used.append(b.target_slug)
                 steps.append(
                     AgentReasoningStep(
-                        iteration=iteration,
-                        thought=f"LLM invoked '{binding.target_name}' (v{binding.pinned_version_number or 1}).",
-                        tool_slug=binding.target_slug,
-                        tool_name=binding.target_name,
+                        iteration=idx,
+                        thought=f"Invoking '{b.target_name}' (v{b.pinned_version_number or 1}) to fulfill request.",
+                        tool_slug=b.target_slug,
+                        tool_name=b.target_name,
                         proposed_inputs=proposed,
                         status=step_status,  # type: ignore[arg-type]
                         observation=obs,
                         output=tool_output,
                     )
                 )
-                llm_messages.append(
-                    {
-                        "role": "assistant",
-                        "content": llm_resp.get("content") or "",
-                        "tool_calls": llm_resp.get("raw_tool_calls") or [],
-                    }
-                )
-                llm_messages.append({"role": "tool", "name": slug, "content": obs})
+                # In deterministic fallback, stop after executing the top-scoring intent tool
+                if scored and idx == 1 and (len(scored) == 1 or scored[0][0] > scored[1][0]):
+                    break
 
-            if paused_for_hitl:
-                break
-            next_resp = await _call_llm_chat(db, cfg.customer_id, cfg.model_profile_id, llm_messages, cfg.llm_tool_specs)
-            if next_resp is None:
-                final_answer = f"[{cfg.name}] Executed {', '.join(tools_used)}."
-                break
-            llm_resp = next_resp
-        else:
-            final_answer = llm_resp.get("content") or f"[{cfg.name}] Reached max iterations ({cfg.max_iterations})."
-
-    # --- Path 2: Deterministic Fallback (no LLM profile configured or offline local testing) ---
-    else:
-        msg_lower = payload.message.lower()
-        # Rank tools by keyword overlap with slug/name
-        scored: List[Tuple[int, AgentToolBindingDetail]] = []
-        for b in active_bindings:
-            tokens = [
-                tok
-                for tok in (b.target_slug.replace("_", " ").lower().split() + b.target_name.lower().split())
-                if len(tok) > 2
-            ]
-            score = sum(1 for tok in set(tokens) if tok in msg_lower)
-            if score > 0:
-                scored.append((score, b))
-        scored.sort(key=lambda x: x[0], reverse=True)
-        matched = [b for _, b in scored]
-        if not matched and active_bindings:
-            matched = [active_bindings[0]]
-
-        # Execute the best-matching tool (or matching chain up to max_iterations)
-        for idx, b in enumerate(matched[: cfg.max_iterations], start=1):
-            extracted = _extract_args_from_message(payload.message, merged_ctx, b.llm_visible_param_names)
-            pinned = _resolve_pinned_inputs(b.agent_locked_inputs, merged_ctx)
-            proposed = {**extracted, **pinned}
-
-            if b.effective_hitl_required:
-                paused_for_hitl = True
-                effective_sla = b.effective_sla_seconds or DEFAULT_TENANT_SLA_SECONDS
-                created_pa = await create_pending_action(
-                    db,
-                    current_user,
-                    CreatePendingActionRequest(
-                        action_type="RUNTIME_EXECUTION",
-                        workflow_id=agent_id,
-                        workflow_name=cfg.name,
-                        run_id=session_id,
-                        agent_node_id=DEFAULT_AGENT_NODE_ID,
-                        tool_id=b.target_id if b.target_type == "TENANT_TOOL" else None,
-                        tool_slug=b.target_slug,
-                        tool_version_number=b.pinned_version_number,
-                        summary=f"{b.target_name} requested by {cfg.name}: \"{payload.message[:140]}\"",
-                        proposed_payload=proposed,
-                        sla_seconds=effective_sla,
-                        customer_id=cfg.customer_id,
-                    ),
-                )
-                pending_action_id = created_pa.id
-                pending_action_short_code = created_pa.short_code
-                steps.append(
-                    AgentReasoningStep(
-                        iteration=idx,
-                        thought=f"Tool '{b.target_name}' matches user request and requires Human Approval (HITL).",
-                        tool_slug=b.target_slug,
-                        tool_name=b.target_name,
-                        proposed_inputs=proposed,
-                        status="PAUSED_HITL",
-                        sla_seconds=effective_sla,
-                        observation=f"Paused for human approval ({created_pa.short_code} · SLA: {effective_sla}s).",
-                        pending_action_id=created_pa.id,
-                    )
-                )
-                break
-
-            step_status, tool_output, obs = await _execute_bound_tool(
-                db, current_user, cfg.customer_id, b, proposed
+        if paused_for_hitl:
+            last = steps[-1]
+            final_answer = (
+                f"Action '{last.tool_name}' requires human approval before execution "
+                f"({pending_action_short_code} · SLA: {last.sla_seconds}s). Execution paused for Approver review."
             )
-            tools_used.append(b.target_slug)
-            steps.append(
-                AgentReasoningStep(
-                    iteration=idx,
-                    thought=f"Invoking '{b.target_name}' (v{b.pinned_version_number or 1}) to fulfill request.",
-                    tool_slug=b.target_slug,
-                    tool_name=b.target_name,
-                    proposed_inputs=proposed,
-                    status=step_status,  # type: ignore[arg-type]
-                    observation=obs,
-                    output=tool_output,
-                )
-            )
-            # In deterministic fallback, stop after executing the top-scoring intent tool
-            if scored and idx == 1 and (len(scored) == 1 or scored[0][0] > scored[1][0]):
-                break
+        elif not final_answer:
+            if steps:
+                names = ", ".join(s.tool_name or s.tool_slug or "tool" for s in steps)
+                last_obs = steps[-1].observation
+                final_answer = f"[{cfg.name}] Completed using {names}: {last_obs}"
+            else:
+                final_answer = f"[{cfg.name}] Responded directly (no tools attached) to: \"{payload.message}\""
 
-    if paused_for_hitl:
-        last = steps[-1]
-        final_answer = (
-            f"Action '{last.tool_name}' requires human approval before execution "
-            f"({pending_action_short_code} · SLA: {last.sla_seconds}s). Execution paused for Approver review."
+        agent_sp.set_status("paused_hitl" if paused_for_hitl else "completed")
+        agent_sp.set_hitl(pending_action_id)
+        agent_sp.set_output(
+            {
+                "final_answer": final_answer,
+                "status": "PAUSED_HITL" if paused_for_hitl else "COMPLETED",
+                "tools_used": tools_used,
+                "steps_count": len(steps),
+            }
         )
-    elif not final_answer:
-        if steps:
-            names = ", ".join(s.tool_name or s.tool_slug or "tool" for s in steps)
-            last_obs = steps[-1].observation
-            final_answer = f"[{cfg.name}] Completed using {names}: {last_obs}"
-        else:
-            final_answer = f"[{cfg.name}] Responded directly (no tools attached) to: \"{payload.message}\""
+        agent_sp.set_metadata(llm_mode=llm_mode, tools_used=tools_used, steps_count=len(steps))
+        if last_model_name or total_prompt_tokens or total_completion_tokens:
+            agent_sp.set_llm_usage(
+                provider=last_model_provider,
+                model=last_model_name,
+                prompt_tokens=total_prompt_tokens,
+                completion_tokens=total_completion_tokens,
+            )
 
-    return AgentTestResponse(
-        agent_id=agent_id,
-        session_id=session_id,
-        status="PAUSED_HITL" if paused_for_hitl else "COMPLETED",
-        steps=steps,
-        final_answer=final_answer,
-        active_tool_count=len(active_bindings),
-        tools_used=tools_used,
-        pending_action_id=pending_action_id,
-        pending_action_short_code=pending_action_short_code,
-        llm_mode=llm_mode,  # type: ignore[arg-type]
-    )
+        return AgentTestResponse(
+            agent_id=agent_id,
+            session_id=session_id,
+            status="PAUSED_HITL" if paused_for_hitl else "COMPLETED",
+            steps=steps,
+            final_answer=final_answer,
+            active_tool_count=len(active_bindings),
+            tools_used=tools_used,
+            pending_action_id=pending_action_id,
+            pending_action_short_code=pending_action_short_code,
+            llm_mode=llm_mode,  # type: ignore[arg-type]
+        )
 
 
 async def run_agent_test(
@@ -1189,4 +1301,4 @@ async def run_agent_test(
     requested_customer_id: Optional[str] = None,
 ) -> AgentTestResponse:
     """Interactive test runner for the No-Graph Agent Builder (delegates to `invoke_agent`)."""
-    return await invoke_agent(db, current_user, agent_id, payload, requested_customer_id)
+    return await invoke_agent(db, current_user, agent_id, payload, requested_customer_id, source="studio_test")

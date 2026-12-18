@@ -503,6 +503,11 @@ def create_node_execution_wrapper(
                 span.set_attribute("node.id", str(node_id))
             if getattr(state, "trace_id", None):
                 span.set_attribute("trace_id", str(state.trace_id))
+            if isinstance(agent_config, dict):
+                if agent_config.get("customer_id") is not None:
+                    span.set_attribute("tenant.id", str(agent_config.get("customer_id")))
+                if agent_config.get("id") is not None:
+                    span.set_attribute("workflow.id", str(agent_config.get("id")))
             
             # DESIGN CHANGE (node timing -> metadata): wrapper-level start mark so the
             # exception path below (DB/config resolution failures before run()) also
@@ -665,7 +670,17 @@ def create_node_execution_wrapper(
                 ) 
 
                 # Call run() to leverage the standardized wrapper (logging, validation, timing)
+                run_context.setdefault("node_id", node_id)
+                run_context.setdefault("workflow_id", workflow_id)
+                run_context.setdefault("customer_id", customer_id)
                 result = await agent.run(agent_input)
+
+                span.set_attribute("node.status", str(result.status))
+                if isinstance(result.metadata, dict) and result.metadata.get("latency_ms") is not None:
+                    span.set_attribute("node.latency_ms", float(result.metadata["latency_ms"]))
+                if result.status == "failure":
+                    from opentelemetry.trace import Status, StatusCode
+                    span.set_status(Status(StatusCode.ERROR, result.error_message or "Node execution failed"))
                 
                 logger.info(
                     "node_execution_completed",

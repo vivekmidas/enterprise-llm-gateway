@@ -23,8 +23,8 @@ class SQLiteDBExecutor(DBExecutor):
             db_type=self.db_type,
         )
         database_path = connection_config.get("path") or connection_config.get("database") or "./database.db"
-        timeout = connection_config.get("timeout", 5.0)
-        conn = sqlite3.connect(database_path, timeout=timeout)
+        timeout = connection_config.get("timeout", 5.0)  # Default timeout of 5 seconds
+        conn = sqlite3.connect(database_path, timeout=float(timeout))
         conn.row_factory = sqlite3.Row
 
         self.logger.info("acquired_sqlite_connection", database=database_path)

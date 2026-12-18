@@ -160,6 +160,29 @@ async def create_pending_action(
     await db.commit()
     await db.refresh(rec)
 
+    from app.core.telemetry import emit_instant_event
+
+    emit_instant_event(
+        "hitl.paused",
+        span_type="hitl",
+        trace_id=rec.run_id,
+        customer_id=rec.customer_id,
+        user_id=rec.requested_by,
+        entity_type="hitl",
+        entity_id=rec.tool_id or rec.workflow_id,
+        entity_slug=rec.tool_slug,
+        entity_name=rec.workflow_name,
+        source="hitl",
+        status="paused_hitl",
+        input_payload=rec.proposed_payload,
+        pending_action_id=rec.id,
+        metadata={
+            "action_type": rec.action_type,
+            "sla_seconds": rec.sla_seconds,
+            "assigned_approver_role": rec.assigned_approver_role,
+        },
+    )
+
     row_dict = {
         "id": rec.id,
         "customer_id": rec.customer_id,
@@ -358,6 +381,30 @@ async def decide_pending_action(
 
     await db.commit()
     await db.refresh(rec)
+
+    from app.core.telemetry import emit_instant_event
+
+    emit_instant_event(
+        f"hitl.{payload.decision.lower()}",
+        span_type="hitl",
+        trace_id=rec.run_id,
+        customer_id=rec.customer_id,
+        user_id=rec.decided_by,
+        entity_type="hitl",
+        entity_id=rec.tool_id or rec.workflow_id,
+        entity_slug=rec.tool_slug,
+        entity_name=rec.workflow_name,
+        source="hitl",
+        status="completed" if payload.decision == "APPROVED" else "cancelled",
+        input_payload=rec.modified_payload if rec.modified_payload is not None else rec.proposed_payload,
+        pending_action_id=rec.id,
+        metadata={
+            "action_type": rec.action_type,
+            "decision": payload.decision,
+            "mttr_seconds": mttr,
+            "decision_comment": comment or None,
+        },
+    )
 
     # If approving a RUNTIME_EXECUTION request for a Tier-2 tool, execute it now with approved payload
     execution_result: Optional[Dict[str, Any]] = None

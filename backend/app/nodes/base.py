@@ -1685,194 +1685,256 @@ class BaseNode(BaseModel, abc.ABC, metaclass=_BaseNodeMeta):
         prepare input -> resolve files -> validate input -> execute -> validate output -> stamp timing.
         Never raises: exceptions are converted to a failure NodeOutput.
         """
+        from app.core.telemetry import sanitize_payload, telemetry_span
+
         start_ts, perf_start = time.time(), time.perf_counter()
-        self.logger.info("node_run_started", name=self.name, trace_id=inp.trace_id)
-        output: Optional[NodeOutput] = None
-        try:
-            # 1. Prepare input: (Registry defaults enriched by init) < workflow config
-            inp.context = inp.context or {}
-            inp.config = {**self.properties, **inp.config}
+        ctx = inp.context or {}
+        user_data = ctx.get("user_data") if isinstance(ctx.get("user_data"), dict) else {}
+        customer_id = ctx.get("customer_id") or user_data.get("customer_id") or self.customer_id
+        user_id = ctx.get("user_id") or user_data.get("user_id")
+        entity_type = (
+            "tool"
+            if ctx.get("tool_id")   or self.is_configured_tool
+            else "resource"
+            if ctx.get("resource_id")
+            else "node"
+        )
+        entity_id = ctx.get("tool_id") or ctx.get("resource_id") or ctx.get("node_id")
+        entity_slug = ctx.get("tool_slug") or ctx.get("resource_slug") or self.tool_slug or self.name
 
-            input_data: Any = {}
-            raw_malformed_json = False
-            if inp.data:
-                try:
-                    input_data = json.loads(inp.data)
-                except Exception:
-                    input_data = inp.data
-                    stripped_in = inp.data.strip() if isinstance(inp.data, str) else ""
-                    if stripped_in.startswith("{") or stripped_in.startswith("["):
-                        raw_malformed_json = True
-
-            mapping_config = inp.config.get("mapping_template") or inp.config.get("input_mappings")
-            if isinstance(mapping_config, str):
-                try:
-                    mapping_config = json.loads(mapping_config)
-                except Exception:
-                    pass
-            if isinstance(mapping_config, dict):
-                mapping_config = {k: v for k, v in mapping_config.items() if not k.startswith('_')}
-
-            # Render jinja templates in data (mapping_config is the data source if present) and config
+        async with telemetry_span(
+            f"node.run:{self.name}",
+            span_type="node",
+            trace_id=inp.trace_id or None,
+            customer_id=customer_id,
+            user_id=user_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            entity_slug=entity_slug,
+            entity_name=self.label or self.name,
+            entity_version=ctx.get("tool_version") or self.version,
+            base_node_name=self.name,
+            source=ctx.get("source") or "workflow",
+            input_payload=inp.data,
+        ) as sp:
+            if not inp.trace_id:
+                inp.trace_id = sp.trace_id
+            self.logger.info("node_run_started", name=self.name, trace_id=inp.trace_id)
+            output: Optional[NodeOutput] = None
             try:
-                render_context: Dict[str, Any] = dict(inp.context)
-                reserved_ctx_keys = {"nodes", "state", "input_data", "user_data", "context", "metadata"}
-                if isinstance(input_data, dict):
-                    for ik, iv in input_data.items():
-                        if ik not in reserved_ctx_keys:
-                            render_context[ik] = iv
-                render_context["input_data"] = input_data
-                # PRD-EXEC-001 / FE-9: read-only per-node I/O map keyed by node_id:
-                # nodes.<node_id>.input.<field> and nodes.<node_id>.output.<field>
-                render_context["nodes"] = inp.context.get("nodes") or {}
-                raw_state = inp.context.get("state") or {}
-                render_context["state"] = StateDict(raw_state) if isinstance(raw_state, dict) else raw_state
-                render_context["user_data"] = inp.context.get("user_data", {})
-                self.logger.debug("running_node:resolve_jinja_template", render_context=render_context, trace_id=inp.trace_id)
+                # 1. Prepare input: (Registry defaults enriched by init) < workflow config
+                inp.context = inp.context or {}
+                inp.config = {**self.properties, **inp.config}
+                sp.set_metadata(config_keys=sorted(inp.config.keys()))
 
-                # ==================================================================
-                # BLOCK COMMENT: ISOLATED INPUT CONTRACT MAPPING RESOLUTION
-                # Reference: PRD-EXEC-001 / FE-9 & EPIC-PROPS-CONTRACT-001
-                # Description:
-                #     When mapping_template is configured, resolves ONLY the mapped
-                #     fields (Fixed values and Jinja {{ ... }} expressions against
-                #     nodes.*, immediate upstream, or state.*) without bleeding
-                #     unmapped upstream keys into this node's input payload.
-                # ==================================================================
-                if isinstance(mapping_config, dict) and mapping_config:
-                    resolved_data = self._resolve_jinja_templates(mapping_config, render_context)
-                else:
-                    resolved_data = self._resolve_jinja_templates(mapping_config or input_data, render_context)
-
-                # Apply input_contract rule defaults (including when a skipped conditional
-                # branch resolved to None) and coerce JSON string literals for object/array fields.
-                active_contract = inp.input_schema if isinstance(inp.input_schema, dict) and inp.input_schema else (
-                    self.input_contract if isinstance(self.input_contract, dict) else {}
-                )
-                contract_rules = active_contract.get("rules") if isinstance(active_contract, dict) else None
-                if isinstance(resolved_data, dict) and isinstance(contract_rules, list):
-                    for r in contract_rules:
-                        if not isinstance(r, dict):
-                            continue
-                        fname = r.get("field_name") or r.get("field") or r.get("key")
-                        ftype = str(r.get("field_type") or r.get("type") or "").lower()
-                        if not fname:
-                            continue
-                        if (fname not in resolved_data or resolved_data[fname] in (None, "")) and r.get("default") is not None and r.get("default") != "":
-                            resolved_data[fname] = r.get("default")
-                        if fname in resolved_data and isinstance(resolved_data[fname], str) and ftype in ("object", "array", "json"):
-                            raw_str = resolved_data[fname].strip()
-                            if (raw_str.startswith("{") and raw_str.endswith("}")) or (raw_str.startswith("[") and raw_str.endswith("]")):
-                                try:
-                                    resolved_data[fname] = json.loads(raw_str)
-                                except Exception:
-                                    pass
-                elif isinstance(resolved_data, dict) and isinstance(active_contract.get("properties"), dict):
-                    for fname, fdef in active_contract["properties"].items():
-                        if not isinstance(fdef, dict):
-                            continue
-                        if (fname not in resolved_data or resolved_data[fname] in (None, "")) and fdef.get("default") is not None and fdef.get("default") != "":
-                            resolved_data[fname] = fdef.get("default")
-
-                # STORY-AGENT-002: Strip locked parameter keys from caller/LLM input prior
-                # to dynamic contract validation so strict dynamic contracts validate cleanly
-                # and callers cannot smuggle overrides for locked parameters.
-                if self.locked_inputs and isinstance(self.locked_inputs, dict) and isinstance(resolved_data, dict):
-                    resolved_data = {
-                        k: v for k, v in resolved_data.items() if k not in self.locked_inputs
-                    }
-
-                # Store resolved input directly as flat JSON (unless raw input was malformed JSON)
-                if not (raw_malformed_json and not (isinstance(mapping_config, dict) and mapping_config)):
-                    inp.data = json.dumps(resolved_data, default=str) if not isinstance(resolved_data, str) else resolved_data
-                inp.config = self._resolve_jinja_templates(inp.config, render_context)
-            except StateVariableMissingError as sve:
-                self.logger.error("missing_state_variable", trace_id=inp.trace_id, error=str(sve))
-                output = NodeOutput(
-                    trace_id=inp.trace_id,
-                    data=inp.data,
-                    status="failure",
-                    error_code=400,
-                    error_message=f"Missing state variable: {str(sve)}",
-                    violations=["missing_state_variable"],
-                )
-            except Exception as e:
-                self.logger.error("failed_to_resolve_mapping_templates", trace_id=inp.trace_id, error=str(e))
-
-            # 2. Resolve file fields declared as field_type='file' in the contract
-            try:
-                self._resolve_file_fields(inp)
-            except OSError as exc:
-                self.logger.error("file_field_error", error=str(exc), trace_id=inp.trace_id)
-                template = next((m for t, m in _FILE_ERROR_MESSAGES.items() if isinstance(exc, t)), "File I/O error: {exc}")
-                output = NodeOutput(trace_id=inp.trace_id, data=inp.data, status="failure", error_message=template.format(exc=exc))
-
-            # 3. Fill stateable input fields from context.state, then validate input
-            #    (contract first, then force-overlay STORY-AGENT-002 locked_inputs, then node-specific checks)
-            if output is None:
-                output = self._apply_state_to_input(inp)
-            if output is None:
-                output = await self.validate_input_contract(inp)
-            if output is None and self.locked_inputs and isinstance(self.locked_inputs, dict):
-                parsed_payload: Dict[str, Any] = {}
+                input_data: Any = {}
+                raw_malformed_json = False
                 if inp.data:
                     try:
-                        loaded_payload = json.loads(inp.data) if isinstance(inp.data, str) else inp.data
-                        if isinstance(loaded_payload, dict):
-                            parsed_payload = loaded_payload
+                        input_data = json.loads(inp.data)
                     except Exception:
-                        parsed_payload = {}
-                inp.data = json.dumps({**parsed_payload, **self.locked_inputs}, default=str)
-            if output is None:
-                output = await self.validate_input(inp)
+                        input_data = inp.data
+                        stripped_in = inp.data.strip() if isinstance(inp.data, str) else ""
+                        if stripped_in.startswith("{") or stripped_in.startswith("["):
+                            raw_malformed_json = True
 
-            # 4. Execute + 5. Validate output
-            if output is None:
-                self.logger.info(f"Node execution started {self.name}", trace_id=inp.trace_id)
-                output = await self.execute(inp)
-                if not output.error_message and not output.violations and output.status != "failure":
-                    await self.validate_output_contract(inp, output)
-                output.status = "failure" if output.error_message or output.violations else "success"
-                # Publish stateable output fields (consumed by workflows.service -> context.state)
-                if output.status == "success":
-                    published = self._collect_state_from_output(inp, output)
-                    if published:
-                        output.metadata = {**(output.metadata or {}), "state_published": published}
-        except Exception as e:
-            self.logger.error("node_run_exception", name=self.name, error=str(e), trace_id=inp.trace_id, input=inp.model_dump())
-            output = NodeOutput(trace_id=inp.trace_id, data=inp.data, error_code=500, status="failure", error_message=str(e))
+                mapping_config = inp.config.get("mapping_template") or inp.config.get("input_mappings")
+                if isinstance(mapping_config, str):
+                    try:
+                        mapping_config = json.loads(mapping_config)
+                    except Exception:
+                        pass
+                if isinstance(mapping_config, dict):
+                    mapping_config = {k: v for k, v in mapping_config.items() if not k.startswith('_')}
 
-        # 6. Populate canonical typed response (Any) returned to the workflow for replacement.
-        # On failure, emit structured error details; on success, preserve an explicit
-        # subclass-provided output.response or parse output.data into native Python types.
-        if output.status == "failure":
-            err_code = output.error_code if (output.error_code and output.error_code != 200) else 500
-            output.response = {
-                "error": output.error_message or "Node execution failed",
-                "error_code": err_code,
-                "agent_name": self.name,
-                "violations": list(output.violations or []),
-            }
-        elif output.response is None:
-            raw_data = output.data
-            if isinstance(raw_data, str) and raw_data:
+                # Render jinja templates in data (mapping_config is the data source if present) and config
                 try:
-                    output.response = json.loads(raw_data)
-                except Exception:
-                    output.response = raw_data
-            else:
-                output.response = raw_data
+                    render_context: Dict[str, Any] = dict(inp.context)
+                    reserved_ctx_keys = {"nodes", "state", "input_data", "user_data", "context", "metadata"}
+                    if isinstance(input_data, dict):
+                        for ik, iv in input_data.items():
+                            if ik not in reserved_ctx_keys:
+                                render_context[ik] = iv
+                    render_context["input_data"] = input_data
+                    # PRD-EXEC-001 / FE-9: read-only per-node I/O map keyed by node_id:
+                    # nodes.<node_id>.input.<field> and nodes.<node_id>.output.<field>
+                    render_context["nodes"] = inp.context.get("nodes") or {}
+                    raw_state = inp.context.get("state") or {}
+                    render_context["state"] = StateDict(raw_state) if isinstance(raw_state, dict) else raw_state
+                    render_context["user_data"] = inp.context.get("user_data", {})
+                    self.logger.debug("running_node:resolve_jinja_template", render_context=render_context, trace_id=inp.trace_id)
 
-        # 7. Stamp timing metadata (authoritative: overrides any node-provided timing keys)
-        output.metadata = {**(output.metadata or {}), **build_timing_metadata(start_ts, perf_start=perf_start)}
-        self.logger.info(
-            "node_run_completed",
-            name=self.name,
-            status=output.status,
-            latency_ms=output.metadata["latency_ms"],
-            trace_id=inp.trace_id,
-        )
-        return output
+                    # ==================================================================
+                    # BLOCK COMMENT: ISOLATED INPUT CONTRACT MAPPING RESOLUTION
+                    # Reference: PRD-EXEC-001 / FE-9 & EPIC-PROPS-CONTRACT-001
+                    # Description:
+                    #     When mapping_template is configured, resolves ONLY the mapped
+                    #     fields (Fixed values and Jinja {{ ... }} expressions against
+                    #     nodes.*, immediate upstream, or state.*) without bleeding
+                    #     unmapped upstream keys into this node's input payload.
+                    # ==================================================================
+                    if isinstance(mapping_config, dict) and mapping_config:
+                        resolved_data = self._resolve_jinja_templates(mapping_config, render_context)
+                    else:
+                        resolved_data = self._resolve_jinja_templates(mapping_config or input_data, render_context)
+
+                    # Apply input_contract rule defaults (including when a skipped conditional
+                    # branch resolved to None) and coerce JSON string literals for object/array fields.
+                    active_contract = inp.input_schema if isinstance(inp.input_schema, dict) and inp.input_schema else (
+                        self.input_contract if isinstance(self.input_contract, dict) else {}
+                    )
+                    contract_rules = active_contract.get("rules") if isinstance(active_contract, dict) else None
+                    if isinstance(resolved_data, dict) and isinstance(contract_rules, list):
+                        for r in contract_rules:
+                            if not isinstance(r, dict):
+                                continue
+                            fname = r.get("field_name") or r.get("field") or r.get("key")
+                            ftype = str(r.get("field_type") or r.get("type") or "").lower()
+                            if not fname:
+                                continue
+                            if (fname not in resolved_data or resolved_data[fname] in (None, "")) and r.get("default") is not None and r.get("default") != "":
+                                resolved_data[fname] = r.get("default")
+                            if fname in resolved_data and isinstance(resolved_data[fname], str) and ftype in ("object", "array", "json"):
+                                raw_str = resolved_data[fname].strip()
+                                if (raw_str.startswith("{") and raw_str.endswith("}")) or (raw_str.startswith("[") and raw_str.endswith("]")):
+                                    try:
+                                        resolved_data[fname] = json.loads(raw_str)
+                                    except Exception:
+                                        pass
+                    elif isinstance(resolved_data, dict) and isinstance(active_contract.get("properties"), dict):
+                        for fname, fdef in active_contract["properties"].items():
+                            if not isinstance(fdef, dict):
+                                continue
+                            if (fname not in resolved_data or resolved_data[fname] in (None, "")) and fdef.get("default") is not None and fdef.get("default") != "":
+                                resolved_data[fname] = fdef.get("default")
+
+                    # STORY-AGENT-002: Strip locked parameter keys from caller/LLM input prior
+                    # to dynamic contract validation so strict dynamic contracts validate cleanly
+                    # and callers cannot smuggle overrides for locked parameters.
+                    if self.locked_inputs and isinstance(self.locked_inputs, dict) and isinstance(resolved_data, dict):
+                        resolved_data = {
+                            k: v for k, v in resolved_data.items() if k not in self.locked_inputs
+                        }
+
+                    # Store resolved input directly as flat JSON (unless raw input was malformed JSON)
+                    if not (raw_malformed_json and not (isinstance(mapping_config, dict) and mapping_config)):
+                        inp.data = json.dumps(resolved_data, default=str) if not isinstance(resolved_data, str) else resolved_data
+                    inp.config = self._resolve_jinja_templates(inp.config, render_context)
+                except StateVariableMissingError as sve:
+                    self.logger.error("missing_state_variable", trace_id=inp.trace_id, error=str(sve))
+                    output = NodeOutput(
+                        trace_id=inp.trace_id,
+                        data=inp.data,
+                        status="failure",
+                        error_code=400,
+                        error_message=f"Missing state variable: {str(sve)}",
+                        violations=["missing_state_variable"],
+                    )
+                except Exception as e:
+                    self.logger.error("failed_to_resolve_mapping_templates", trace_id=inp.trace_id, error=str(e))
+
+                # 2. Resolve file fields declared as field_type='file' in the contract
+                try:
+                    self._resolve_file_fields(inp)
+                except OSError as exc:
+                    self.logger.error("file_field_error", error=str(exc), trace_id=inp.trace_id)
+                    template = next((m for t, m in _FILE_ERROR_MESSAGES.items() if isinstance(exc, t)), "File I/O error: {exc}")
+                    output = NodeOutput(trace_id=inp.trace_id, data=inp.data, status="failure", error_message=template.format(exc=exc))
+
+                # 3. Fill stateable input fields from context.state, then validate input
+                #    (contract first, then force-overlay STORY-AGENT-002 locked_inputs, then node-specific checks)
+                if output is None:
+                    output = self._apply_state_to_input(inp)
+                if output is None:
+                    output = await self.validate_input_contract(inp)
+                if output is None and self.locked_inputs and isinstance(self.locked_inputs, dict):
+                    parsed_payload: Dict[str, Any] = {}
+                    if inp.data:
+                        try:
+                            loaded_payload = json.loads(inp.data) if isinstance(inp.data, str) else inp.data
+                            if isinstance(loaded_payload, dict):
+                                parsed_payload = loaded_payload
+                        except Exception:
+                            parsed_payload = {}
+                    inp.data = json.dumps({**parsed_payload, **self.locked_inputs}, default=str)
+                if output is None:
+                    output = await self.validate_input(inp)
+
+                # Capture resolved, masked input payload right before execution
+                sp.set_input(inp.data)
+
+                # 4. Execute + 5. Validate output
+                if output is None:
+                    self.logger.info(f"Node execution started {self.name}", trace_id=inp.trace_id)
+                    output = await self.execute(inp)
+                    if not output.error_message and not output.violations and output.status != "failure":
+                        await self.validate_output_contract(inp, output)
+                    output.status = "failure" if output.error_message or output.violations else "success"
+                    # Publish stateable output fields (consumed by workflows.service -> context.state)
+                    if output.status == "success":
+                        published = self._collect_state_from_output(inp, output)
+                        if published:
+                            output.metadata = {**(output.metadata or {}), "state_published": published}
+            except Exception as e:
+                self.logger.error("node_run_exception", name=self.name, error=str(e), trace_id=inp.trace_id, input=sanitize_payload(inp.model_dump()))
+                output = NodeOutput(trace_id=inp.trace_id, data=inp.data, error_code=500, status="failure", error_message=str(e))
+                sp.set_error(str(e), error_type=type(e).__name__)
+
+            # 6. Populate canonical typed response (Any) returned to the workflow for replacement.
+            # On failure, emit structured error details; on success, preserve an explicit
+            # subclass-provided output.response or parse output.data into native Python types.
+            if output.status == "failure":
+                err_code = output.error_code if (output.error_code and output.error_code != 200) else 500
+                output.response = {
+                    "error": output.error_message or "Node execution failed",
+                    "error_code": err_code,
+                    "agent_name": self.name,
+                    "violations": list(output.violations or []),
+                }
+            elif output.response is None:
+                raw_data = output.data
+                if isinstance(raw_data, str) and raw_data:
+                    try:
+                        output.response = json.loads(raw_data)
+                    except Exception:
+                        output.response = raw_data
+                else:
+                    output.response = raw_data
+
+            # 7. Stamp timing metadata (authoritative: overrides any node-provided timing keys)
+            output.metadata = {**(output.metadata or {}), **build_timing_metadata(start_ts, perf_start=perf_start)}
+
+            # Populate telemetry span outcome, violations, and any LLM token metadata
+            sp.set_output(output.response if output.response is not None else output.data)
+            if output.violations:
+                sp.set_violations(output.violations)
+            if output.status == "failure":
+                sp.set_error(
+                    output.error_message or "; ".join(str(v) for v in (output.violations or [])) or "Node execution failed",
+                    error_type=sp.record.error_type or f"NodeFailure({output.error_code or 500})",
+                )
+            else:
+                sp.set_status("completed")
+
+            meta = output.metadata or {}
+            usage = meta.get("token_usage") if isinstance(meta.get("token_usage"), dict) else meta
+            if any(k in usage for k in ("prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "output_tokens")):
+                sp.set_llm_usage(
+                    provider=meta.get("provider") or meta.get("llm_provider"),
+                    model=meta.get("model") or meta.get("llm_model"),
+                    prompt_tokens=usage.get("prompt_tokens") or usage.get("input_tokens"),
+                    completion_tokens=usage.get("completion_tokens") or usage.get("output_tokens"),
+                    total_tokens=usage.get("total_tokens"),
+                )
+
+            self.logger.info(
+                "node_run_completed",
+                name=self.name,
+                status=output.status,
+                latency_ms=output.metadata["latency_ms"],
+                trace_id=inp.trace_id,
+            )
+            return output
 
 class TriggerNode(BaseNode, abc.ABC):
     """
