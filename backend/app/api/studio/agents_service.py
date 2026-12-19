@@ -32,6 +32,8 @@ from app.api.studio.agent_schemas import (
     AgentToolBindingDetail,
     AgentToolBindingInput,
     CreateAgentRequest,
+    DraftAgentInstructionsRequest,
+    DraftAgentInstructionsResponse,
     UpdateAgentRequest,
 )
 from app.api.studio.approvals_schemas import CreatePendingActionRequest
@@ -1302,3 +1304,108 @@ async def run_agent_test(
 ) -> AgentTestResponse:
     """Interactive test runner for the No-Graph Agent Builder (delegates to `invoke_agent`)."""
     return await invoke_agent(db, current_user, agent_id, payload, requested_customer_id, source="studio_test")
+
+
+def _build_deterministic_instructions(payload: DraftAgentInstructionsRequest) -> str:
+    """Structured fallback instructions when no LLM profile is selected or reachable."""
+    agent_name = (payload.name or "").strip() or "Enterprise Assistant Agent"
+    role_line = f"You are {agent_name}."
+    if payload.description and payload.description.strip():
+        role_line += f" {payload.description.strip()}"
+
+    lines: List[str] = [role_line, ""]
+
+    if payload.goal and payload.goal.strip():
+        lines.append("Primary Goal:")
+        lines.append(f"- {payload.goal.strip()}")
+        lines.append("")
+
+    if payload.tools:
+        lines.append("Available Tools & Usage Rules:")
+        for t in payload.tools:
+            params_str = f" (params: {', '.join(t.exposed_params)})" if t.exposed_params else ""
+            hitl_note = " [Requires human approval before execution]" if t.require_hitl else ""
+            desc = f" — {t.description.strip()}" if t.description and t.description.strip() else ""
+            lines.append(f"- `{t.slug}` ({t.name}){params_str}{desc}{hitl_note}")
+        lines.append("")
+
+    lines.append("Operating Guidelines:")
+    if payload.tools:
+        lines.append("1. Prefer read-only lookup tools before taking any state-changing action.")
+        lines.append("2. Never fabricate tool inputs; ask the user to clarify missing required parameters.")
+        if any(t.require_hitl for t in payload.tools):
+            lines.append("3. Clearly summarize proposed actions and parameters before invoking approval-gated tools.")
+        lines.append("4. If a tool returns an error, explain the issue clearly or try a safe alternative instead of guessing.")
+    else:
+        lines.append("1. Answer concisely and accurately using only verified information.")
+        lines.append("2. Ask focused clarifying questions when the user's request is ambiguous.")
+
+    if payload.current_instructions and payload.current_instructions.strip():
+        lines.append("")
+        lines.append("Additional Context / Existing Rules:")
+        lines.append(payload.current_instructions.strip())
+
+    return "\n".join(lines).strip()
+
+
+async def draft_agent_instructions(
+    db: AsyncSession,
+    current_user: User,
+    payload: DraftAgentInstructionsRequest,
+) -> DraftAgentInstructionsResponse:
+    """
+    Drafts or refines an Agent's Goal & System Instructions using the tenant's selected
+    Model Profile (`_call_llm_chat`), with a structured deterministic fallback.
+    """
+    tenant_id = _resolve_tenant_id(current_user, payload.customer_id)
+
+    if payload.model_profile_id:
+        tool_lines = []
+        for t in payload.tools:
+            params_str = f"params=[{', '.join(t.exposed_params)}]" if t.exposed_params else "no exposed params"
+            hitl_str = ", HITL_APPROVAL_REQUIRED" if t.require_hitl else ""
+            desc = t.description.strip() if t.description else ""
+            tool_lines.append(f"- {t.slug} ({t.name}): {desc} ({params_str}{hitl_str})")
+
+        system_prompt = (
+            "You are an expert Enterprise AI Agent Prompt Engineer. "
+            "Write clear, concise, production-ready system instructions for an autonomous AI agent. "
+            "Output ONLY the system instructions text (no markdown code fences, no preamble, no explanations). "
+            "Include role, goal, soft tool-sequencing guidance referencing exact tool slugs, parameter hygiene, "
+            "error recovery, and human-approval awareness when any tool requires HITL."
+        )
+        user_parts = [
+            f"Agent Name: {(payload.name or 'Untitled Agent').strip()}",
+            f"Description: {(payload.description or 'N/A').strip()}",
+            f"Reasoning Strategy: {payload.reasoning_strategy}",
+        ]
+        if payload.goal and payload.goal.strip():
+            user_parts.append(f"User Goal / Refinement Request: {payload.goal.strip()}")
+        if tool_lines:
+            user_parts.append("Attached Tools:\n" + "\n".join(tool_lines))
+        else:
+            user_parts.append("Attached Tools: None")
+        if payload.current_instructions and payload.current_instructions.strip():
+            user_parts.append(
+                "Current Instructions (refine and improve while preserving core intent):\n"
+                + payload.current_instructions.strip()
+            )
+        else:
+            user_parts.append("Task: Draft clean, actionable system instructions from scratch.")
+
+        llm_messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": "\n\n".join(user_parts)},
+        ]
+        llm_resp = await _call_llm_chat(db, tenant_id, payload.model_profile_id, llm_messages, [])
+        content = (llm_resp or {}).get("content")
+        if isinstance(content, str) and content.strip():
+            return DraftAgentInstructionsResponse(
+                instructions=content.strip(),
+                llm_mode="llm",
+            )
+
+    return DraftAgentInstructionsResponse(
+        instructions=_build_deterministic_instructions(payload),
+        llm_mode="deterministic_fallback",
+    )

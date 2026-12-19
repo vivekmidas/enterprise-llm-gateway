@@ -144,3 +144,31 @@ class AgentTestResponse(BaseModel):
     pending_action_id: Optional[str] = None
     pending_action_short_code: Optional[str] = None
     llm_mode: Literal["llm", "deterministic_fallback"] = "deterministic_fallback"
+
+
+class DraftToolSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=255)
+    slug: str = Field(..., min_length=1, max_length=255)
+    description: Optional[str] = Field(default=None, max_length=1000)
+    exposed_params: List[str] = Field(default_factory=list, max_length=50)
+    require_hitl: bool = False
+
+
+class DraftAgentInstructionsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[str] = Field(default=None, max_length=255)
+    description: Optional[str] = Field(default=None, max_length=2000)
+    goal: Optional[str] = Field(default=None, max_length=4000)
+    current_instructions: Optional[str] = Field(default=None, max_length=16000)
+    model_profile_id: Optional[str] = Field(default=None, max_length=100)
+    reasoning_strategy: ReasoningStrategy = "function_calling"
+    tools: List[DraftToolSummary] = Field(default_factory=list, max_length=50)
+    customer_id: Optional[str] = Field(default=None, max_length=36)
+
+
+class DraftAgentInstructionsResponse(BaseModel):
+    instructions: str
+    llm_mode: Literal["llm", "deterministic_fallback"] = "deterministic_fallback"

@@ -21,6 +21,8 @@ from app.api.studio.agent_schemas import (
     AgentTestRequest,
     AgentTestResponse,
     CreateAgentRequest,
+    DraftAgentInstructionsRequest,
+    DraftAgentInstructionsResponse,
     UpdateAgentRequest,
 )
 from app.api.studio.resource_schemas import (
@@ -522,6 +524,15 @@ async def create_studio_agent(
     db: AsyncSession = Depends(get_db),
 ):
     return await agents_service.create_agent(db, current_user, body)
+
+
+@router.post("/agents/draft-instructions", response_model=DraftAgentInstructionsResponse)
+async def draft_studio_agent_instructions(
+    body: DraftAgentInstructionsRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await agents_service.draft_agent_instructions(db, current_user, body)
 
 
 @router.get("/agents/{agent_id}", response_model=AgentConfigResponse)
