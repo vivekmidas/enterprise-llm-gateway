@@ -41,6 +41,9 @@ WORKFLOW_VERSION = 1
 SET_VAR_MANIFEST_PATH = (
     BACKEND_ROOT / "app" / "nodes" / "built_in" / "set_variable" / "manifest.json"
 )
+SCHEDULER_MANIFEST_PATH = (
+    BACKEND_ROOT / "app" / "nodes" / "built_in" / "webhook" / "base" / "scheduler_agent" / "manifest.json"
+)
 
 
 def _now_iso() -> str:
@@ -170,11 +173,22 @@ def _build_workflow_payload(customer_id: str, owner_user_id: str) -> Dict[str, A
         }
     )
 
+    scheduler_props = {
+        "enabled": True,
+        "schedule_mode": "cron",
+        "cron_expression": "0 8 * * 1-5",
+        "timezone": "Asia/Kolkata",
+        "target_type": "workflow",
+        "overlap_policy": "skip",
+        "misfire_policy": "skip",
+        "payload_template": {"sku": "sku-sched-1", "unit_price": 75, "qty": 20},
+    }
+
     nodes_structure = [
         {
             "id": "trigger_webhook",
             "type": "custom",
-            "position": {"x": 80, "y": 240},
+            "position": {"x": 80, "y": 140},
             "data": {
                 "name": "api_webhook_agent",
                 "label": "Playground Webhook",
@@ -184,6 +198,21 @@ def _build_workflow_payload(customer_id: str, owner_user_id: str) -> Dict[str, A
                 "color": "#5E0CEC",
                 "properties": {"allowed_methods": ["POST"]},
                 "user_properties": {"allowed_methods": ["POST"]},
+            },
+        },
+        {
+            "id": "trigger_scheduler",
+            "type": "custom",
+            "position": {"x": 80, "y": 340},
+            "data": {
+                "name": "scheduler_agent",
+                "label": "Weekday 8am Scheduler",
+                "node_type": "TRIGGER",
+                "category": "trigger",
+                "icon": "clock",
+                "color": "#5E0CEC",
+                "properties": scheduler_props,
+                "user_properties": scheduler_props,
             },
         },
         {
@@ -271,6 +300,12 @@ def _build_workflow_payload(customer_id: str, owner_user_id: str) -> Dict[str, A
             "condition": "success",
         },
         {
+            "id": "e-scheduler-to-vars",
+            "source": "trigger_scheduler",
+            "target": "set_order_vars",
+            "condition": "success",
+        },
+        {
             "id": "e-vars-to-escalate",
             "source": "set_order_vars",
             "target": "escalate_vars",
@@ -305,8 +340,8 @@ def _build_workflow_payload(customer_id: str, owner_user_id: str) -> Dict[str, A
         "name": WORKFLOW_NAME,
         "description": (
             "Sandbox workflow for gateway.com to test old & new nodes "
-            "(api_webhook_agent, set_variable, conditional routing, transformer_node). "
-            "Drop in additional nodes (DB, LLM, Guard, Scheduler) to validate end-to-end."
+            "(api_webhook_agent, scheduler_agent, set_variable, conditional routing, transformer_node). "
+            "Drop in additional nodes (DB, LLM, Guard, Collection Transform) to validate end-to-end."
         ),
         "version": WORKFLOW_VERSION,
         "category": "playground",
@@ -416,6 +451,25 @@ async def seed_playground() -> Dict[str, Any]:
         else:
             cn.is_enabled = True
             cn.updated_at = _now_iso()
+
+        # 2b. Sync `scheduler_agent` manifest into NodeDB
+        sched_manifest = json.loads(SCHEDULER_MANIFEST_PATH.read_text(encoding="utf-8"))
+        sched_node = (
+            await db.execute(select(NodeDB).where(NodeDB.name == "scheduler_agent"))
+        ).scalar_one_or_none()
+        if sched_node:
+            sched_node.label = sched_manifest["label"]
+            sched_node.description = sched_manifest["description"]
+            sched_node.version = sched_manifest["version"]
+            sched_node.category = sched_manifest["category"]
+            sched_node.group = sched_manifest["group"]
+            sched_node.icon = sched_manifest["icon"]
+            sched_node.badge = sched_manifest["badge"]
+            sched_node.user_properties = sched_manifest["user_properties"]
+            sched_node.system_properties = sched_manifest["system_properties"]
+            sched_node.input_contract = sched_manifest["input_contract"]
+            sched_node.output_contract = sched_manifest["output_contract"]
+            sched_node.updated_at = _now_iso()
 
         # 3. Upsert WorkflowDB playground workflow
         wf_data = _build_workflow_payload(tenant.id, owner.id)
