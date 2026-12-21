@@ -44,6 +44,9 @@ SET_VAR_MANIFEST_PATH = (
 SCHEDULER_MANIFEST_PATH = (
     BACKEND_ROOT / "app" / "nodes" / "built_in" / "webhook" / "base" / "scheduler_agent" / "manifest.json"
 )
+NOTIFICATION_MANIFEST_PATH = (
+    BACKEND_ROOT / "app" / "nodes" / "built_in" / "notification_tool" / "manifest.json"
+)
 
 
 def _now_iso() -> str:
@@ -276,6 +279,31 @@ def _build_workflow_payload(customer_id: str, owner_user_id: str) -> Dict[str, A
             },
         },
         {
+            "id": "notify_escalation",
+            "type": "custom",
+            "position": {"x": 1380, "y": 110},
+            "data": {
+                "name": "notification_tool",
+                "label": "Notify Ops (Dry Run)",
+                "node_type": "TOOL",
+                "category": "communication",
+                "icon": "bell",
+                "color": "#5E0CEC",
+                "properties": {
+                    "channel": "log",
+                    "dry_run": False,
+                    "subject": "Escalation: High-Value Reorder Approval Needed",
+                    "to": "ops@gateway.com",
+                },
+                "user_properties": {
+                    "channel": "log",
+                    "dry_run": False,
+                    "subject": "Escalation: High-Value Reorder Approval Needed",
+                    "to": "ops@gateway.com",
+                },
+            },
+        },
+        {
             "id": "format_standard",
             "type": "custom",
             "position": {"x": 1060, "y": 370},
@@ -328,6 +356,12 @@ def _build_workflow_payload(customer_id: str, owner_user_id: str) -> Dict[str, A
             "condition": "success",
         },
         {
+            "id": "e-format-to-notify",
+            "source": "format_escalation",
+            "target": "notify_escalation",
+            "condition": "success",
+        },
+        {
             "id": "e-auto-to-format",
             "source": "auto_approve_vars",
             "target": "format_standard",
@@ -340,8 +374,8 @@ def _build_workflow_payload(customer_id: str, owner_user_id: str) -> Dict[str, A
         "name": WORKFLOW_NAME,
         "description": (
             "Sandbox workflow for gateway.com to test old & new nodes "
-            "(api_webhook_agent, scheduler_agent, set_variable, conditional routing, transformer_node). "
-            "Drop in additional nodes (DB, LLM, Guard, Collection Transform) to validate end-to-end."
+            "(api_webhook_agent, scheduler_agent, set_variable, conditional routing, transformer_node, notification_tool). "
+            "Drop in additional nodes (DB, LLM, Guard, Document Extract) to validate end-to-end."
         ),
         "version": WORKFLOW_VERSION,
         "category": "playground",
@@ -471,6 +505,72 @@ async def seed_playground() -> Dict[str, Any]:
             sched_node.output_contract = sched_manifest["output_contract"]
             sched_node.updated_at = _now_iso()
 
+        # 2c. Upsert NodeDB + CustomerNodeDB for `notification_tool`
+        notif_manifest = json.loads(NOTIFICATION_MANIFEST_PATH.read_text(encoding="utf-8"))
+        notif_node = (
+            await db.execute(select(NodeDB).where(NodeDB.name == "notification_tool"))
+        ).scalar_one_or_none()
+        if not notif_node:
+            notif_node = NodeDB(
+                id="node-notification-tool",
+                name=notif_manifest["name"],
+                label=notif_manifest["label"],
+                node_type=notif_manifest["node_type"],
+                description=notif_manifest["description"],
+                version=notif_manifest["version"],
+                category=notif_manifest["category"],
+                group=notif_manifest["group"],
+                icon=notif_manifest["icon"],
+                color=notif_manifest["color"],
+                badge=notif_manifest["badge"],
+                sub_label=notif_manifest["sub_label"],
+                user_properties=notif_manifest["user_properties"],
+                system_properties=notif_manifest["system_properties"],
+                input_contract=notif_manifest["input_contract"],
+                output_contract=notif_manifest["output_contract"],
+                available_for_end_user=True,
+                is_configured_tool=False,
+                created_by=owner.id,
+                created_at=_now_iso(),
+                updated_at=_now_iso(),
+            )
+            db.add(notif_node)
+        else:
+            notif_node.label = notif_manifest["label"]
+            notif_node.description = notif_manifest["description"]
+            notif_node.version = notif_manifest["version"]
+            notif_node.user_properties = notif_manifest["user_properties"]
+            notif_node.system_properties = notif_manifest["system_properties"]
+            notif_node.input_contract = notif_manifest["input_contract"]
+            notif_node.output_contract = notif_manifest["output_contract"]
+            notif_node.updated_at = _now_iso()
+
+        notif_cn = (
+            await db.execute(
+                select(CustomerNodeDB).where(
+                    CustomerNodeDB.customer_id == tenant.id,
+                    CustomerNodeDB.node_name == "notification_tool",
+                )
+            )
+        ).scalar_one_or_none()
+        if not notif_cn:
+            db.add(
+                CustomerNodeDB(
+                    id=f"cn-{tenant.id[:8]}-notification-tool",
+                    customer_id=tenant.id,
+                    node_name="notification_tool",
+                    label="Notification Tool",
+                    properties={},
+                    is_enabled=True,
+                    input_contract=notif_manifest["input_contract"],
+                    output_contract=notif_manifest["output_contract"],
+                    updated_at=_now_iso(),
+                )
+            )
+        else:
+            notif_cn.is_enabled = True
+            notif_cn.updated_at = _now_iso()
+
         # 3. Upsert WorkflowDB playground workflow
         wf_data = _build_workflow_payload(tenant.id, owner.id)
         existing_wf = (
@@ -498,7 +598,7 @@ async def seed_playground() -> Dict[str, Any]:
             "owner_username": owner.username,
             "workflow_id": WORKFLOW_ID,
             "workflow_name": WORKFLOW_NAME,
-            "node_enabled": "set_variable",
+            "nodes_enabled": ["set_variable", "notification_tool"],
         }
 
 
