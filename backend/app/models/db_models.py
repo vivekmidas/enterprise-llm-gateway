@@ -501,6 +501,8 @@ class CredentialDB(Base):
     id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
     name = Column(String(255), unique=True, index=True)
     type = Column(String(100), nullable=False)
+    provider_name = Column(String(100), nullable=True, index=True)
+    customer_id = Column(String(36), ForeignKey("customers.id"), nullable=True, index=True)
     config = Column(JSON, nullable=False)
     auth_data = Column(JSON, nullable=True)
     created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
@@ -509,13 +511,16 @@ class CredentialDB(Base):
 class OAuthProviderDB(Base):
     __tablename__ = "oauth_providers"
     id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
-    name = Column(String(255), unique=True, index=True) # Machine key, e.g., 'okta', 'linkedin'
-    label = Column(String(255)) # UI display name, e.g., 'Okta'
+    name = Column(String(255), unique=True, index=True) # Machine key, e.g., 'google', 'microsoft', 'yahoo'
+    label = Column(String(255)) # UI display name, e.g., 'Google Mail'
     description = Column(Text, nullable=True)
     auth_url = Column(String(500), nullable=True)
     token_url = Column(String(500), nullable=True)
     default_scopes = Column(String(500), nullable=True)
     callback_url = Column(String(500), nullable=True)
+    client_id = Column(String(500), nullable=True)
+    client_secret = Column(Text, nullable=True)
+    is_enabled = Column(Boolean, nullable=False, default=True)
     icon = Column(String(500), nullable=True)
 
 class AuditLogDB(Base):

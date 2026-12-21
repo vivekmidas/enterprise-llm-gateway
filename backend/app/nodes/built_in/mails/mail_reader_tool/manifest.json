@@ -23,6 +23,15 @@
             "description": "Mailbox provider backend."
         },
         {
+            "key": "credential_id",
+            "type": "source",
+            "label": "Connected OAuth Mailbox",
+            "source": "/api/admin/oauth/credentials",
+            "default": "",
+            "required": false,
+            "description": "Tenant-scoped OAuth credential ID (uses system-level Google/Microsoft/Yahoo provider app config)."
+        },
+        {
             "key": "folder",
             "type": "string",
             "label": "Folder / Mailbox",
