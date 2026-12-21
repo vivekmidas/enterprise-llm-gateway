@@ -1,0 +1,139 @@
+{
+    "name": "notification_tool",
+    "label": "Notification Tool",
+    "node_type": "TOOL",
+    "description": "Outbound notification tool supporting Email (SMTP), Slack/Teams/generic Webhook, and dry-run Log mode with recipient/host allowlists.",
+    "version": "1.0.0",
+    "category": "communication",
+    "group": "Tools",
+    "icon": "bell",
+    "color": "#5E0CEC",
+    "badge": "Tool",
+    "sub_label": null,
+    "file_name": "notification_tool.py",
+    "class_name": "NotificationTool",
+    "user_properties": [
+        {
+            "key": "channel",
+            "type": "choice",
+            "label": "Channel",
+            "options": ["webhook", "email", "log"],
+            "default": "log",
+            "required": true,
+            "description": "Outbound delivery channel."
+        },
+        {
+            "key": "dry_run",
+            "type": "boolean",
+            "label": "Dry Run Mode",
+            "default": false,
+            "required": false,
+            "description": "Validate and format the notification without sending over network/SMTP."
+        },
+        {
+            "key": "subject",
+            "type": "string",
+            "label": "Default Subject / Title",
+            "default": "",
+            "required": false,
+            "description": "Default subject/title when not supplied in runtime input."
+        },
+        {
+            "key": "to",
+            "type": "string",
+            "label": "Default Recipients (comma-separated)",
+            "default": "",
+            "required": false,
+            "description": "Default email addresses or channel targets."
+        }
+    ],
+    "system_properties": [
+        {
+            "key": "webhook_url",
+            "type": "string",
+            "label": "Webhook URL",
+            "default": "",
+            "description": "Target Slack/Teams/generic HTTP POST webhook URL."
+        },
+        {
+            "key": "allowed_webhook_hosts",
+            "type": "string",
+            "label": "Allowed Webhook Hosts (comma-separated)",
+            "default": "",
+            "description": "Optional allowlist of hostnames permitted for outbound webhooks (SSRF guard)."
+        },
+        {
+            "key": "smtp_host",
+            "type": "string",
+            "label": "SMTP Host",
+            "default": "",
+            "description": "SMTP server hostname for email delivery."
+        },
+        {
+            "key": "smtp_port",
+            "type": "number",
+            "label": "SMTP Port",
+            "default": 587,
+            "description": "SMTP server port (default 587 for STARTTLS)."
+        },
+        {
+            "key": "smtp_username",
+            "type": "string",
+            "label": "SMTP Username",
+            "default": "",
+            "description": "Optional SMTP authentication username."
+        },
+        {
+            "key": "smtp_password",
+            "type": "string",
+            "label": "SMTP Password",
+            "default": "",
+            "description": "Optional SMTP authentication password."
+        },
+        {
+            "key": "smtp_use_tls",
+            "type": "boolean",
+            "label": "SMTP Use STARTTLS",
+            "default": true,
+            "description": "Upgrade SMTP connection using STARTTLS."
+        },
+        {
+            "key": "from_address",
+            "type": "string",
+            "label": "From Email Address",
+            "default": "",
+            "description": "Sender email address for SMTP delivery."
+        },
+        {
+            "key": "allowed_recipient_domains",
+            "type": "string",
+            "label": "Allowed Recipient Domains (comma-separated)",
+            "default": "",
+            "description": "Optional domain allowlist for email recipients (e.g. 'gateway.com,acme.com')."
+        }
+    ],
+    "input_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "channel", "field_type": "string", "required": false, "allowed_values": ["webhook", "email", "log"]},
+            {"field_name": "to", "field_type": "array", "required": false, "description": "Recipient email(s) or channel identifier(s)."},
+            {"field_name": "subject", "field_type": "string", "required": false, "description": "Notification subject/title."},
+            {"field_name": "body", "field_type": "string", "required": false, "description": "Message body text."},
+            {"field_name": "priority", "field_type": "string", "required": false, "allowed_values": ["low", "normal", "high", "critical"]}
+        ],
+        "additional_fields": true
+    },
+    "output_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "sent", "field_type": "boolean", "required": true},
+            {"field_name": "mode", "field_type": "string", "required": true},
+            {"field_name": "channel", "field_type": "string", "required": true},
+            {"field_name": "recipients", "field_type": "array", "required": true},
+            {"field_name": "subject", "field_type": "string", "required": true},
+            {"field_name": "message_id", "field_type": "string", "required": true},
+            {"field_name": "sent_at", "field_type": "string", "required": true}
+        ],
+        "additional_fields": true
+    }
+}
