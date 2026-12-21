@@ -100,7 +100,7 @@
             "default": 0.7
         },
         {
-            "key": "    ",
+            "key": "top_k",
             "type": "number",
             "label": "Top K Results",
             "default": 5
