@@ -69,9 +69,9 @@ def test_serialize_provider_never_exposes_client_secret():
     assert "super-secret-value" not in json.dumps(serialized)
 
 
-def test_default_mail_oauth_presets_cover_google_microsoft_yahoo():
+def test_default_mail_oauth_presets_cover_google_microsoft_yahoo_imap():
     names = {p["name"] for p in oauth_mod.DEFAULT_MAIL_OAUTH_PROVIDERS}
-    assert {"google", "microsoft", "yahoo"} == names
+    assert {"google", "microsoft", "yahoo", "imap"} == names
 
 
 @pytest.mark.asyncio

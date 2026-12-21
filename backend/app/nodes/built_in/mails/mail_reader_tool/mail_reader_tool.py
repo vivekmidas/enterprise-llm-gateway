@@ -12,7 +12,12 @@ from app.core.types.common import NodeInput, NodeOutput
 from app.nodes.base import BaseNode
 from app.nodes.built_in.mails.gmail.gmail_client import GmailClient
 
-VALID_PROVIDERS = {"gmail_oauth", "imap", "outlook_graph", "mock"}
+VALID_PROVIDERS = {"google", "gmail_oauth", "microsoft", "outlook_graph", "yahoo", "imap", "mock"}
+_PROVIDER_ALIASES = {
+    "google": "gmail_oauth",
+    "microsoft": "outlook_graph",
+    "yahoo": "imap",
+}
 HARD_MAX_MESSAGES = 50
 MAX_BODY_CHARS = 16000
 HTTP_TIMEOUT_SECONDS = 15.0
@@ -204,9 +209,10 @@ class MailReaderTool(BaseNode):
         cfg = inp.config or {}
         payload = self._parse_payload(inp.data)
 
-        provider = str(payload.get("provider") or cfg.get("provider") or "mock").strip().lower()
-        if provider not in VALID_PROVIDERS:
-            return self._fail(inp, f"Invalid mail provider: {provider!r}.", 400, "invalid_provider")
+        raw_provider = str(payload.get("provider") or cfg.get("provider") or "mock").strip().lower()
+        if raw_provider not in VALID_PROVIDERS:
+            return self._fail(inp, f"Invalid mail provider: {raw_provider!r}.", 400, "invalid_provider")
+        provider = _PROVIDER_ALIASES.get(raw_provider, raw_provider)
 
         folder = str(payload.get("folder") or cfg.get("folder") or "INBOX").strip()
         unread_only = bool(payload.get("unread_only", cfg.get("unread_only", True)))
@@ -242,7 +248,8 @@ class MailReaderTool(BaseNode):
                     and _matches_filters(m, unread_only=unread_only, from_filter=from_filter, subject_contains=subject_contains)
                 ][:max_messages]
             elif provider == "imap":
-                imap_host = str(cfg.get("imap_host") or "").strip()
+                default_host = "imap.mail.yahoo.com" if raw_provider == "yahoo" else ""
+                imap_host = str(cfg.get("imap_host") or default_host).strip()
                 imap_user = str(cfg.get("imap_username") or "").strip()
                 imap_pass = str(cfg.get("imap_password") or "").strip()
                 if not imap_host or not imap_user or not imap_pass:
@@ -328,7 +335,7 @@ class MailReaderTool(BaseNode):
             return self._fail(inp, f"Mail reader ({provider}) failed: {exc}", 502, "mail_provider_error")
 
         out_payload = {
-            "provider": provider,
+            "provider": raw_provider,
             "folder": folder,
             "count": len(messages),
             "messages": messages,

@@ -55,6 +55,16 @@ DEFAULT_MAIL_OAUTH_PROVIDERS: List[Dict[str, Any]] = [
         "callback_url": "http://localhost:8000/api/admin/oauth/callback/yahoo",
         "icon": "mail",
     },
+    {
+        "name": "imap",
+        "label": "IMAP (App Password)",
+        "description": "Generic IMAP mailbox provider (Yahoo, Gmail App Password, Outlook, Zoho, Fastmail).",
+        "auth_url": "",
+        "token_url": "",
+        "default_scopes": "",
+        "callback_url": "",
+        "icon": "mail",
+    },
 ]
 
 

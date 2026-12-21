@@ -15,12 +15,12 @@
     "user_properties": [
         {
             "key": "provider",
-            "type": "choice",
+            "type": "source",
             "label": "Mail Provider",
-            "options": ["gmail_oauth", "imap", "outlook_graph", "mock"],
-            "default": "mock",
+            "source": "/admin/oauth/providers",
+            "default": "google",
             "required": true,
-            "description": "Mailbox provider backend."
+            "description": "Configured mailbox provider loaded from System OAuth Providers (google, microsoft, yahoo, imap)."
         },
         {
             "key": "credential_id",
