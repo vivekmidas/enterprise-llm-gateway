@@ -47,6 +47,9 @@ SCHEDULER_MANIFEST_PATH = (
 NOTIFICATION_MANIFEST_PATH = (
     BACKEND_ROOT / "app" / "nodes" / "built_in" / "notification_tool" / "manifest.json"
 )
+DOC_EXTRACT_MANIFEST_PATH = (
+    BACKEND_ROOT / "app" / "nodes" / "built_in" / "document_extract_tool" / "manifest.json"
+)
 
 
 def _now_iso() -> str:
@@ -571,6 +574,73 @@ async def seed_playground() -> Dict[str, Any]:
             notif_cn.is_enabled = True
             notif_cn.updated_at = _now_iso()
 
+        # 2d. Upsert NodeDB + CustomerNodeDB for `document_extract_tool`
+        doc_manifest = json.loads(DOC_EXTRACT_MANIFEST_PATH.read_text(encoding="utf-8"))
+        doc_node = (
+            await db.execute(select(NodeDB).where(NodeDB.name == "document_extract_tool"))
+        ).scalar_one_or_none()
+        if not doc_node:
+            db.add(
+                NodeDB(
+                    id="node-document-extract-tool",
+                    name=doc_manifest["name"],
+                    label=doc_manifest["label"],
+                    node_type=doc_manifest["node_type"],
+                    description=doc_manifest["description"],
+                    version=doc_manifest["version"],
+                    category=doc_manifest["category"],
+                    group=doc_manifest["group"],
+                    icon=doc_manifest["icon"],
+                    color=doc_manifest["color"],
+                    badge=doc_manifest["badge"],
+                    sub_label=doc_manifest["sub_label"],
+                    user_properties=doc_manifest["user_properties"],
+                    system_properties=doc_manifest["system_properties"],
+                    input_contract=doc_manifest["input_contract"],
+                    output_contract=doc_manifest["output_contract"],
+                    available_for_end_user=True,
+                    is_configured_tool=False,
+                    created_by=owner.id,
+                    created_at=_now_iso(),
+                    updated_at=_now_iso(),
+                )
+            )
+        else:
+            doc_node.label = doc_manifest["label"]
+            doc_node.description = doc_manifest["description"]
+            doc_node.version = doc_manifest["version"]
+            doc_node.user_properties = doc_manifest["user_properties"]
+            doc_node.system_properties = doc_manifest["system_properties"]
+            doc_node.input_contract = doc_manifest["input_contract"]
+            doc_node.output_contract = doc_manifest["output_contract"]
+            doc_node.updated_at = _now_iso()
+
+        doc_cn = (
+            await db.execute(
+                select(CustomerNodeDB).where(
+                    CustomerNodeDB.customer_id == tenant.id,
+                    CustomerNodeDB.node_name == "document_extract_tool",
+                )
+            )
+        ).scalar_one_or_none()
+        if not doc_cn:
+            db.add(
+                CustomerNodeDB(
+                    id=f"cn-{tenant.id[:8]}-document-extract-tool",
+                    customer_id=tenant.id,
+                    node_name="document_extract_tool",
+                    label="Document Extract Tool",
+                    properties={},
+                    is_enabled=True,
+                    input_contract=doc_manifest["input_contract"],
+                    output_contract=doc_manifest["output_contract"],
+                    updated_at=_now_iso(),
+                )
+            )
+        else:
+            doc_cn.is_enabled = True
+            doc_cn.updated_at = _now_iso()
+
         # 3. Upsert WorkflowDB playground workflow
         wf_data = _build_workflow_payload(tenant.id, owner.id)
         existing_wf = (
@@ -598,7 +668,7 @@ async def seed_playground() -> Dict[str, Any]:
             "owner_username": owner.username,
             "workflow_id": WORKFLOW_ID,
             "workflow_name": WORKFLOW_NAME,
-            "nodes_enabled": ["set_variable", "notification_tool"],
+            "nodes_enabled": ["set_variable", "notification_tool", "document_extract_tool"],
         }
 
 

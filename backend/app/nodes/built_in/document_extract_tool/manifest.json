@@ -1,0 +1,93 @@
+{
+    "name": "document_extract_tool",
+    "label": "Document Extract Tool",
+    "node_type": "TOOL",
+    "description": "Reads and extracts structured data or text from JSON, CSV, and PDF documents (inline content, base64, or allowlisted file path).",
+    "version": "1.0.0",
+    "category": "data",
+    "group": "Tools",
+    "icon": "file-text",
+    "color": "#5E0CEC",
+    "badge": "Tool",
+    "sub_label": null,
+    "file_name": "document_extract_tool.py",
+    "class_name": "DocumentExtractTool",
+    "user_properties": [
+        {
+            "key": "format",
+            "type": "choice",
+            "label": "Document Format",
+            "options": ["auto", "json", "csv", "pdf"],
+            "default": "auto",
+            "required": false,
+            "description": "Document format to parse ('auto' infers from filename, mime_type, or content)."
+        },
+        {
+            "key": "csv_delimiter",
+            "type": "string",
+            "label": "CSV Delimiter",
+            "default": ",",
+            "required": false,
+            "description": "Delimiter character for CSV parsing."
+        },
+        {
+            "key": "max_rows",
+            "type": "number",
+            "label": "Max Rows",
+            "default": 500,
+            "required": false,
+            "description": "Maximum rows returned for CSV/JSON lists (hard cap 5000)."
+        },
+        {
+            "key": "max_pages",
+            "type": "number",
+            "label": "Max PDF Pages",
+            "default": 50,
+            "required": false,
+            "description": "Maximum pages extracted from PDF (hard cap 200)."
+        }
+    ],
+    "system_properties": [
+        {
+            "key": "allowed_base_dirs",
+            "type": "string",
+            "label": "Allowed Base Directories (comma-separated)",
+            "default": "",
+            "description": "Optional directory allowlist permitting file_path reads (empty disables file_path reads)."
+        },
+        {
+            "key": "max_bytes",
+            "type": "number",
+            "label": "Max Document Size (bytes)",
+            "default": 10485760,
+            "description": "Maximum input document size in bytes (default 10 MB)."
+        }
+    ],
+    "input_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "format", "field_type": "string", "required": false, "allowed_values": ["auto", "json", "csv", "pdf"]},
+            {"field_name": "content", "field_type": "string", "required": false, "description": "Inline document text or base64-encoded binary content."},
+            {"field_name": "is_base64", "field_type": "boolean", "required": false, "description": "Set true when content is base64-encoded (typical for PDF)."},
+            {"field_name": "file_path", "field_type": "string", "required": false, "description": "Path inside system-configured allowed_base_dirs."},
+            {"field_name": "filename", "field_type": "string", "required": false, "description": "Optional filename used for auto format detection."},
+            {"field_name": "mime_type", "field_type": "string", "required": false, "description": "Optional MIME type used for auto format detection."}
+        ],
+        "additional_fields": true
+    },
+    "output_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "format", "field_type": "string", "required": true},
+            {"field_name": "byte_size", "field_type": "integer", "required": true},
+            {"field_name": "truncated", "field_type": "boolean", "required": true},
+            {"field_name": "records", "field_type": "array", "required": false},
+            {"field_name": "columns", "field_type": "array", "required": false},
+            {"field_name": "row_count", "field_type": "integer", "required": false},
+            {"field_name": "page_count", "field_type": "integer", "required": false},
+            {"field_name": "text", "field_type": "string", "required": false},
+            {"field_name": "pages", "field_type": "array", "required": false}
+        ],
+        "additional_fields": true
+    }
+}
