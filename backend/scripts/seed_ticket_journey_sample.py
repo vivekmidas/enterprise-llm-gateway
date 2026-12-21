@@ -44,7 +44,7 @@ from app.models.db_models import (  # noqa: E402
     CustomerNodeDB,
     LLMProfileDB,
     NodeDB,
-    TenantResourceDB,
+    TenantNodeConfigDB,
     TenantToolDB,
     ToolVersionDB,
     UserDB,
@@ -193,15 +193,15 @@ async def seed_ticket_journey(
         # 4. Upsert Tier-1 Resource `tickets_db` (BASE_ONLY)
         res = (
             await db.execute(
-                select(TenantResourceDB).where(
-                    TenantResourceDB.customer_id == target_tid,
-                    TenantResourceDB.slug == "tickets_db",
+                select(TenantNodeConfigDB).where(
+                    TenantNodeConfigDB.customer_id == target_tid,
+                    TenantNodeConfigDB.slug == "tickets_db",
                 )
             )
         ).scalar_one_or_none()
         sys_props = {"path": str(sqlite_path.resolve()), "timeout": 5.0}
         if res is None:
-            res = TenantResourceDB(
+            res = TenantNodeConfigDB(
                 id=str(uuid.uuid4()),
                 customer_id=target_tid,
                 base_node_name=manifest["name"],

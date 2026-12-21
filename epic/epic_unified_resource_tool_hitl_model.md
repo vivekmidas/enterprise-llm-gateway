@@ -187,3 +187,25 @@ Replaces both `nodes.system_properties` and 1-to-1 `customer_nodes.properties`. 
 * **Phase A — Base Nodes, Tenant Resources & Versioned Tools:** Remove `system_properties` and cloned-tool columns from `nodes`; introduce `tenant_capability_entitlements`, `tenant_resources` (live in-place credential updates; `tenant_resource_revisions` UI deferred to v2), `tenant_tools` + `tool_versions`, and tenant-scoped `categories`; migrate existing `customer_nodes.properties` and cloned `NodeDB` tools; update `/admin/nodes` (read-only) and `/studio/tools` (3-tab UI + Resource/Tool drawers).
 * **Phase B — Dedicated Agent Builder & Tool Binding (`STORY-AGENT-003`):** Introduce `agent_tool_bindings`, dynamic LLM Function-Calling / ReAct tool spec assembly + Parameter-to-Manifest Runtime Bridge, and the no-graph `/studio/agents` Builder + live Test Chat.
 * **Phase C — HITL Pause/Resume & Pending Actions Dashboard (`STORY-AGENT-011`):** Introduce `pending_actions`, opt-in HITL checkbox + Tenant Admin `ADMIN_REQUIRED` lock, SLA expiry worker (seconds/minutes/hours), post-decision resume/branching, and `/studio/approvals` (SLA & MTTR) view.
+
+---
+
+## 6. Addendum — Separation of Node Configs, Tools & Anthropic/MCP Context Resources (v1.1.0)
+
+Per Anthropic/MCP specification, **Resources** (read-only context attached by Host/Agent) and **Tools** (model-controlled executable actions) are **not interchangeable**.
+
+1. **Direct Alpha Rename (`tenant_resources` → `tenant_node_configs`):**
+   * Tier-1 tenant configuration of Base Nodes (DB host/port/username/password, API tokens, LLM endpoints) is renamed directly to **`tenant_node_configs`** (API: **`/api/studio/node-configs`**).
+   * Strictly hidden from MCP exposure and Agent context; inherited live by Tier-2 `tenant_tools`.
+2. **New Separate Context Resources (`context_resources`, API: `/api/studio/resources`):**
+   * Phase 1 source types: **`STATIC_DOC`** (`doc://<slug>`, inline markdown/plain/JSON text) and **`KNOWLEDGE_BASE`** (`kb://<slug>`, referencing `knowledge_bases.id`).
+   * Phase 2 (deferred): `SCHEMA` snapshots and dynamic `RECORD_TEMPLATE` URI templates.
+   * Read-only, zero side effects, zero HITL. Supports `is_mcp_exposed` for MCP `resources/list` and `resources/read` (`capabilities.resources`).
+3. **Strict Agent Binding Separation (`agent_resource_bindings` vs `agent_tool_bindings`):**
+   * `agent_resource_bindings` attaches read-only `context_resources` (`ALWAYS_ATTACH` | `ON_DEMAND`) injected into Agent context before/during execution.
+   * `agent_tool_bindings` accepts executable actions only (`TENANT_TOOL` | `WORKFLOW_AS_TOOL` | `MCP_TOOL`); `TENANT_RESOURCE` / `tenant_node_configs` are **rejected** (`400`).
+4. **Updated Studio UI Information Architecture (Bottom-Up Build Order, Zero Regression):**
+   * **`/studio/tools` (`Tools & Configs`):** 3 ordered tabs — `1. Base Nodes` (read-only blueprints + category filter) → `2. Node Configs` (tenant settings) → `3. Tools` (concrete actions, test drawer, MCP spec modal). All lists default to **List view** with **Grid toggle**, **search bar**, and **category/type filter**.
+   * **`/studio/resources` (`Resources`):** Dedicated CRUD for `STATIC_DOC` & `KNOWLEDGE_BASE` context resources (List default / Grid toggle, search, type filter).
+   * **`/studio/mcp` (`MCP Server`):** Dedicated MCP exposure page separated from Base Nodes (`POST /api/mcp`), splitting **Exposed Tools (`tools/*`)** vs **Exposed Resources (`resources/*`)**.
+   * **`/studio/agents/[id]` (`Agent Builder` — last):** Separate **Context Resources** and **Tools** sections, inline `+ Create New` / `+ Attach Existing`, and native slide-over drawers to edit Tools, Node Configs, and Resources in place.

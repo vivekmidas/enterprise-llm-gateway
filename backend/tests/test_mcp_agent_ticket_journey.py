@@ -208,7 +208,7 @@ async def ticket_env(monkeypatch, tmp_path):
 async def _bootstrap_ticket_journey_via_api(client: AsyncClient, headers: Dict[str, str], db_path: str) -> Dict[str, Any]:
     # 1. Tier-1 Resource (`tickets_db`, BASE_ONLY)
     r_res = await client.post(
-        "/api/studio/resources",
+        "/api/studio/node-configs",
         headers=headers,
         json={
             "base_node_name": "sqlite_query_executor",
@@ -423,7 +423,7 @@ async def test_inbound_mcp_v2_tools_full_ticket_journey_and_hitl(ticket_env):
 
         # 5. Kill-switch cascade: disabling Tier-1 Resource removes tools from MCP `tools/list`
         r_disable = await client.put(
-            f"/api/studio/resources/{boot['resource_id']}",
+            f"/api/studio/node-configs/{boot['resource_id']}",
             headers=ticket_env["admin_a"],
             json={"is_enabled": False},
         )

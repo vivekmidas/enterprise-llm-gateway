@@ -193,7 +193,7 @@ async def phase_a_env(monkeypatch):
 @pytest.mark.asyncio
 async def test_unauthenticated_rejected(phase_a_env):
     client, _ = phase_a_env
-    res = await client.get("/api/studio/resources")
+    res = await client.get("/api/studio/node-configs")
     assert res.status_code == 401
 
 
@@ -203,7 +203,7 @@ async def test_tier1_resource_rbac_secret_masking_and_idor(phase_a_env):
 
     # Designer cannot create Tier-1 resource (403)
     res_forbid = await client.post(
-        "/api/studio/resources",
+        "/api/studio/node-configs",
         headers=tokens["designer_a"],
         json={
             "base_node_name": "mysql",
@@ -216,7 +216,7 @@ async def test_tier1_resource_rbac_secret_masking_and_idor(phase_a_env):
 
     # Extra unknown fields rejected (422, extra="forbid")
     res_extra = await client.post(
-        "/api/studio/resources",
+        "/api/studio/node-configs",
         headers=tokens["tadmin_a"],
         json={
             "base_node_name": "mysql",
@@ -229,7 +229,7 @@ async def test_tier1_resource_rbac_secret_masking_and_idor(phase_a_env):
 
     # Tenant Admin creates Tier-1 resource
     res_create = await client.post(
-        "/api/studio/resources",
+        "/api/studio/node-configs",
         headers=tokens["tadmin_a"],
         json={
             "base_node_name": "mysql",
@@ -250,7 +250,7 @@ async def test_tier1_resource_rbac_secret_masking_and_idor(phase_a_env):
 
     # Duplicate slug rejected (409)
     res_dup = await client.post(
-        "/api/studio/resources",
+        "/api/studio/node-configs",
         headers=tokens["tadmin_a"],
         json={
             "base_node_name": "mysql",
@@ -262,7 +262,7 @@ async def test_tier1_resource_rbac_secret_masking_and_idor(phase_a_env):
 
     # Designer reads resource -> password is masked!
     res_designer = await client.get(
-        f"/api/studio/resources/{resource_id}",
+        f"/api/studio/node-configs/{resource_id}",
         headers=tokens["designer_a"],
     )
     assert res_designer.status_code == 200
@@ -273,7 +273,7 @@ async def test_tier1_resource_rbac_secret_masking_and_idor(phase_a_env):
 
     # Cross-tenant IDOR blocked (404)
     res_idor = await client.get(
-        f"/api/studio/resources/{resource_id}",
+        f"/api/studio/node-configs/{resource_id}",
         headers=tokens["tadmin_b"],
     )
     assert res_idor.status_code == 404
@@ -285,7 +285,7 @@ async def test_tier2_tool_inheritance_runtime_bridge_versioning_and_kill_switch(
 
     # 1. Create Tier-1 MySQL & Slack resources
     r_mysql = await client.post(
-        "/api/studio/resources",
+        "/api/studio/node-configs",
         headers=tokens["tadmin_a"],
         json={
             "base_node_name": "mysql",
@@ -298,7 +298,7 @@ async def test_tier2_tool_inheritance_runtime_bridge_versioning_and_kill_switch(
     mysql_res_id = r_mysql.json()["id"]
 
     r_slack = await client.post(
-        "/api/studio/resources",
+        "/api/studio/node-configs",
         headers=tokens["tadmin_a"],
         json={
             "base_node_name": "slack",
@@ -412,6 +412,26 @@ async def test_tier2_tool_inheritance_runtime_bridge_versioning_and_kill_switch(
     )
     assert res_missing.status_code == 400
 
+    # Explicit None required input rejected (400)
+    res_none = await client.post(
+        f"/api/studio/v2/tools/{tool_id}/resolve",
+        headers=tokens["designer_a"],
+        json={"runtime_inputs": {"customer_id": "ACME", "priority": None}},
+    )
+    assert res_none.status_code == 400
+
+    # Empty string "" is a valid provided value (200) and preserved as ""
+    res_empty_str = await client.post(
+        f"/api/studio/v2/tools/{tool_id}/resolve",
+        headers=tokens["designer_a"],
+        json={"runtime_inputs": {"customer_id": "", "priority": ""}},
+    )
+    assert res_empty_str.status_code == 200
+    assert res_empty_str.json()["resolved_manifest_inputs"]["params"] == {
+        "customer_id": "",
+        "priority": "",
+    }
+
     # 7. Runtime Bridge — Non-SQL node without `params` (Slack template rendering + direct exposure)
     res_slack_tool = await client.post(
         "/api/studio/v2/tools",
@@ -480,7 +500,7 @@ async def test_tier2_tool_inheritance_runtime_bridge_versioning_and_kill_switch(
 
     # 9. Kill-Switch Cascade: Disabling Tier-1 Resource immediately blocks Tier-2 Tool (403)
     res_disable = await client.put(
-        f"/api/studio/resources/{mysql_res_id}",
+        f"/api/studio/node-configs/{mysql_res_id}",
         headers=tokens["tadmin_a"],
         json={"is_enabled": False},
     )
@@ -495,7 +515,7 @@ async def test_tier2_tool_inheritance_runtime_bridge_versioning_and_kill_switch(
 
     # Deleting Tier-1 Resource with child tools requires force=true (409)
     res_del_conflict = await client.delete(
-        f"/api/studio/resources/{mysql_res_id}",
+        f"/api/studio/node-configs/{mysql_res_id}",
         headers=tokens["tadmin_a"],
     )
     assert res_del_conflict.status_code == 409
@@ -540,7 +560,7 @@ async def test_phase_b_agent_builder_bindings_pinning_hitl_and_idor(phase_a_env)
 
     # Setup Tier-1 BASE_ONLY MySQL + RUNNABLE Slack
     r_mysql = await client.post(
-        "/api/studio/resources",
+        "/api/studio/node-configs",
         headers=tokens["tadmin_a"],
         json={
             "base_node_name": "mysql",
@@ -553,7 +573,7 @@ async def test_phase_b_agent_builder_bindings_pinning_hitl_and_idor(phase_a_env)
     mysql_res_id = r_mysql.json()["id"]
 
     r_slack = await client.post(
-        "/api/studio/resources",
+        "/api/studio/node-configs",
         headers=tokens["tadmin_a"],
         json={
             "base_node_name": "slack",
@@ -606,7 +626,7 @@ async def test_phase_b_agent_builder_bindings_pinning_hitl_and_idor(phase_a_env)
     )
     close_tool_id = t_close.json()["id"]
 
-    # 1. BASE_ONLY resource rejected when attached directly to an Agent (400)
+    # 1. Node Configs (`TENANT_RESOURCE`) are rejected in `tool_bindings` (422) — non-interchangeable!
     res_bad_bind = await client.post(
         "/api/studio/agents",
         headers=tokens["designer_a"],
@@ -615,12 +635,29 @@ async def test_phase_b_agent_builder_bindings_pinning_hitl_and_idor(phase_a_env)
             "tool_bindings": [{"target_type": "TENANT_RESOURCE", "target_id": mysql_res_id}],
         },
     )
-    assert res_bad_bind.status_code == 400
+    assert res_bad_bind.status_code == 422
+
+    # 1b. Create read-only Context Resource (STATIC_DOC, MCP-exposed)
+    res_ctx = await client.post(
+        "/api/studio/resources",
+        headers=tokens["designer_a"],
+        json={
+            "name": "Refund Policy",
+            "slug": "refund_policy",
+            "uri": "doc://refund-policy",
+            "source_type": "STATIC_DOC",
+            "mime_type": "text/markdown",
+            "content": "# Refund Policy\nFull refund within 30 days.",
+            "is_mcp_exposed": True,
+        },
+    )
+    assert res_ctx.status_code == 201
+    ctx_resource_id = res_ctx.json()["id"]
 
     # 2. Designer creates standalone Agent with:
     #    - retrieve_tickets (pinning customer_id so LLM cannot spoof it!)
     #    - close_ticket (Designer sends require_hitl=False, but ADMIN_REQUIRED keeps effective_hitl_required=True!)
-    #    - ops_slack_runnable (RUNNABLE Tier-1 resource)
+    #    - refund_policy (read-only Context Resource via resource_bindings, separate from tool_bindings!)
     res_agent = await client.post(
         "/api/studio/agents",
         headers=tokens["designer_a"],
@@ -642,20 +679,57 @@ async def test_phase_b_agent_builder_bindings_pinning_hitl_and_idor(phase_a_env)
                     "target_id": close_tool_id,
                     "require_hitl": False,
                 },
+            ],
+            "resource_bindings": [
                 {
-                    "target_type": "TENANT_RESOURCE",
-                    "target_id": slack_res_id,
-                    "require_hitl": True,
-                    "sla_seconds_override": 600,
-                },
+                    "resource_id": ctx_resource_id,
+                    "attach_mode": "ALWAYS_ATTACH",
+                }
             ],
         },
     )
     assert res_agent.status_code == 201
     agent = res_agent.json()
     agent_id = agent["id"]
-    assert len(agent["tool_bindings"]) == 3
-    assert len(agent["llm_tool_specs"]) == 3
+    assert len(agent["tool_bindings"]) == 2
+    assert len(agent["llm_tool_specs"]) == 2
+    assert len(agent["resource_bindings"]) == 1
+    assert agent["resource_bindings"][0]["uri"] == "doc://refund-policy"
+
+    # 2b. Verify MCP resources/* endpoints separate from tools/*
+    mcp_init = await client.post(
+        "/api/mcp",
+        headers=tokens["tadmin_a"],
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+    )
+    assert mcp_init.status_code == 200
+    assert "resources" in mcp_init.json()["result"]["capabilities"]
+    assert "tools" in mcp_init.json()["result"]["capabilities"]
+
+    mcp_res_list = await client.post(
+        "/api/mcp",
+        headers=tokens["tadmin_a"],
+        json={"jsonrpc": "2.0", "id": 2, "method": "resources/list", "params": {}},
+    )
+    assert mcp_res_list.status_code == 200
+    uris = [r["uri"] for r in mcp_res_list.json()["result"]["resources"]]
+    assert "doc://refund-policy" in uris
+
+    mcp_res_read = await client.post(
+        "/api/mcp",
+        headers=tokens["tadmin_a"],
+        json={
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/read",
+            "params": {"uri": "doc://refund-policy"},
+        },
+    )
+    assert mcp_res_read.status_code == 200
+    contents = mcp_res_read.json()["result"]["contents"]
+    assert len(contents) == 1
+    assert contents[0]["uri"] == "doc://refund-policy"
+    assert "30 days" in contents[0]["text"]
 
     # Verify parameter pinning stripped `customer_id` from LLM-visible params!
     read_binding = next(b for b in agent["tool_bindings"] if b["target_id"] == read_tool_id)
@@ -685,7 +759,7 @@ async def test_phase_b_agent_builder_bindings_pinning_hitl_and_idor(phase_a_env)
 
     # 4. Kill-switch cascade: disabling parent resource removes child tools from llm_tool_specs
     await client.put(
-        f"/api/studio/resources/{mysql_res_id}",
+        f"/api/studio/node-configs/{mysql_res_id}",
         headers=tokens["tadmin_a"],
         json={"is_enabled": False},
     )
@@ -694,7 +768,7 @@ async def test_phase_b_agent_builder_bindings_pinning_hitl_and_idor(phase_a_env)
     spec_names = [s["function"]["name"] for s in res_after_kill.json()["llm_tool_specs"]]
     assert "retrieve_tickets" not in spec_names
     assert "close_ticket" not in spec_names
-    assert "ops_slack_runnable" in spec_names
+    assert spec_names == []
 
     # 5. Cross-tenant IDOR blocked (404)
     res_idor = await client.get(f"/api/studio/agents/{agent_id}", headers=tokens["tadmin_b"])
@@ -707,7 +781,7 @@ async def test_phase_c_hitl_pending_actions_sla_expiry_mttr_and_publish(phase_a_
 
     # 1. Create a runtime HITL action + a draft tool publish request
     r_mysql = await client.post(
-        "/api/studio/resources",
+        "/api/studio/node-configs",
         headers=tokens["tadmin_a"],
         json={
             "base_node_name": "mysql",
