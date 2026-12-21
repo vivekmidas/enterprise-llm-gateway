@@ -215,6 +215,23 @@ class MailReaderTool(BaseNode):
         max_messages = min(max(1, int(payload.get("max_messages") or cfg.get("max_messages") or 10)), HARD_MAX_MESSAGES)
         mark_as_read = bool(payload.get("mark_as_read", cfg.get("mark_as_read", False)))
 
+        # Optional: resolve tenant-scoped OAuth credential linked to system-level OAuthProviderDB.
+        credential_id = str(payload.get("credential_id") or cfg.get("credential_id") or "").strip()
+        resolved_cred: Dict[str, Any] = {}
+        if credential_id:
+            from app.api.admin.oauth import resolve_oauth_credential
+            customer_id = (
+                (inp.context or {}).get("customer_id")
+                or (inp.metadata or {}).get("customer_id")
+                or cfg.get("customer_id")
+            )
+            try:
+                resolved_cred = await resolve_oauth_credential(credential_id, customer_id)
+            except PermissionError as exc:
+                return self._fail(inp, str(exc), 403, "credential_tenant_mismatch")
+            except LookupError as exc:
+                return self._fail(inp, str(exc), 404, "credential_not_found")
+
         try:
             if provider == "mock":
                 source_msgs = payload.get("mock_messages") if isinstance(payload.get("mock_messages"), list) else _MOCK_MESSAGES
@@ -246,13 +263,13 @@ class MailReaderTool(BaseNode):
                     if _matches_filters(m, unread_only=False, from_filter=from_filter, subject_contains=subject_contains)
                 ]
             elif provider == "gmail_oauth":
-                client_id = str(cfg.get("gmail_client_id") or "").strip()
-                client_secret = str(cfg.get("gmail_client_secret") or "").strip()
-                refresh_token = str(cfg.get("gmail_refresh_token") or "").strip()
+                client_id = str(resolved_cred.get("client_id") or cfg.get("gmail_client_id") or "").strip()
+                client_secret = str(resolved_cred.get("client_secret") or cfg.get("gmail_client_secret") or "").strip()
+                refresh_token = str(resolved_cred.get("refresh_token") or cfg.get("gmail_refresh_token") or "").strip()
                 if not client_id or not client_secret or not refresh_token:
                     return self._fail(
                         inp,
-                        "gmail_oauth requires 'gmail_client_id', 'gmail_client_secret', and 'gmail_refresh_token'.",
+                        "gmail_oauth requires 'credential_id' or ('gmail_client_id', 'gmail_client_secret', 'gmail_refresh_token').",
                         400,
                         "missing_gmail_config",
                     )
@@ -268,9 +285,9 @@ class MailReaderTool(BaseNode):
                     mark_as_read=mark_as_read,
                 )
             else:  # outlook_graph
-                token = str(cfg.get("outlook_access_token") or "").strip()
+                token = str(resolved_cred.get("access_token") or cfg.get("outlook_access_token") or "").strip()
                 if not token:
-                    return self._fail(inp, "outlook_graph requires 'outlook_access_token'.", 400, "missing_outlook_config")
+                    return self._fail(inp, "outlook_graph requires 'credential_id' or 'outlook_access_token'.", 400, "missing_outlook_config")
                 params: Dict[str, Any] = {
                     "$top": max_messages,
                     "$select": "id,subject,from,toRecipients,receivedDateTime,bodyPreview,isRead",
