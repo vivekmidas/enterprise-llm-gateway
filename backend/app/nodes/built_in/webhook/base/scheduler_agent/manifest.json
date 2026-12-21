@@ -1,19 +1,127 @@
 {
     "name": "scheduler_agent",
-    "label": "Scheduler ",
+    "label": "Scheduler Trigger",
     "node_type": "TRIGGER",
-    "description": "Runs a command or triggers an agent recurringly in the background",
-    "version": "1.0.0",
-    "category": "brain",
-    "group": "Custom",
-    "icon": "bot",
+    "description": "Triggers a workflow or agent on a cron, interval, or one-time schedule with timezone-aware execution and custom JSON payload.",
+    "version": "2.0.0",
+    "category": "trigger",
+    "group": "Core",
+    "icon": "clock",
     "color": "#5E0CEC",
-    "badge": "Node",
+    "badge": "Trigger",
     "sub_label": null,
     "file_name": "scheduler_node.py",
     "class_name": "SchedulerAgent",
-    "user_properties": {},
-    "system_properties": {},
-    "input_contract": {},
-    "output_contract": {}
+    "user_properties": [
+        {
+            "key": "enabled",
+            "type": "boolean",
+            "label": "Enabled",
+            "default": true,
+            "required": false,
+            "description": "When false, schedule registration is skipped."
+        },
+        {
+            "key": "schedule_mode",
+            "type": "choice",
+            "label": "Schedule Mode",
+            "options": ["cron", "interval", "once"],
+            "default": "interval",
+            "required": true,
+            "description": "Schedule cadence: cron expression, fixed interval, or one-time run."
+        },
+        {
+            "key": "cron_expression",
+            "type": "string",
+            "label": "Cron Expression",
+            "default": "0 8 * * 1-5",
+            "required": false,
+            "description": "Standard 5-field cron expression (minute hour day month weekday). Used when schedule_mode is 'cron'."
+        },
+        {
+            "key": "interval_value",
+            "type": "number",
+            "label": "Interval Value",
+            "default": 60,
+            "required": false,
+            "description": "Positive number for interval cadence. Used when schedule_mode is 'interval'."
+        },
+        {
+            "key": "interval_unit",
+            "type": "choice",
+            "label": "Interval Unit",
+            "options": ["seconds", "minutes", "hours", "days"],
+            "default": "minutes",
+            "required": false,
+            "description": "Unit for interval_value."
+        },
+        {
+            "key": "run_at_iso",
+            "type": "string",
+            "label": "Run At (ISO-8601)",
+            "default": "",
+            "required": false,
+            "description": "ISO-8601 timestamp for one-time execution. Used when schedule_mode is 'once'."
+        },
+        {
+            "key": "timezone",
+            "type": "string",
+            "label": "Timezone (IANA)",
+            "default": "UTC",
+            "required": false,
+            "description": "IANA timezone name (e.g. 'UTC', 'Asia/Kolkata', 'America/New_York')."
+        },
+        {
+            "key": "target_type",
+            "type": "choice",
+            "label": "Target Type",
+            "options": ["workflow", "agent"],
+            "default": "workflow",
+            "required": false,
+            "description": "Whether this schedule triggers a workflow graph or an agent."
+        },
+        {
+            "key": "payload_template",
+            "type": "json",
+            "label": "Trigger Payload (JSON)",
+            "default": {},
+            "required": false,
+            "description": "Static JSON object passed downstream when the schedule fires."
+        },
+        {
+            "key": "overlap_policy",
+            "type": "choice",
+            "label": "Overlap Policy",
+            "options": ["skip", "allow"],
+            "default": "skip",
+            "required": false,
+            "description": "Skip firing if a previous run for the same schedule instance is still active."
+        },
+        {
+            "key": "misfire_policy",
+            "type": "choice",
+            "label": "Misfire Policy",
+            "options": ["skip", "run_once"],
+            "default": "skip",
+            "required": false,
+            "description": "Behavior for one-time schedules whose run_at_iso is already in the past."
+        }
+    ],
+    "system_properties": [],
+    "input_contract": {
+        "type": "object",
+        "additionalProperties": true
+    },
+    "output_contract": {
+        "type": "object",
+        "properties": {
+            "trigger_type": {"type": "string"},
+            "schedule_id": {"type": "string"},
+            "fired_at": {"type": "string"},
+            "timezone": {"type": "string"},
+            "target_type": {"type": "string"},
+            "payload": {"type": "object"}
+        },
+        "additionalProperties": true
+    }
 }
