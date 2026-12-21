@@ -51,7 +51,7 @@ from app.models.db_models import (
     CategoryDB,
     CustomerNodeDB,
     NodeDB,
-    TenantResourceDB,
+    TenantNodeConfigDB,
     TenantToolDB,
     ToolVersionDB,
     UserDB,
@@ -322,35 +322,35 @@ async def list_tenant_resources(
 
     stmt = (
         select(
-            TenantResourceDB.id,
-            TenantResourceDB.customer_id,
-            TenantResourceDB.base_node_name,
-            TenantResourceDB.category_id,
-            TenantResourceDB.slug,
-            TenantResourceDB.name,
-            TenantResourceDB.description,
-            TenantResourceDB.resource_mode,
-            TenantResourceDB.is_enabled,
-            TenantResourceDB.created_by,
-            TenantResourceDB.created_at,
-            TenantResourceDB.updated_at,
+            TenantNodeConfigDB.id,
+            TenantNodeConfigDB.customer_id,
+            TenantNodeConfigDB.base_node_name,
+            TenantNodeConfigDB.category_id,
+            TenantNodeConfigDB.slug,
+            TenantNodeConfigDB.name,
+            TenantNodeConfigDB.description,
+            TenantNodeConfigDB.resource_mode,
+            TenantNodeConfigDB.is_enabled,
+            TenantNodeConfigDB.created_by,
+            TenantNodeConfigDB.created_at,
+            TenantNodeConfigDB.updated_at,
         )
-        .where(TenantResourceDB.customer_id == tenant_id)
+        .where(TenantNodeConfigDB.customer_id == tenant_id)
     )
     if resource_mode in ("BASE_ONLY", "RUNNABLE"):
-        stmt = stmt.where(TenantResourceDB.resource_mode == resource_mode)
+        stmt = stmt.where(TenantNodeConfigDB.resource_mode == resource_mode)
     if q and q.strip():
         like = f"%{q.strip().lower()}%"
         stmt = stmt.where(
-            func.lower(TenantResourceDB.name).like(like)
-            | func.lower(TenantResourceDB.slug).like(like)
+            func.lower(TenantNodeConfigDB.name).like(like)
+            | func.lower(TenantNodeConfigDB.slug).like(like)
         )
 
     count_stmt = select(func.count()).select_from(stmt.subquery())
     total = int((await db.execute(count_stmt)).scalar() or 0)
 
     rows = (
-        await db.execute(stmt.order_by(TenantResourceDB.name.asc()).limit(limit).offset(offset))
+        await db.execute(stmt.order_by(TenantNodeConfigDB.name.asc()).limit(limit).offset(offset))
     ).mappings().all()
 
     resource_ids = [r["id"] for r in rows]
@@ -458,9 +458,9 @@ async def create_tenant_resource(
     # Check slug uniqueness within tenant
     dup = (
         await db.execute(
-            select(TenantResourceDB.id).where(
-                TenantResourceDB.customer_id == tenant_id,
-                TenantResourceDB.slug == slug,
+            select(TenantNodeConfigDB.id).where(
+                TenantNodeConfigDB.customer_id == tenant_id,
+                TenantNodeConfigDB.slug == slug,
             )
         )
     ).scalar_one_or_none()
@@ -468,7 +468,7 @@ async def create_tenant_resource(
         raise HTTPException(status_code=409, detail=f"Resource slug '{slug}' already exists for this tenant")
 
     now = _now_iso()
-    rec = TenantResourceDB(
+    rec = TenantNodeConfigDB(
         customer_id=tenant_id,
         base_node_name=payload.base_node_name,
         category_id=payload.category_id,
@@ -520,23 +520,23 @@ async def get_tenant_resource(
     row = (
         await db.execute(
             select(
-                TenantResourceDB.id,
-                TenantResourceDB.customer_id,
-                TenantResourceDB.base_node_name,
-                TenantResourceDB.category_id,
-                TenantResourceDB.slug,
-                TenantResourceDB.name,
-                TenantResourceDB.description,
-                TenantResourceDB.resource_mode,
-                TenantResourceDB.system_properties,
-                TenantResourceDB.default_properties,
-                TenantResourceDB.is_enabled,
-                TenantResourceDB.created_by,
-                TenantResourceDB.created_at,
-                TenantResourceDB.updated_at,
+                TenantNodeConfigDB.id,
+                TenantNodeConfigDB.customer_id,
+                TenantNodeConfigDB.base_node_name,
+                TenantNodeConfigDB.category_id,
+                TenantNodeConfigDB.slug,
+                TenantNodeConfigDB.name,
+                TenantNodeConfigDB.description,
+                TenantNodeConfigDB.resource_mode,
+                TenantNodeConfigDB.system_properties,
+                TenantNodeConfigDB.default_properties,
+                TenantNodeConfigDB.is_enabled,
+                TenantNodeConfigDB.created_by,
+                TenantNodeConfigDB.created_at,
+                TenantNodeConfigDB.updated_at,
             ).where(
-                TenantResourceDB.id == resource_id,
-                TenantResourceDB.customer_id == tenant_id,
+                TenantNodeConfigDB.id == resource_id,
+                TenantNodeConfigDB.customer_id == tenant_id,
             )
         )
     ).mappings().first()
@@ -606,9 +606,9 @@ async def update_tenant_resource(
     tenant_id = _resolve_tenant_id(current_user, requested_customer_id)
     rec = (
         await db.execute(
-            select(TenantResourceDB).where(
-                TenantResourceDB.id == resource_id,
-                TenantResourceDB.customer_id == tenant_id,
+            select(TenantNodeConfigDB).where(
+                TenantNodeConfigDB.id == resource_id,
+                TenantNodeConfigDB.customer_id == tenant_id,
             )
         )
     ).scalar_one_or_none()
@@ -652,9 +652,9 @@ async def delete_tenant_resource(
     tenant_id = _resolve_tenant_id(current_user, requested_customer_id)
     exists_id = (
         await db.execute(
-            select(TenantResourceDB.id).where(
-                TenantResourceDB.id == resource_id,
-                TenantResourceDB.customer_id == tenant_id,
+            select(TenantNodeConfigDB.id).where(
+                TenantNodeConfigDB.id == resource_id,
+                TenantNodeConfigDB.customer_id == tenant_id,
             )
         )
     ).scalar_one_or_none()
@@ -679,9 +679,9 @@ async def delete_tenant_resource(
         )
 
     await db.execute(
-        delete(TenantResourceDB).where(
-            TenantResourceDB.id == resource_id,
-            TenantResourceDB.customer_id == tenant_id,
+        delete(TenantNodeConfigDB).where(
+            TenantNodeConfigDB.id == resource_id,
+            TenantNodeConfigDB.customer_id == tenant_id,
         )
     )
     await db.commit()
@@ -696,6 +696,7 @@ async def list_v2_tools(
     db: AsyncSession,
     current_user: User,
     requested_customer_id: Optional[str] = None,
+    parent_resource_id: Optional[str] = None,
     category_id: Optional[str] = None,
     lifecycle_status: Optional[str] = None,
     q: Optional[str] = None,
@@ -727,6 +728,8 @@ async def list_v2_tools(
         )
         .where(TenantToolDB.customer_id == tenant_id)
     )
+    if parent_resource_id:
+        stmt = stmt.where(TenantToolDB.parent_resource_id == parent_resource_id)
     if category_id:
         stmt = stmt.where(TenantToolDB.category_id == category_id)
     if lifecycle_status:
@@ -753,11 +756,11 @@ async def list_v2_tools(
         r_rows = (
             await db.execute(
                 select(
-                    TenantResourceDB.id,
-                    TenantResourceDB.slug,
-                    TenantResourceDB.name,
-                    TenantResourceDB.base_node_name,
-                ).where(TenantResourceDB.id.in_(res_ids))
+                    TenantNodeConfigDB.id,
+                    TenantNodeConfigDB.slug,
+                    TenantNodeConfigDB.name,
+                    TenantNodeConfigDB.base_node_name,
+                ).where(TenantNodeConfigDB.id.in_(res_ids))
             )
         ).mappings().all()
         res_map = {r["id"]: dict(r) for r in r_rows}
@@ -854,14 +857,14 @@ async def create_v2_tool(
     parent = (
         await db.execute(
             select(
-                TenantResourceDB.id,
-                TenantResourceDB.base_node_name,
-                TenantResourceDB.system_properties,
-                TenantResourceDB.category_id,
-                TenantResourceDB.is_enabled,
+                TenantNodeConfigDB.id,
+                TenantNodeConfigDB.base_node_name,
+                TenantNodeConfigDB.system_properties,
+                TenantNodeConfigDB.category_id,
+                TenantNodeConfigDB.is_enabled,
             ).where(
-                TenantResourceDB.id == payload.parent_resource_id,
-                TenantResourceDB.customer_id == tenant_id,
+                TenantNodeConfigDB.id == payload.parent_resource_id,
+                TenantNodeConfigDB.customer_id == tenant_id,
             )
         )
     ).mappings().first()
@@ -976,10 +979,10 @@ async def get_v2_tool(
     parent = (
         await db.execute(
             select(
-                TenantResourceDB.slug,
-                TenantResourceDB.name,
-                TenantResourceDB.base_node_name,
-            ).where(TenantResourceDB.id == row["parent_resource_id"])
+                TenantNodeConfigDB.slug,
+                TenantNodeConfigDB.name,
+                TenantNodeConfigDB.base_node_name,
+            ).where(TenantNodeConfigDB.id == row["parent_resource_id"])
         )
     ).mappings().first()
 
@@ -1127,8 +1130,8 @@ async def update_v2_tool(
     if payload.locked_functional_config is not None or payload.exposed_params is not None:
         parent = (
             await db.execute(
-                select(TenantResourceDB.base_node_name, TenantResourceDB.system_properties).where(
-                    TenantResourceDB.id == tool.parent_resource_id
+                select(TenantNodeConfigDB.base_node_name, TenantNodeConfigDB.system_properties).where(
+                    TenantNodeConfigDB.id == tool.parent_resource_id
                 )
             )
         ).mappings().first()
@@ -1255,12 +1258,12 @@ async def resolve_tool_runtime_payload(
     parent = (
         await db.execute(
             select(
-                TenantResourceDB.id,
-                TenantResourceDB.base_node_name,
-                TenantResourceDB.is_enabled,
+                TenantNodeConfigDB.id,
+                TenantNodeConfigDB.base_node_name,
+                TenantNodeConfigDB.is_enabled,
             ).where(
-                TenantResourceDB.id == tool["parent_resource_id"],
-                TenantResourceDB.customer_id == tenant_id,
+                TenantNodeConfigDB.id == tool["parent_resource_id"],
+                TenantNodeConfigDB.customer_id == tenant_id,
             )
         )
     ).mappings().first()
@@ -1306,8 +1309,8 @@ async def resolve_tool_runtime_payload(
     exposed_schema: Dict[str, Any] = dict(ver["exposed_input_schema"] or {})
     required_params = exposed_schema.get("required") or []
 
-    # Validate required runtime inputs
-    missing = [p for p in required_params if p not in runtime_inputs or runtime_inputs[p] in (None, "")]
+    # Validate required runtime inputs ("" is a valid value; only absent keys or None are missing)
+    missing = [p for p in required_params if p not in runtime_inputs or runtime_inputs[p] is None]
     if missing:
         raise HTTPException(status_code=400, detail=f"Missing required tool input(s): {missing}")
 
@@ -1468,11 +1471,11 @@ async def execute_v2_tool(
         parent_props = (
             await db.execute(
                 select(
-                    TenantResourceDB.default_properties,
-                    TenantResourceDB.system_properties,
+                    TenantNodeConfigDB.default_properties,
+                    TenantNodeConfigDB.system_properties,
                 ).where(
-                    TenantResourceDB.id == tool_meta["parent_resource_id"],
-                    TenantResourceDB.customer_id == tenant_id,
+                    TenantNodeConfigDB.id == tool_meta["parent_resource_id"],
+                    TenantNodeConfigDB.customer_id == tenant_id,
                 )
             )
         ).mappings().first()
@@ -1569,17 +1572,17 @@ async def execute_runnable_resource(
     res_row = (
         await db.execute(
             select(
-                TenantResourceDB.id,
-                TenantResourceDB.slug,
-                TenantResourceDB.name,
-                TenantResourceDB.base_node_name,
-                TenantResourceDB.resource_mode,
-                TenantResourceDB.is_enabled,
-                TenantResourceDB.default_properties,
-                TenantResourceDB.system_properties,
+                TenantNodeConfigDB.id,
+                TenantNodeConfigDB.slug,
+                TenantNodeConfigDB.name,
+                TenantNodeConfigDB.base_node_name,
+                TenantNodeConfigDB.resource_mode,
+                TenantNodeConfigDB.is_enabled,
+                TenantNodeConfigDB.default_properties,
+                TenantNodeConfigDB.system_properties,
             ).where(
-                TenantResourceDB.id == resource_id,
-                TenantResourceDB.customer_id == tenant_id,
+                TenantNodeConfigDB.id == resource_id,
+                TenantNodeConfigDB.customer_id == tenant_id,
             )
         )
     ).mappings().first()
@@ -1711,15 +1714,15 @@ async def list_mcp_v2_tools(
                 TenantToolDB.name,
                 TenantToolDB.description,
                 TenantToolDB.active_version_number,
-                TenantResourceDB.base_node_name,
+                TenantNodeConfigDB.base_node_name,
             )
-            .join(TenantResourceDB, TenantResourceDB.id == TenantToolDB.parent_resource_id)
+            .join(TenantNodeConfigDB, TenantNodeConfigDB.id == TenantToolDB.parent_resource_id)
             .where(
                 TenantToolDB.customer_id == tenant_id,
                 TenantToolDB.is_enabled.is_(True),
                 TenantToolDB.is_mcp_exposed.is_(True),
                 TenantToolDB.lifecycle_status == "PUBLISHED",
-                TenantResourceDB.is_enabled.is_(True),
+                TenantNodeConfigDB.is_enabled.is_(True),
             )
             .order_by(TenantToolDB.slug.asc())
         )

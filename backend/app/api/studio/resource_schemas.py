@@ -221,3 +221,21 @@ class ExecuteV2ToolResponse(BaseModel):
     pending_action_id: Optional[str] = None
     pending_action_short_code: Optional[str] = None
     sla_seconds: Optional[int] = None
+
+
+class DraftToolDescriptionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[str] = Field(default=None, max_length=255)
+    slug: Optional[str] = Field(default=None, max_length=128)
+    description: Optional[str] = Field(default=None, max_length=4000)
+    risk_level: Optional[str] = Field(default=None, max_length=64)
+    locked_config: Dict[str, Any] = Field(default_factory=dict)
+    exposed_params: List[Dict[str, Any]] = Field(default_factory=list, max_length=50)
+    model_profile_id: Optional[str] = Field(default=None, max_length=100)
+    customer_id: Optional[str] = Field(default=None, max_length=36)
+
+
+class DraftToolDescriptionResponse(BaseModel):
+    description: str
+    llm_mode: Literal["llm", "deterministic_fallback"] = "deterministic_fallback"

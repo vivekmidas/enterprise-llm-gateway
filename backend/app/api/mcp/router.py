@@ -21,7 +21,7 @@ from fastapi.responses import JSONResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth.dependencies import get_current_user
-from app.api.studio import resources_service, tools_service
+from app.api.studio import context_resources_service, resources_service, tools_service
 from app.core.database import get_db
 from app.core.types.users import User
 
@@ -61,9 +61,40 @@ async def _handle_single(msg: Any, current_user: User, db: AsyncSession) -> Opti
         if method == "initialize":
             result = {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {"tools": {"listChanged": False}},
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"subscribe": False, "listChanged": False},
+                },
                 "serverInfo": SERVER_INFO,
             }
+        elif method == "resources/list":
+            tenant_id = str(current_user.customer_id) if current_user.customer_id is not None else None
+            if tenant_id is None:
+                result = {"resources": []}
+            else:
+                mcp_resources = await context_resources_service.list_mcp_context_resources(
+                    db=db, current_user=current_user, requested_customer_id=tenant_id
+                )
+                result = {"resources": mcp_resources}
+        elif method == "resources/templates/list":
+            # Phase 2 will add dynamic URI templates (RECORD_TEMPLATE)
+            result = {"resourceTemplates": []}
+        elif method == "resources/read":
+            uri = params.get("uri")
+            if not isinstance(uri, str) or not uri.strip():
+                return _rpc_error(req_id, -32602, "Invalid params: 'uri' is required")
+            tenant_id = str(current_user.customer_id) if current_user.customer_id is not None else None
+            if tenant_id is None:
+                return _rpc_error(req_id, -32002, f"Resource not found: {uri}")
+            read_result = await context_resources_service.read_mcp_context_resource(
+                db=db,
+                current_user=current_user,
+                uri=uri.strip(),
+                requested_customer_id=tenant_id,
+            )
+            if read_result is None:
+                return _rpc_error(req_id, -32002, f"Resource not found: {uri}")
+            result = read_result
         elif method.startswith("notifications/"):
             return None
         elif method == "ping":

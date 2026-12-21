@@ -28,6 +28,9 @@ load_dotenv()
 
 app = FastAPI(title="Enterprise LLM Gateway", version="0.2.3")
 
+from app.core.error_handlers import register_exception_handlers
+register_exception_handlers(app)
+
 app.add_middleware(AuthenticationMiddleware)
 app.add_middleware(
     CORSMiddleware,

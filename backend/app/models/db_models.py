@@ -214,17 +214,18 @@ class CustomerNodeDB(Base):
 
 
 # ==============================================================================
-# BLOCK COMMENT: UNIFIED TIER-1 TENANT RESOURCES & TIER-2 VERSIONED TOOLS
-# Reference: EPIC-RESOURCE-001 (Phase A)
+# BLOCK COMMENT: UNIFIED TIER-1 TENANT NODE CONFIGS & TIER-2 VERSIONED TOOLS
+# Reference: EPIC-RESOURCE-001 (Phase A + v1.1.0 addendum)
 # Description:
-#     Separates tenant-owned infrastructure config (TenantResourceDB, Tier 1)
+#     Separates tenant-owned infrastructure config (TenantNodeConfigDB, Tier 1)
 #     from live-inheriting, immutably versioned functional tools (TenantToolDB
 #     + ToolVersionDB, Tier 2) so secrets are never forked across tools.
+#     Anthropic/MCP read-only Context Resources live separately in ContextResourceDB.
 # ==============================================================================
-class TenantResourceDB(Base):
-    __tablename__ = "tenant_resources"
+class TenantNodeConfigDB(Base):
+    __tablename__ = "tenant_node_configs"
     __table_args__ = (
-        UniqueConstraint("customer_id", "slug", name="uq_tenant_resource_customer_slug"),
+        UniqueConstraint("customer_id", "slug", name="uq_tenant_node_config_customer_slug"),
     )
 
     id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
@@ -253,7 +254,7 @@ class TenantToolDB(Base):
 
     id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
     customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
-    parent_resource_id = Column(String(36), ForeignKey("tenant_resources.id", ondelete="CASCADE"), nullable=False, index=True)
+    parent_resource_id = Column(String(36), ForeignKey("tenant_node_configs.id", ondelete="CASCADE"), nullable=False, index=True)
     category_id = Column(String(36), ForeignKey("categories.id", ondelete="SET NULL"), nullable=True, index=True)
     slug = Column(String(128), nullable=False, index=True)
     name = Column(String(255), nullable=False)
@@ -317,7 +318,7 @@ class AgentToolBindingDB(Base):
     customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
     workflow_id = Column(String(255), ForeignKey("workflows.id", ondelete="CASCADE"), nullable=False, index=True)
     agent_node_id = Column(String(128), default="primary_agent", nullable=False, index=True)
-    # TENANT_TOOL | TENANT_RESOURCE (only if RUNNABLE) | WORKFLOW_AS_TOOL | MCP_TOOL
+    # TENANT_TOOL | WORKFLOW_AS_TOOL | MCP_TOOL (Context Resources use agent_resource_bindings)
     target_type = Column(String(32), default="TENANT_TOOL", nullable=False)
     target_id = Column(String(255), nullable=False, index=True)
     pinned_version_number = Column(Integer, nullable=True)
@@ -329,6 +330,72 @@ class AgentToolBindingDB(Base):
     require_hitl = Column(Boolean, default=False, nullable=False)
     sla_seconds_override = Column(Integer, nullable=True)
     usage_instructions_override = Column(Text, nullable=True)
+    is_enabled = Column(Boolean, default=True, nullable=False)
+    created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
+    updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
+
+
+# ==============================================================================
+# BLOCK COMMENT: ANTHROPIC/MCP READ-ONLY CONTEXT RESOURCES & AGENT BINDINGS
+# Reference: EPIC-RESOURCE-001 v1.1.0
+# Description:
+#     Read-only, URI-addressed context (docs, KBs) attached by Host/Agent or
+#     exposed via MCP resources/list & resources/read. Strictly separate from
+#     TenantNodeConfigDB (credentials) and TenantToolDB (executable actions).
+# ==============================================================================
+class ContextResourceDB(Base):
+    __tablename__ = "context_resources"
+    __table_args__ = (
+        UniqueConstraint("customer_id", "slug", name="uq_context_resource_customer_slug"),
+        UniqueConstraint("customer_id", "uri", name="uq_context_resource_customer_uri"),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
+    customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    category_id = Column(String(36), ForeignKey("categories.id", ondelete="SET NULL"), nullable=True, index=True)
+    slug = Column(String(128), nullable=False, index=True)
+    name = Column(String(255), nullable=False)
+    description = Column(Text, nullable=True)
+    # Canonical URI (e.g. doc://refund-policy, kb://support-runbooks)
+    uri = Column(String(512), nullable=False, index=True)
+    # Phase 1: STATIC_DOC | KNOWLEDGE_BASE (Phase 2: SCHEMA | RECORD_TEMPLATE)
+    source_type = Column(String(32), default="STATIC_DOC", nullable=False, index=True)
+    # text/markdown | text/plain | application/json
+    mime_type = Column(String(128), default="text/markdown", nullable=False)
+    # Inline content for STATIC_DOC
+    content = Column(Text, nullable=True)
+    # Pointer metadata for KNOWLEDGE_BASE (e.g. {"knowledge_base_id": "..."})
+    source_ref = Column(JSON, nullable=True, default=dict)
+    visibility = Column(String(32), default="TENANT_SHARED", nullable=False)
+    is_mcp_exposed = Column(Boolean, default=False, nullable=False, index=True)
+    is_enabled = Column(Boolean, default=True, nullable=False, index=True)
+    author_id = Column(String(36), nullable=True, index=True)
+    created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
+    updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
+
+
+class AgentResourceBindingDB(Base):
+    """
+    Explicit binding between an Agent (`workflows.id`) and read-only
+    ContextResourceDB records attached by the Host (never callable as LLM tools).
+    """
+    __tablename__ = "agent_resource_bindings"
+    __table_args__ = (
+        UniqueConstraint(
+            "workflow_id",
+            "agent_node_id",
+            "resource_id",
+            name="uq_agent_resource_binding_target",
+        ),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
+    customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    workflow_id = Column(String(255), ForeignKey("workflows.id", ondelete="CASCADE"), nullable=False, index=True)
+    agent_node_id = Column(String(128), default="primary_agent", nullable=False, index=True)
+    resource_id = Column(String(36), ForeignKey("context_resources.id", ondelete="CASCADE"), nullable=False, index=True)
+    # ALWAYS_ATTACH (injected into prompt/context on every turn) | ON_DEMAND
+    attach_mode = Column(String(32), default="ALWAYS_ATTACH", nullable=False)
     is_enabled = Column(Boolean, default=True, nullable=False)
     created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
     updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())

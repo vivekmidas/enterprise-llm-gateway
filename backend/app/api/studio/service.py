@@ -438,16 +438,16 @@ async def get_studio_overview(
 
     # Entitled base tools count
     base_tools_count = await _count_entitled_base_tools(db, current_user, target_tenant_id)
-    # Unified Tools KPI: count v2 TenantToolDB tools (+ RUNNABLE TenantResourceDB) for this tenant
-    from app.models.db_models import TenantResourceDB, TenantToolDB
+    # Unified Tools KPI: count v2 TenantToolDB tools (+ RUNNABLE TenantNodeConfigDB) for this tenant
+    from app.models.db_models import TenantNodeConfigDB, TenantToolDB
 
     v2_tool_q = select(func.count()).select_from(TenantToolDB)
-    runnable_res_q = select(func.count()).select_from(TenantResourceDB).where(
-        TenantResourceDB.resource_mode == "RUNNABLE"
+    runnable_res_q = select(func.count()).select_from(TenantNodeConfigDB).where(
+        TenantNodeConfigDB.resource_mode == "RUNNABLE"
     )
     if target_tenant_id != "all":
         v2_tool_q = v2_tool_q.where(TenantToolDB.customer_id == target_tenant_id)
-        runnable_res_q = runnable_res_q.where(TenantResourceDB.customer_id == target_tenant_id)
+        runnable_res_q = runnable_res_q.where(TenantNodeConfigDB.customer_id == target_tenant_id)
     v2_tools_count = int((await db.execute(v2_tool_q)).scalar_one() or 0)
     runnable_res_count = int((await db.execute(runnable_res_q)).scalar_one() or 0)
     configured_tools_count = v2_tools_count + runnable_res_count

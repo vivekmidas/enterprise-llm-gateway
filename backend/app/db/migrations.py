@@ -1484,6 +1484,59 @@ def _refresh_api_keys_table(sync_conn):
             pass
 
 
+def _refresh_tenant_tools_table(sync_conn):
+    """
+    Backfills legacy `tenant_resources` rows into `tenant_node_configs` and
+    re-points `tenant_tools.parent_resource_id` FK to `tenant_node_configs.id`.
+    """
+    if sync_conn.dialect.name != "mysql":
+        return
+
+    inspector = inspect(sync_conn)
+    tables = set(inspector.get_table_names())
+    if "tenant_tools" not in tables or "tenant_node_configs" not in tables:
+        return
+
+    fks = inspector.get_foreign_keys("tenant_tools")
+    stale_fks = [
+        fk
+        for fk in fks
+        if "parent_resource_id" in (fk.get("constrained_columns") or [])
+        and fk.get("referred_table") != "tenant_node_configs"
+    ]
+    if not stale_fks:
+        return
+
+    # Copy any legacy rows from tenant_resources before switching the FK so
+    # existing tenant_tools rows continue to resolve to a valid parent config.
+    if "tenant_resources" in tables:
+        src_cols = [c["name"] for c in inspector.get_columns("tenant_resources")]
+        dst_cols = {c["name"] for c in inspector.get_columns("tenant_node_configs")}
+        common_cols = [c for c in src_cols if c in dst_cols]
+        if common_cols:
+            col_list = ", ".join(f"`{c}`" for c in common_cols)
+            sync_conn.exec_driver_sql(
+                f"INSERT IGNORE INTO tenant_node_configs ({col_list}) "
+                f"SELECT {col_list} FROM tenant_resources"
+            )
+            logger.info("Backfilled legacy tenant_resources rows into tenant_node_configs")
+
+    for fk in stale_fks:
+        fk_name = fk.get("name")
+        if fk_name:
+            sync_conn.exec_driver_sql(
+                f"ALTER TABLE tenant_tools DROP FOREIGN KEY `{fk_name}`"
+            )
+            logger.info("Dropped stale FK %s on tenant_tools.parent_resource_id", fk_name)
+
+    sync_conn.exec_driver_sql(
+        "ALTER TABLE tenant_tools "
+        "ADD CONSTRAINT fk_tenant_tools_parent_node_config "
+        "FOREIGN KEY (parent_resource_id) REFERENCES tenant_node_configs (id) ON DELETE CASCADE"
+    )
+    logger.info("Added FK fk_tenant_tools_parent_node_config on tenant_tools.parent_resource_id")
+
+
 async def run_schema_migrations(target_engine: Optional[AsyncEngine] = None) -> None:
     """
     ===========================================================================
@@ -1528,6 +1581,7 @@ async def run_schema_migrations(target_engine: Optional[AsyncEngine] = None) -> 
         await conn.run_sync(_refresh_legal_tables)
         await conn.run_sync(_refresh_api_keys_table)
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_refresh_tenant_tools_table)
 
 
 # ==============================================================================

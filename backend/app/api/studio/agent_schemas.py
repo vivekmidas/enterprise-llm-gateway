@@ -10,9 +10,18 @@ from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 
-BindingTargetType = Literal["TENANT_TOOL", "TENANT_RESOURCE", "WORKFLOW_AS_TOOL", "MCP_TOOL"]
+BindingTargetType = Literal["TENANT_TOOL", "WORKFLOW_AS_TOOL", "MCP_TOOL"]
+ResourceAttachMode = Literal["ALWAYS_ATTACH", "ON_DEMAND"]
 PinStrategy = Literal["EXACT_VERSION", "LATEST_COMPATIBLE"]
 ReasoningStrategy = Literal["function_calling", "react"]
+
+
+class AgentResourceBindingInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resource_id: str = Field(..., min_length=1, max_length=36)
+    attach_mode: ResourceAttachMode = "ALWAYS_ATTACH"
+    is_enabled: bool = True
 
 
 class AgentToolBindingInput(BaseModel):
@@ -43,6 +52,7 @@ class CreateAgentRequest(BaseModel):
     memory_enabled: bool = False
     memory_window_turns: int = Field(default=10, ge=1, le=50)
     tool_bindings: List[AgentToolBindingInput] = Field(default_factory=list)
+    resource_bindings: List[AgentResourceBindingInput] = Field(default_factory=list)
     customer_id: Optional[str] = Field(default=None, max_length=36)
 
 
@@ -61,6 +71,7 @@ class UpdateAgentRequest(BaseModel):
     memory_enabled: Optional[bool] = Field(default=None)
     memory_window_turns: Optional[int] = Field(default=None, ge=1, le=50)
     tool_bindings: Optional[List[AgentToolBindingInput]] = Field(default=None)
+    resource_bindings: Optional[List[AgentResourceBindingInput]] = Field(default=None)
 
 
 class AgentToolBindingDetail(BaseModel):
@@ -90,6 +101,21 @@ class AgentToolBindingDetail(BaseModel):
     is_available: bool = True
 
 
+class AgentResourceBindingDetail(BaseModel):
+    id: str
+    resource_id: str
+    uri: str
+    name: str
+    slug: str
+    description: Optional[str] = None
+    source_type: Literal["STATIC_DOC", "KNOWLEDGE_BASE"] = "STATIC_DOC"
+    mime_type: str = "text/markdown"
+    attach_mode: ResourceAttachMode = "ALWAYS_ATTACH"
+    is_mcp_exposed: bool = False
+    is_enabled: bool = True
+    is_available: bool = True
+
+
 class AgentConfigResponse(BaseModel):
     id: str
     customer_id: str
@@ -106,6 +132,7 @@ class AgentConfigResponse(BaseModel):
     memory_enabled: bool = False
     memory_window_turns: int = 10
     tool_bindings: List[AgentToolBindingDetail] = Field(default_factory=list)
+    resource_bindings: List[AgentResourceBindingDetail] = Field(default_factory=list)
     llm_tool_specs: List[Dict[str, Any]] = Field(default_factory=list)
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
@@ -118,6 +145,24 @@ class AgentTestRequest(BaseModel):
     session_id: Optional[str] = Field(default=None, max_length=128)
     session_context: Dict[str, Any] = Field(default_factory=dict)
     context: Dict[str, Any] = Field(default_factory=dict)
+    include_debug_trace: Optional[bool] = Field(default=None)
+    include_reasoning: Optional[bool] = Field(default=None)
+
+
+class AgentTraceEvent(BaseModel):
+    seq: int
+    iteration: int = 0
+    kind: Literal["llm_call", "tool_call", "hitl_pause", "tool_skipped", "fallback"]
+    name: str
+    status: Literal["COMPLETED", "PAUSED_HITL", "SKIPPED", "ERROR"] = "COMPLETED"
+    latency_ms: float = 0.0
+    input: Any = None
+    output: Any = None
+    error: Optional[str] = None
+    reasoning: Optional[str] = None
+    reasoning_source: Optional[Literal["native_thinking", "prompted_rationale", "runtime_note"]] = None
+    tokens: Optional[Dict[str, Optional[int]]] = None
+    metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
 class AgentReasoningStep(BaseModel):
@@ -131,19 +176,34 @@ class AgentReasoningStep(BaseModel):
     observation: str = ""
     output: Any = None
     pending_action_id: Optional[str] = None
+    latency_ms: Optional[float] = None
+    error: Optional[str] = None
 
 
 class AgentTestResponse(BaseModel):
     agent_id: str
     session_id: str
+    trace_id: Optional[str] = None
     status: Literal["COMPLETED", "PAUSED_HITL", "ERROR"] = "COMPLETED"
     steps: List[AgentReasoningStep] = Field(default_factory=list)
     final_answer: str
     active_tool_count: int = 0
+    available_tools: List[str] = Field(default_factory=list)
     tools_used: List[str] = Field(default_factory=list)
     pending_action_id: Optional[str] = None
     pending_action_short_code: Optional[str] = None
     llm_mode: Literal["llm", "deterministic_fallback"] = "deterministic_fallback"
+    llm_model: Optional[str] = None
+    llm_provider: Optional[str] = None
+    llm_fallback_reason: Optional[str] = None
+    total_latency_ms: float = 0.0
+    llm_latency_ms: float = 0.0
+    tool_latency_ms: float = 0.0
+    token_usage: Optional[Dict[str, int]] = None
+    trace: List[AgentTraceEvent] = Field(default_factory=list)
+    debug_trace_enabled: bool = False
+    reasoning_enabled: bool = False
+    trace_mode: Literal["test", "prod_off", "prod_on"] = "prod_off"
 
 
 class DraftToolSummary(BaseModel):
