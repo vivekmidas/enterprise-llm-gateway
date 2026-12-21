@@ -53,6 +53,9 @@ DOC_EXTRACT_MANIFEST_PATH = (
 MAIL_READER_MANIFEST_PATH = (
     BACKEND_ROOT / "app" / "nodes" / "built_in" / "mails" / "mail_reader_tool" / "manifest.json"
 )
+MCP_CLIENT_MANIFEST_PATH = (
+    BACKEND_ROOT / "app" / "nodes" / "built_in" / "mcp_client_tool" / "manifest.json"
+)
 
 
 def _now_iso() -> str:
@@ -711,6 +714,73 @@ async def seed_playground() -> Dict[str, Any]:
             mail_cn.is_enabled = True
             mail_cn.updated_at = _now_iso()
 
+        # 2f. Upsert NodeDB + CustomerNodeDB for `mcp_client_tool`
+        mcp_manifest = json.loads(MCP_CLIENT_MANIFEST_PATH.read_text(encoding="utf-8"))
+        mcp_node = (
+            await db.execute(select(NodeDB).where(NodeDB.name == "mcp_client_tool"))
+        ).scalar_one_or_none()
+        if not mcp_node:
+            db.add(
+                NodeDB(
+                    id="node-mcp-client-tool",
+                    name=mcp_manifest["name"],
+                    label=mcp_manifest["label"],
+                    node_type=mcp_manifest["node_type"],
+                    description=mcp_manifest["description"],
+                    version=mcp_manifest["version"],
+                    category=mcp_manifest["category"],
+                    group=mcp_manifest["group"],
+                    icon=mcp_manifest["icon"],
+                    color=mcp_manifest["color"],
+                    badge=mcp_manifest["badge"],
+                    sub_label=mcp_manifest["sub_label"],
+                    user_properties=mcp_manifest["user_properties"],
+                    system_properties=mcp_manifest["system_properties"],
+                    input_contract=mcp_manifest["input_contract"],
+                    output_contract=mcp_manifest["output_contract"],
+                    available_for_end_user=True,
+                    is_configured_tool=False,
+                    created_by=owner.id,
+                    created_at=_now_iso(),
+                    updated_at=_now_iso(),
+                )
+            )
+        else:
+            mcp_node.label = mcp_manifest["label"]
+            mcp_node.description = mcp_manifest["description"]
+            mcp_node.version = mcp_manifest["version"]
+            mcp_node.user_properties = mcp_manifest["user_properties"]
+            mcp_node.system_properties = mcp_manifest["system_properties"]
+            mcp_node.input_contract = mcp_manifest["input_contract"]
+            mcp_node.output_contract = mcp_manifest["output_contract"]
+            mcp_node.updated_at = _now_iso()
+
+        mcp_cn = (
+            await db.execute(
+                select(CustomerNodeDB).where(
+                    CustomerNodeDB.customer_id == tenant.id,
+                    CustomerNodeDB.node_name == "mcp_client_tool",
+                )
+            )
+        ).scalar_one_or_none()
+        if not mcp_cn:
+            db.add(
+                CustomerNodeDB(
+                    id=f"cn-{tenant.id[:8]}-mcp-client-tool",
+                    customer_id=tenant.id,
+                    node_name="mcp_client_tool",
+                    label="External MCP Client",
+                    properties={},
+                    is_enabled=True,
+                    input_contract=mcp_manifest["input_contract"],
+                    output_contract=mcp_manifest["output_contract"],
+                    updated_at=_now_iso(),
+                )
+            )
+        else:
+            mcp_cn.is_enabled = True
+            mcp_cn.updated_at = _now_iso()
+
         # 3. Upsert WorkflowDB playground workflow
         wf_data = _build_workflow_payload(tenant.id, owner.id)
         existing_wf = (
@@ -738,7 +808,13 @@ async def seed_playground() -> Dict[str, Any]:
             "owner_username": owner.username,
             "workflow_id": WORKFLOW_ID,
             "workflow_name": WORKFLOW_NAME,
-            "nodes_enabled": ["set_variable", "notification_tool", "document_extract_tool", "mail_reader_tool"],
+            "nodes_enabled": [
+                "set_variable",
+                "notification_tool",
+                "document_extract_tool",
+                "mail_reader_tool",
+                "mcp_client_tool",
+            ],
         }
 
 
