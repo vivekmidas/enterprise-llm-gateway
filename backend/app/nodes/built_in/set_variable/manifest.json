@@ -1,0 +1,60 @@
+{
+    "name": "set_variable",
+    "label": "Set Variables",
+    "node_type": "NODE",
+    "description": "Assign typed static, referenced, or computed workflow variables into node output and optionally shared context.state.",
+    "version": "1.0.0",
+    "category": "logic",
+    "group": "Core",
+    "icon": "variable",
+    "color": "#5E0CEC",
+    "badge": "Node",
+    "sub_label": null,
+    "file_name": "set_variable_node.py",
+    "class_name": "SetVariableNode",
+    "user_properties": [
+        {
+            "key": "variables",
+            "type": "json",
+            "label": "Variables",
+            "default": [],
+            "required": true,
+            "description": "List of variable definitions: {name, type, source_mode (static|node_ref|expression), value, scope (output|context), default_value?}."
+        },
+        {
+            "key": "merge_strategy",
+            "type": "choice",
+            "label": "Merge Strategy",
+            "options": ["overwrite", "keep_existing", "fail_on_overwrite"],
+            "default": "overwrite",
+            "required": false,
+            "description": "How to handle a variable name that already exists in context.state."
+        },
+        {
+            "key": "on_cast_error",
+            "type": "choice",
+            "label": "On Type/Cast Error",
+            "options": ["fail", "use_default", "skip"],
+            "default": "fail",
+            "required": false,
+            "description": "Behavior when coercing a variable value to its declared type fails."
+        },
+        {
+            "key": "include_input_passthrough",
+            "type": "boolean",
+            "label": "Pass Through Input Fields",
+            "default": false,
+            "required": false,
+            "description": "When true, merges incoming JSON object fields into output before applying assigned variables."
+        }
+    ],
+    "system_properties": [],
+    "input_contract": {
+        "type": "object",
+        "additionalProperties": true
+    },
+    "output_contract": {
+        "type": "object",
+        "additionalProperties": true
+    }
+}

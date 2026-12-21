@@ -1,0 +1,453 @@
+"""
+Idempotent Seed Script: Node Test Playground Workflow for tenant `gateway.com`.
+
+Creates/updates:
+  1. `NodeDB` entry for `set_variable` (synced from manifest.json).
+  2. `CustomerNodeDB` entitlement enabling `set_variable` for tenant `gateway.com`.
+  3. Runnable sample workflow `wf-gateway-node-playground`:
+       trigger_webhook (api_webhook_agent)
+         -> set_order_vars (set_variable)
+              |-- [state['requires_approval'] == True]  -> escalate_vars (set_variable) -> format_escalation (transformer_node)
+              |-- [state['requires_approval'] == False] -> auto_approve_vars (set_variable) -> format_standard (transformer_node)
+
+Usage:
+  cd backend
+  .venv/bin/python scripts/seed_gateway_node_playground.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
+
+from sqlalchemy import select  # noqa: E402
+
+from app.core.database import AsyncSessionLocal  # noqa: E402
+from app.models.db_models import CustomerDB, CustomerNodeDB, NodeDB, UserDB, WorkflowDB  # noqa: E402
+
+TARGET_DOMAIN = "gateway.com"
+WORKFLOW_ID = "wf-gateway-node-playground"
+WORKFLOW_NAME = "Node Test Playground (gateway.com)"
+WORKFLOW_VERSION = 1
+
+SET_VAR_MANIFEST_PATH = (
+    BACKEND_ROOT / "app" / "nodes" / "built_in" / "set_variable" / "manifest.json"
+)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _build_workflow_payload(customer_id: str, owner_user_id: str) -> Dict[str, Any]:
+    """Build canvas-ready nodes_structure + edges for Node Test Playground."""
+    compute_props = {
+        "merge_strategy": "overwrite",
+        "on_cast_error": "fail",
+        "include_input_passthrough": False,
+        "variables": [
+            {
+                "name": "sku",
+                "type": "string",
+                "source_mode": "expression",
+                "value": "upper(default(input_data.sku, 'SKU-DEMO'))",
+                "scope": "output",
+            },
+            {
+                "name": "subtotal",
+                "type": "number",
+                "source_mode": "expression",
+                "value": "float(default(input_data.unit_price, 50)) * int(default(input_data.qty, 25))",
+                "scope": "output",
+            },
+            {
+                "name": "requires_approval",
+                "type": "boolean",
+                "source_mode": "expression",
+                "value": "vars.subtotal >= 1000",
+                "scope": "context",
+            },
+            {
+                "name": "priority",
+                "type": "string",
+                "source_mode": "expression",
+                "value": "'HIGH' if vars.requires_approval else 'NORMAL'",
+                "scope": "context",
+            },
+            {
+                "name": "tags",
+                "type": "list",
+                "source_mode": "static",
+                "value": "playground, gateway, inventory",
+                "scope": "output",
+            },
+            {
+                "name": "due_date",
+                "type": "date",
+                "source_mode": "expression",
+                "value": "add_days(now_iso(), 3)",
+                "scope": "output",
+            },
+        ],
+    }
+
+    escalate_props = {
+        "merge_strategy": "overwrite",
+        "on_cast_error": "fail",
+        "include_input_passthrough": False,
+        "variables": [
+            {
+                "name": "approval_level",
+                "type": "string",
+                "source_mode": "static",
+                "value": "ADMIN_REQUIRED",
+                "scope": "context",
+            },
+            {
+                "name": "parent_subtotal",
+                "type": "number",
+                "source_mode": "node_ref",
+                "value": "{{ nodes.set_order_vars.output.subtotal }}",
+                "scope": "output",
+            },
+            {
+                "name": "parent_priority",
+                "type": "string",
+                "source_mode": "expression",
+                "value": "state.priority",
+                "scope": "output",
+            },
+        ],
+    }
+
+    auto_props = {
+        "merge_strategy": "overwrite",
+        "on_cast_error": "fail",
+        "include_input_passthrough": False,
+        "variables": [
+            {
+                "name": "approval_level",
+                "type": "string",
+                "source_mode": "static",
+                "value": "AUTO_APPROVED",
+                "scope": "context",
+            },
+            {
+                "name": "parent_subtotal",
+                "type": "number",
+                "source_mode": "node_ref",
+                "value": "{{ nodes.set_order_vars.output.subtotal }}",
+                "scope": "output",
+            },
+        ],
+    }
+
+    escalate_template = json.dumps(
+        {
+            "branch": "ESCALATION",
+            "sku": "{{ context.nodes.set_order_vars.output.sku }}",
+            "subtotal": "{{ input_data.parent_subtotal }}",
+            "priority": "{{ input_data.parent_priority }}",
+            "approval_level": "{{ input_data.approval_level }}",
+            "due_date": "{{ context.nodes.set_order_vars.output.due_date }}",
+        }
+    )
+
+    standard_template = json.dumps(
+        {
+            "branch": "AUTO_APPROVE",
+            "sku": "{{ context.nodes.set_order_vars.output.sku }}",
+            "subtotal": "{{ input_data.parent_subtotal }}",
+            "approval_level": "{{ input_data.approval_level }}",
+        }
+    )
+
+    nodes_structure = [
+        {
+            "id": "trigger_webhook",
+            "type": "custom",
+            "position": {"x": 80, "y": 240},
+            "data": {
+                "name": "api_webhook_agent",
+                "label": "Playground Webhook",
+                "node_type": "TRIGGER",
+                "category": "cloud",
+                "icon": "bot",
+                "color": "#5E0CEC",
+                "properties": {"allowed_methods": ["POST"]},
+                "user_properties": {"allowed_methods": ["POST"]},
+            },
+        },
+        {
+            "id": "set_order_vars",
+            "type": "custom",
+            "position": {"x": 380, "y": 240},
+            "data": {
+                "name": "set_variable",
+                "label": "Compute Order Vars",
+                "node_type": "NODE",
+                "category": "logic",
+                "icon": "variable",
+                "color": "#5E0CEC",
+                "properties": compute_props,
+                "user_properties": compute_props,
+            },
+        },
+        {
+            "id": "escalate_vars",
+            "type": "custom",
+            "position": {"x": 720, "y": 110},
+            "data": {
+                "name": "set_variable",
+                "label": "Escalation Vars",
+                "node_type": "NODE",
+                "category": "logic",
+                "icon": "variable",
+                "color": "#5E0CEC",
+                "properties": escalate_props,
+                "user_properties": escalate_props,
+            },
+        },
+        {
+            "id": "auto_approve_vars",
+            "type": "custom",
+            "position": {"x": 720, "y": 370},
+            "data": {
+                "name": "set_variable",
+                "label": "Auto-Approve Vars",
+                "node_type": "NODE",
+                "category": "logic",
+                "icon": "variable",
+                "color": "#5E0CEC",
+                "properties": auto_props,
+                "user_properties": auto_props,
+            },
+        },
+        {
+            "id": "format_escalation",
+            "type": "custom",
+            "position": {"x": 1060, "y": 110},
+            "data": {
+                "name": "transformer_node",
+                "label": "Format Escalation",
+                "node_type": "NODE",
+                "category": "brain",
+                "icon": "shuffle",
+                "color": "#FFD700",
+                "properties": {"mapping_template": escalate_template, "output_format": "json"},
+                "user_properties": {"mapping_template": escalate_template, "output_format": "json"},
+            },
+        },
+        {
+            "id": "format_standard",
+            "type": "custom",
+            "position": {"x": 1060, "y": 370},
+            "data": {
+                "name": "transformer_node",
+                "label": "Format Standard",
+                "node_type": "NODE",
+                "category": "brain",
+                "icon": "shuffle",
+                "color": "#FFD700",
+                "properties": {"mapping_template": standard_template, "output_format": "json"},
+                "user_properties": {"mapping_template": standard_template, "output_format": "json"},
+            },
+        },
+    ]
+
+    edges = [
+        {
+            "id": "e-trigger-to-vars",
+            "source": "trigger_webhook",
+            "target": "set_order_vars",
+            "condition": "success",
+        },
+        {
+            "id": "e-vars-to-escalate",
+            "source": "set_order_vars",
+            "target": "escalate_vars",
+            "condition": "requires_approval",
+            "expression": "state['requires_approval'] == True",
+            "label": "subtotal >= 1000",
+        },
+        {
+            "id": "e-vars-to-auto",
+            "source": "set_order_vars",
+            "target": "auto_approve_vars",
+            "condition": "auto_approve",
+            "expression": "state['requires_approval'] == False",
+            "label": "subtotal < 1000",
+        },
+        {
+            "id": "e-escalate-to-format",
+            "source": "escalate_vars",
+            "target": "format_escalation",
+            "condition": "success",
+        },
+        {
+            "id": "e-auto-to-format",
+            "source": "auto_approve_vars",
+            "target": "format_standard",
+            "condition": "success",
+        },
+    ]
+
+    return {
+        "id": WORKFLOW_ID,
+        "name": WORKFLOW_NAME,
+        "description": (
+            "Sandbox workflow for gateway.com to test old & new nodes "
+            "(api_webhook_agent, set_variable, conditional routing, transformer_node). "
+            "Drop in additional nodes (DB, LLM, Guard, Scheduler) to validate end-to-end."
+        ),
+        "version": WORKFLOW_VERSION,
+        "category": "playground",
+        "asset_type": "workflow",
+        "tags": ["playground", "node-test", "set_variable", "gateway.com"],
+        "customer_id": customer_id,
+        "user_id": owner_user_id,
+        "created_by": owner_user_id,
+        "is_enabled": True,
+        "is_runnable": True,
+        "nodes_structure": json.dumps(nodes_structure),
+        "edges": json.dumps(edges),
+        "definition": {
+            "id": WORKFLOW_ID,
+            "name": WORKFLOW_NAME,
+            "version": WORKFLOW_VERSION,
+            "nodes_structure": nodes_structure,
+            "edges": edges,
+        },
+        "created_at": _now_iso(),
+        "updated_at": _now_iso(),
+    }
+
+
+async def seed_playground() -> Dict[str, Any]:
+    manifest = json.loads(SET_VAR_MANIFEST_PATH.read_text(encoding="utf-8"))
+
+    async with AsyncSessionLocal() as db:
+        tenant = (
+            await db.execute(select(CustomerDB).where(CustomerDB.domain == TARGET_DOMAIN))
+        ).scalar_one_or_none()
+        if not tenant:
+            raise RuntimeError(f"Tenant with domain '{TARGET_DOMAIN}' not found.")
+
+        owner = (
+            await db.execute(
+                select(UserDB).where(
+                    UserDB.customer_id == tenant.id,
+                    UserDB.role.in_(["workflow_designer", "tenant_admin", "system_admin"]),
+                )
+            )
+        ).scalars().first()
+        if not owner:
+            raise RuntimeError(f"No designer/admin user found for tenant '{TARGET_DOMAIN}'.")
+
+        # 1. Upsert NodeDB entry for `set_variable`
+        db_node = (
+            await db.execute(select(NodeDB).where(NodeDB.name == "set_variable"))
+        ).scalar_one_or_none()
+        if not db_node:
+            db_node = NodeDB(
+                id="node-set-variable",
+                name=manifest["name"],
+                label=manifest["label"],
+                node_type=manifest["node_type"],
+                description=manifest["description"],
+                version=manifest["version"],
+                category=manifest["category"],
+                group=manifest["group"],
+                icon=manifest["icon"],
+                color=manifest["color"],
+                badge=manifest["badge"],
+                sub_label=manifest["sub_label"],
+                user_properties=manifest["user_properties"],
+                system_properties=manifest["system_properties"],
+                input_contract=manifest["input_contract"],
+                output_contract=manifest["output_contract"],
+                available_for_end_user=True,
+                is_configured_tool=False,
+                created_by=owner.id,
+                created_at=_now_iso(),
+                updated_at=_now_iso(),
+            )
+            db.add(db_node)
+        else:
+            db_node.label = manifest["label"]
+            db_node.description = manifest["description"]
+            db_node.version = manifest["version"]
+            db_node.user_properties = manifest["user_properties"]
+            db_node.system_properties = manifest["system_properties"]
+            db_node.input_contract = manifest["input_contract"]
+            db_node.output_contract = manifest["output_contract"]
+            db_node.updated_at = _now_iso()
+
+        # 2. Upsert CustomerNodeDB entitlement for gateway.com
+        cn = (
+            await db.execute(
+                select(CustomerNodeDB).where(
+                    CustomerNodeDB.customer_id == tenant.id,
+                    CustomerNodeDB.node_name == "set_variable",
+                )
+            )
+        ).scalar_one_or_none()
+        if not cn:
+            cn = CustomerNodeDB(
+                id=f"cn-{tenant.id[:8]}-set-variable",
+                customer_id=tenant.id,
+                node_name="set_variable",
+                label="Set Variables",
+                properties={},
+                is_enabled=True,
+                input_contract=manifest["input_contract"],
+                output_contract=manifest["output_contract"],
+                updated_at=_now_iso(),
+            )
+            db.add(cn)
+        else:
+            cn.is_enabled = True
+            cn.updated_at = _now_iso()
+
+        # 3. Upsert WorkflowDB playground workflow
+        wf_data = _build_workflow_payload(tenant.id, owner.id)
+        existing_wf = (
+            await db.execute(
+                select(WorkflowDB).where(
+                    WorkflowDB.id == WORKFLOW_ID,
+                    WorkflowDB.customer_id == tenant.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not existing_wf:
+            existing_wf = WorkflowDB(**wf_data)
+            db.add(existing_wf)
+        else:
+            for key, value in wf_data.items():
+                if key not in {"id", "created_by", "created_at"}:
+                    setattr(existing_wf, key, value)
+            existing_wf.updated_at = _now_iso()
+
+        await db.commit()
+
+        return {
+            "tenant_id": tenant.id,
+            "domain": tenant.domain,
+            "owner_username": owner.username,
+            "workflow_id": WORKFLOW_ID,
+            "workflow_name": WORKFLOW_NAME,
+            "node_enabled": "set_variable",
+        }
+
+
+if __name__ == "__main__":
+    summary = asyncio.run(seed_playground())
+    print(json.dumps(summary, indent=2))
