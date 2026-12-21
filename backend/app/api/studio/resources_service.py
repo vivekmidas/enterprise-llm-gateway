@@ -314,6 +314,8 @@ async def list_tenant_resources(
     current_user: User,
     requested_customer_id: Optional[str] = None,
     resource_mode: Optional[str] = None,
+    category_id: Optional[str] = None,
+    base_node_name: Optional[str] = None,
     q: Optional[str] = None,
     limit: int = 50,
     offset: int = 0,
@@ -339,6 +341,10 @@ async def list_tenant_resources(
     )
     if resource_mode in ("BASE_ONLY", "RUNNABLE"):
         stmt = stmt.where(TenantNodeConfigDB.resource_mode == resource_mode)
+    if category_id:
+        stmt = stmt.where(TenantNodeConfigDB.category_id == category_id)
+    if base_node_name:
+        stmt = stmt.where(TenantNodeConfigDB.base_node_name == base_node_name)
     if q and q.strip():
         like = f"%{q.strip().lower()}%"
         stmt = stmt.where(
@@ -698,6 +704,7 @@ async def list_v2_tools(
     requested_customer_id: Optional[str] = None,
     parent_resource_id: Optional[str] = None,
     category_id: Optional[str] = None,
+    base_node_name: Optional[str] = None,
     lifecycle_status: Optional[str] = None,
     q: Optional[str] = None,
     limit: int = 50,
@@ -732,6 +739,15 @@ async def list_v2_tools(
         stmt = stmt.where(TenantToolDB.parent_resource_id == parent_resource_id)
     if category_id:
         stmt = stmt.where(TenantToolDB.category_id == category_id)
+    if base_node_name:
+        stmt = stmt.where(
+            TenantToolDB.parent_resource_id.in_(
+                select(TenantNodeConfigDB.id).where(
+                    TenantNodeConfigDB.customer_id == tenant_id,
+                    TenantNodeConfigDB.base_node_name == base_node_name,
+                )
+            )
+        )
     if lifecycle_status:
         stmt = stmt.where(TenantToolDB.lifecycle_status == lifecycle_status)
     if q and q.strip():
