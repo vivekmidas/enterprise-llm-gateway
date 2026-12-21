@@ -1,0 +1,138 @@
+{
+    "name": "mail_reader_tool",
+    "label": "Mail Reader Tool",
+    "node_type": "TOOL",
+    "description": "Reads and filters emails from Gmail OAuth, IMAP (Yahoo/Gmail/Outlook/Zoho), Outlook Graph API, or mock sandbox inbox.",
+    "version": "1.0.0",
+    "category": "communication",
+    "group": "Tools",
+    "icon": "mail",
+    "color": "#EA4335",
+    "badge": "Tool",
+    "sub_label": "Inbox Reader",
+    "file_name": "mail_reader_tool.py",
+    "class_name": "MailReaderTool",
+    "user_properties": [
+        {
+            "key": "provider",
+            "type": "choice",
+            "label": "Mail Provider",
+            "options": ["gmail_oauth", "imap", "outlook_graph", "mock"],
+            "default": "mock",
+            "required": true,
+            "description": "Mailbox provider backend."
+        },
+        {
+            "key": "folder",
+            "type": "string",
+            "label": "Folder / Mailbox",
+            "default": "INBOX",
+            "required": false,
+            "description": "Folder or label to read from (e.g. INBOX)."
+        },
+        {
+            "key": "unread_only",
+            "type": "boolean",
+            "label": "Unread Only",
+            "default": true,
+            "required": false,
+            "description": "Return only unread messages."
+        },
+        {
+            "key": "max_messages",
+            "type": "number",
+            "label": "Max Messages",
+            "default": 10,
+            "required": false,
+            "description": "Maximum number of messages to return (hard cap 50)."
+        },
+        {
+            "key": "mark_as_read",
+            "type": "boolean",
+            "label": "Mark Returned Messages As Read",
+            "default": false,
+            "required": false,
+            "description": "When true, marks fetched messages as read."
+        }
+    ],
+    "system_properties": [
+        {
+            "key": "imap_host",
+            "type": "string",
+            "label": "IMAP Host",
+            "default": "",
+            "description": "IMAP server host (e.g. imap.mail.yahoo.com, imap.gmail.com, outlook.office365.com)."
+        },
+        {
+            "key": "imap_port",
+            "type": "number",
+            "label": "IMAP Port",
+            "default": 993,
+            "description": "IMAP SSL port (default 993)."
+        },
+        {
+            "key": "imap_username",
+            "type": "string",
+            "label": "IMAP Username",
+            "default": "",
+            "description": "Mailbox email/username for IMAP login."
+        },
+        {
+            "key": "imap_password",
+            "type": "string",
+            "label": "IMAP App Password",
+            "default": "",
+            "description": "App password or credential for IMAP login."
+        },
+        {
+            "key": "gmail_client_id",
+            "type": "string",
+            "label": "Gmail OAuth Client ID",
+            "default": "",
+            "description": "Google OAuth2 client_id (for gmail_oauth)."
+        },
+        {
+            "key": "gmail_client_secret",
+            "type": "string",
+            "label": "Gmail OAuth Client Secret",
+            "default": "",
+            "description": "Google OAuth2 client_secret (for gmail_oauth)."
+        },
+        {
+            "key": "gmail_refresh_token",
+            "type": "string",
+            "label": "Gmail OAuth Refresh Token",
+            "default": "",
+            "description": "Google OAuth2 refresh_token (for gmail_oauth)."
+        },
+        {
+            "key": "outlook_access_token",
+            "type": "string",
+            "label": "Outlook Graph Access Token",
+            "default": "",
+            "description": "Microsoft Graph bearer token with Mail.Read scope (for outlook_graph)."
+        }
+    ],
+    "input_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "folder", "field_type": "string", "required": false},
+            {"field_name": "unread_only", "field_type": "boolean", "required": false},
+            {"field_name": "from_filter", "field_type": "string", "required": false, "description": "Substring filter on sender address."},
+            {"field_name": "subject_contains", "field_type": "string", "required": false, "description": "Substring filter on subject."},
+            {"field_name": "max_messages", "field_type": "integer", "required": false},
+            {"field_name": "mark_as_read", "field_type": "boolean", "required": false}
+        ],
+        "additional_fields": true
+    },
+    "output_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "provider", "field_type": "string", "required": true},
+            {"field_name": "folder", "field_type": "string", "required": true},
+            {"field_name": "count", "field_type": "integer", "required": true},
+            {"field_name": "messages", "field_type": "array", "required": true}
+        ],
+        "additional_fields": true
+    }
+}

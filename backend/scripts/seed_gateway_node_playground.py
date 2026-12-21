@@ -50,6 +50,9 @@ NOTIFICATION_MANIFEST_PATH = (
 DOC_EXTRACT_MANIFEST_PATH = (
     BACKEND_ROOT / "app" / "nodes" / "built_in" / "document_extract_tool" / "manifest.json"
 )
+MAIL_READER_MANIFEST_PATH = (
+    BACKEND_ROOT / "app" / "nodes" / "built_in" / "mails" / "mail_reader_tool" / "manifest.json"
+)
 
 
 def _now_iso() -> str:
@@ -641,6 +644,73 @@ async def seed_playground() -> Dict[str, Any]:
             doc_cn.is_enabled = True
             doc_cn.updated_at = _now_iso()
 
+        # 2e. Upsert NodeDB + CustomerNodeDB for `mail_reader_tool`
+        mail_manifest = json.loads(MAIL_READER_MANIFEST_PATH.read_text(encoding="utf-8"))
+        mail_node = (
+            await db.execute(select(NodeDB).where(NodeDB.name == "mail_reader_tool"))
+        ).scalar_one_or_none()
+        if not mail_node:
+            db.add(
+                NodeDB(
+                    id="node-mail-reader-tool",
+                    name=mail_manifest["name"],
+                    label=mail_manifest["label"],
+                    node_type=mail_manifest["node_type"],
+                    description=mail_manifest["description"],
+                    version=mail_manifest["version"],
+                    category=mail_manifest["category"],
+                    group=mail_manifest["group"],
+                    icon=mail_manifest["icon"],
+                    color=mail_manifest["color"],
+                    badge=mail_manifest["badge"],
+                    sub_label=mail_manifest["sub_label"],
+                    user_properties=mail_manifest["user_properties"],
+                    system_properties=mail_manifest["system_properties"],
+                    input_contract=mail_manifest["input_contract"],
+                    output_contract=mail_manifest["output_contract"],
+                    available_for_end_user=True,
+                    is_configured_tool=False,
+                    created_by=owner.id,
+                    created_at=_now_iso(),
+                    updated_at=_now_iso(),
+                )
+            )
+        else:
+            mail_node.label = mail_manifest["label"]
+            mail_node.description = mail_manifest["description"]
+            mail_node.version = mail_manifest["version"]
+            mail_node.user_properties = mail_manifest["user_properties"]
+            mail_node.system_properties = mail_manifest["system_properties"]
+            mail_node.input_contract = mail_manifest["input_contract"]
+            mail_node.output_contract = mail_manifest["output_contract"]
+            mail_node.updated_at = _now_iso()
+
+        mail_cn = (
+            await db.execute(
+                select(CustomerNodeDB).where(
+                    CustomerNodeDB.customer_id == tenant.id,
+                    CustomerNodeDB.node_name == "mail_reader_tool",
+                )
+            )
+        ).scalar_one_or_none()
+        if not mail_cn:
+            db.add(
+                CustomerNodeDB(
+                    id=f"cn-{tenant.id[:8]}-mail-reader-tool",
+                    customer_id=tenant.id,
+                    node_name="mail_reader_tool",
+                    label="Mail Reader Tool",
+                    properties={},
+                    is_enabled=True,
+                    input_contract=mail_manifest["input_contract"],
+                    output_contract=mail_manifest["output_contract"],
+                    updated_at=_now_iso(),
+                )
+            )
+        else:
+            mail_cn.is_enabled = True
+            mail_cn.updated_at = _now_iso()
+
         # 3. Upsert WorkflowDB playground workflow
         wf_data = _build_workflow_payload(tenant.id, owner.id)
         existing_wf = (
@@ -668,7 +738,7 @@ async def seed_playground() -> Dict[str, Any]:
             "owner_username": owner.username,
             "workflow_id": WORKFLOW_ID,
             "workflow_name": WORKFLOW_NAME,
-            "nodes_enabled": ["set_variable", "notification_tool", "document_extract_tool"],
+            "nodes_enabled": ["set_variable", "notification_tool", "document_extract_tool", "mail_reader_tool"],
         }
 
 
