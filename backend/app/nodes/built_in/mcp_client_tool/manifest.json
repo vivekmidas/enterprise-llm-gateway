@@ -1,0 +1,108 @@
+{
+    "name": "mcp_client_tool",
+    "label": "External MCP Client",
+    "node_type": "TOOL",
+    "description": "Calls external MCP servers (e.g. Atlassian/Jira, GitHub, Linear) over Streamable HTTP JSON-RPC 2.0 with host and tool allowlists.",
+    "version": "1.0.0",
+    "category": "integration",
+    "group": "Tools",
+    "icon": "plug",
+    "color": "#5E0CEC",
+    "badge": "MCP",
+    "sub_label": "External MCP Server",
+    "file_name": "mcp_client_tool.py",
+    "class_name": "MCPClientTool",
+    "user_properties": [
+        {
+            "key": "operation",
+            "type": "choice",
+            "label": "MCP Operation",
+            "options": ["list_tools", "call_tool", "list_resources", "read_resource"],
+            "default": "list_tools",
+            "required": true,
+            "description": "JSON-RPC 2.0 MCP method to invoke on the external server."
+        },
+        {
+            "key": "tool_name",
+            "type": "string",
+            "label": "Remote Tool Name",
+            "default": "",
+            "required": false,
+            "description": "Tool name to invoke when operation is 'call_tool'."
+        },
+        {
+            "key": "timeout_seconds",
+            "type": "number",
+            "label": "Timeout (seconds)",
+            "default": 20,
+            "required": false,
+            "description": "HTTP request timeout for MCP calls."
+        }
+    ],
+    "system_properties": [
+        {
+            "key": "server_url",
+            "type": "string",
+            "label": "MCP Server URL",
+            "default": "",
+            "description": "Streamable HTTP MCP endpoint URL (e.g. https://mcp.atlassian.com/v1/mcp)."
+        },
+        {
+            "key": "auth_type",
+            "type": "choice",
+            "label": "Auth Type",
+            "options": ["none", "bearer", "api_key_header"],
+            "default": "bearer",
+            "description": "Authentication mechanism for the remote MCP server."
+        },
+        {
+            "key": "auth_token",
+            "type": "password",
+            "label": "Auth Token / API Key",
+            "default": "",
+            "description": "Bearer token or API key secret sent to the MCP server."
+        },
+        {
+            "key": "auth_header_name",
+            "type": "string",
+            "label": "API Key Header Name",
+            "default": "X-API-Key",
+            "description": "Custom header name when auth_type is 'api_key_header'."
+        },
+        {
+            "key": "allowed_hosts",
+            "type": "string",
+            "label": "Allowed Hosts (comma-separated)",
+            "default": "",
+            "description": "Optional SSRF allowlist of permitted MCP server hostnames."
+        },
+        {
+            "key": "allowed_tools",
+            "type": "string",
+            "label": "Allowed Remote Tools (comma-separated)",
+            "default": "",
+            "description": "Optional allowlist of remote tool names permitted for list_tools/call_tool."
+        }
+    ],
+    "input_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "operation", "field_type": "string", "required": false, "allowed_values": ["list_tools", "call_tool", "list_resources", "read_resource"]},
+            {"field_name": "tool_name", "field_type": "string", "required": false, "description": "Remote tool name for call_tool."},
+            {"field_name": "arguments", "field_type": "object", "required": false, "description": "Arguments dict passed to the remote MCP tool."},
+            {"field_name": "uri", "field_type": "string", "required": false, "description": "Resource URI for read_resource."}
+        ],
+        "additional_fields": true
+    },
+    "output_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "operation", "field_type": "string", "required": true},
+            {"field_name": "server_url", "field_type": "string", "required": true},
+            {"field_name": "result", "field_type": "object", "required": false},
+            {"field_name": "is_error", "field_type": "boolean", "required": true},
+            {"field_name": "rpc_id", "field_type": "string", "required": true}
+        ],
+        "additional_fields": true
+    }
+}
