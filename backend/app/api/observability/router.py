@@ -52,7 +52,12 @@ async def get_traces(
     total_requests = len(traces)
     if total_requests > 0:
         avg_latency = sum(t.get("latency_ms", 0) for t in traces) / total_requests
-        error_count = sum(1 for t in traces if t.get("violations") or "error" in t.get("status", ""))
+        error_count = sum(
+            1
+            for t in traces
+            if t.get("violations")
+            or any(tok in str(t.get("status", "")).lower() for tok in ("error", "fail", "exception"))
+        )
     else:
         avg_latency = 0
         error_count = 0

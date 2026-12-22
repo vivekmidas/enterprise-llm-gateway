@@ -129,10 +129,11 @@ def _trace_to_run_summary(
         else trace.get("timestamp_iso")
     )
     req_meta = (trace.get("context") or {}).get("request") or {}
-    source = str(req_meta.get("source") or trace.get("source") or "api")
+    ctx_meta = (trace.get("context") or {}).get("metadata") or {}
+    source = str(trace.get("source") or req_meta.get("source") or ctx_meta.get("source") or "api")
     steps = trace.get("agents_executed") or []
     tokens = _extract_trace_tokens(trace)
-    error_msg = trace.get("error")
+    error_msg = trace.get("error_message") or trace.get("error")
     if not error_msg and trace.get("violations"):
         error_msg = "Guardrail violation"
 

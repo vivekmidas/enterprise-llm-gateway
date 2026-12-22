@@ -1999,39 +1999,145 @@ class TriggerNode(BaseNode, abc.ABC):
                           name=self.name,
                           workflow_id=workflow_config.get("id"))
 
-    async def execute_dynamic_agent(self, agent_node_id: str, payload: Any, trace_id: Optional[str] = None):
+    async def execute_dynamic_agent(
+        self,
+        agent_node_id: str,
+        payload: Any,
+        trace_id: Optional[str] = None,
+        context: Optional[Dict[str, Any]] = None,
+    ):
         """
         Unified implementation for all triggers to initiate workflow execution.
-        This method builds the langgraph flow via the executor and starts it.
-        It retrieves the workflow_config from the internal _workflows registry.
+        Builds a tenant-scoped trigger context so WorkflowExecutor's auth/tenant
+        checks succeed for background triggers (e.g. scheduler, mail watcher),
+        and ensures failures are always persisted to trace_store for visibility.
         """
+        import uuid
+        from app.core.cache import trace_store
+        from app.utils.time_utils import to_iso_utc
         from app.workflows.executor import WorkflowExecutor
-        # Generate a trace ID if not provided, prefixed by node name for observability
-        t_id = trace_id or f"{self.name}-{int(time.time())}"
 
-        self.logger.debug("execute_dynamic_agent started",
-                          name=self.name, trace_id=t_id,
-                         workflow_id=agent_node_id)
+        # Use a unique ID by default to avoid same-second collisions across concurrent fires.
+        t_id = trace_id or f"{self.name}-{uuid.uuid4().hex[:12]}"
+
+        self.logger.debug(
+            "execute_dynamic_agent started",
+            name=self.name,
+            trace_id=t_id,
+            agent_node_id=agent_node_id,
+        )
 
         # Retrieve the workflow config for this specific agent_node_id
         workflow_config = self._workflows.get(agent_node_id)
         if not workflow_config:
-            self.logger.warning("dynamic_agent_execution_failed_no_workflow_config", agent_node_id=agent_node_id, trace_id=t_id)
+            err_msg = f"Trigger '{self.name}' has no registered workflow_config for node '{agent_node_id}'."
+            self.logger.error(
+                "dynamic_agent_execution_failed_no_workflow_config",
+                name=self.name,
+                agent_node_id=agent_node_id,
+                trace_id=t_id,
+            )
+            now = time.time()
+            await trace_store.save_trace(t_id, {
+                "trace_id": t_id,
+                "workflow_id": None,
+                "status": "failure",
+                "error_code": 500,
+                "error_message": err_msg,
+                "final_response": {"error": err_msg, "error_code": 500, "violations": []},
+                "source": self.name,
+                "start_time": now,
+                "start_time_iso": to_iso_utc(now),
+                "end_time": now,
+                "end_time_iso": to_iso_utc(now),
+                "timestamp": now,
+                "latency_ms": 0.0,
+                "violations": [],
+                "agents_executed": [],
+                "routing_decisions": [],
+            })
             return None
+
+        workflow_customer_id = workflow_config.get("customer_id")
+        workflow_user_id = workflow_config.get("user_id")
+        exec_context = dict(context or {})
+        meta = dict(exec_context.get("metadata") or {})
+        meta.setdefault("source", self.name)
+        meta.setdefault("trigger_type", "trigger")
+        meta.setdefault("agent_node_id", agent_node_id)
+        exec_context["metadata"] = meta
+
+        # Populate tenant-scoped trigger identity when caller did not supply user_data.
+        if not exec_context.get("user_data"):
+            exec_context["user_data"] = {
+                "user_id": str(workflow_user_id) if workflow_user_id is not None else f"trigger:{self.name}",
+                "customer_id": workflow_customer_id,
+                "role": "system_admin" if workflow_customer_id is None else "admin",
+                "status": True,
+                "is_trigger": True,
+                "trigger_name": self.name,
+            }
 
         # Trigger the workflow execution via the central executor logic
         try:
-            self.logger.debug("WorkflowExecutor started", name=self.name, trace_id=t_id, workflow_id=workflow_config.get("id"))
+            self.logger.debug(
+                "WorkflowExecutor started",
+                name=self.name,
+                trace_id=t_id,
+                workflow_id=workflow_config.get("id"),
+            )
 
             executor = WorkflowExecutor(workflow_config)
 
             # Serialize trigger payload directly as JSON (no "data" envelope wrapper)
             content = payload if isinstance(payload, str) else json.dumps(payload, default=str)
-            self.logger.debug("WorkflowExecutor ended",
-                          name=self.name,trace_id=t_id,
-                          workflow_id=workflow_config.get("id"))
+            result = await executor.execute_async(content, t_id, context=exec_context)
 
-            return await executor.execute_async(content, t_id)
+            self.logger.debug(
+                "WorkflowExecutor ended",
+                name=self.name,
+                trace_id=t_id,
+                workflow_id=workflow_config.get("id"),
+                status=result.get("status") if isinstance(result, dict) else None,
+            )
+            return result
         except Exception as e:
-            self.logger.error("dynamic_agent_execution_crashed",name=self.name, error=str(e), trace_id=t_id)
+            self.logger.error(
+                "dynamic_agent_execution_crashed",
+                name=self.name,
+                agent_node_id=agent_node_id,
+                workflow_id=workflow_config.get("id"),
+                error=str(e),
+                error_type=type(e).__name__,
+                trace_id=t_id,
+                exc_info=True,
+            )
+            # Only write a fallback trace if WorkflowExecutor didn't already persist one.
+            try:
+                existing = await trace_store.get_trace(t_id)
+                if not existing:
+                    now = time.time()
+                    await trace_store.save_trace(t_id, {
+                        "trace_id": t_id,
+                        "workflow_id": workflow_config.get("id"),
+                        "workflow_name": workflow_config.get("name"),
+                        "customer_id": workflow_customer_id,
+                        "user_id": workflow_user_id,
+                        "status": "failure",
+                        "error_code": 500,
+                        "error_message": str(e),
+                        "final_response": {"error": str(e), "error_code": 500, "violations": []},
+                        "source": meta.get("source", self.name),
+                        "start_time": now,
+                        "start_time_iso": to_iso_utc(now),
+                        "end_time": now,
+                        "end_time_iso": to_iso_utc(now),
+                        "timestamp": now,
+                        "latency_ms": 0.0,
+                        "violations": [],
+                        "agents_executed": [],
+                        "routing_decisions": [],
+                    })
+            except Exception as trace_exc:
+                self.logger.error("dynamic_agent_fallback_trace_save_failed", trace_id=t_id, error=str(trace_exc))
             return None

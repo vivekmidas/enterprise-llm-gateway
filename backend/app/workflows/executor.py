@@ -159,21 +159,36 @@ class WorkflowExecutor:
                 log.error("workflow_execution_halted_unrunnable", agent_id=self.agent_id)
                 error_msg = "Workflow execution halted: Workflow is marked as not runnable due to node loading errors."
                 final_resp = "Workflow is not runnable due to missing or failed nodes."
+                err_code = 400
             elif is_user_invalid:
                 log.error("workflow_execution_halted_invalid_user", agent_id=self.agent_id, user_data=None, customer_id=self.customer_id, status=None)
                 error_msg = "Workflow execution halted: User is invalid or not in context."
                 final_resp = "User is invalid or not in context."
+                err_code = 401
             elif is_user_inactive:
                 log.error("workflow_execution_halted_user_inactive", agent_id=self.agent_id)
                 error_msg = "Workflow execution halted: User status is False."
                 final_resp = "User status is False."
+                err_code = 403
             else:
                 log.error("workflow_execution_halted_customer_id_mismatch", agent_id=self.agent_id, user_customer_id=user_customer_id, workflow_customer_id=self.customer_id)
                 error_msg = f"Workflow execution halted: caller customer_id '{user_customer_id}' does not match workflow customer_id '{self.customer_id}'."
                 final_resp = "customer_id does not match workflow tenant."
+                err_code = 403
 
-            result_dict["error_message"] = error_msg
-            result_dict["final_response"] = final_resp
+            from app.core.telemetry import sanitize_payload
+            wf_source = (context.get("metadata") or {}).get("source") if isinstance(context.get("metadata"), dict) else None
+            result_dict.update({
+                "error_code": err_code,
+                "error_message": error_msg,
+                "final_response": {"error": final_resp, "error_code": err_code, "violations": []},
+                "input": sanitize_payload(input_content),
+                "context": sanitize_payload(context or {}),
+                "source": wf_source or "workflow",
+                "routing_decisions": [],
+                **build_timing_metadata(start_time),
+            })
+            result_dict["timestamp"] = result_dict["end_time"]
             await trace_store.save_trace(trace_id, result_dict)
             raise ValueError(error_msg)
 
@@ -288,6 +303,7 @@ class WorkflowExecutor:
             "trace_id": trace_id,
             "workflow_id": self.agent_id,
             "workflow_name": wf_name,
+            "source": wf_source or "workflow",
             "status": "running",
             "input": sanitize_payload(input_content),
             "output": "",
@@ -318,13 +334,33 @@ class WorkflowExecutor:
             source=wf_source or "workflow",
             input_payload=input_content,
         ) as wf_span:
+            from app.workflows.service import get_routing_decisions
+
+            def _attach_routing_decisions(target: Dict[str, Any]) -> List[Dict[str, Any]]:
+                decisions = get_routing_decisions(trace_id)
+                target["routing_decisions"] = decisions
+                if decisions:
+                    by_source: Dict[str, List[Dict[str, Any]]] = {}
+                    for d in decisions:
+                        src = d.get("source_node_id")
+                        if src:
+                            by_source.setdefault(str(src), []).append(d)
+                    for rec in (target.get("agents_executed") or []):
+                        if isinstance(rec, dict) and str(rec.get("node_id")) in by_source:
+                            rec_meta = dict(rec.get("metadata") or {})
+                            rec_meta["routing"] = by_source[str(rec["node_id"])]
+                            rec["metadata"] = rec_meta
+                return decisions
+
             # NOW RUN THE COMPILED GRAPH
+            captured_decisions: List[Dict[str, Any]] = []
             try:
                 logger.debug("invoking_complied_graph", compiled_graph=self.compiled_graph, trace_id=trace_id, agent_id=self.agent_id  )
                 result = await self.compiled_graph.ainvoke(state)
             except asyncio.CancelledError as ce:
                 log.warn("graph_execution_cancelled", error=str(ce),trace_id=trace_id, agent_id=self.agent_id)
                 result_dict = state.model_dump()
+                _attach_routing_decisions(result_dict)
                 result_dict.update({
                     "status": "stopped",
                     "error_code": 499,
@@ -337,6 +373,7 @@ class WorkflowExecutor:
                     "trace_id": trace_id,
                     "workflow_id": self.agent_id,
                     "workflow_name": wf_name,
+                    "source": wf_source or "workflow",
                     "customer_id": self.customer_id,
                     "user_id": self.user_id,
                     # DESIGN CHANGE: start/end (epoch + ISO-8601) + latency_ms
@@ -350,6 +387,7 @@ class WorkflowExecutor:
             except Exception as e:
                 log.error("graph_execution_failed", error=str(e),trace_id=trace_id, agent_id=self.agent_id)
                 result_dict = state.model_dump()
+                _attach_routing_decisions(result_dict)
                 result_dict.update({
                     "status": "failure",
                     "error_code": 500,
@@ -362,6 +400,7 @@ class WorkflowExecutor:
                     "trace_id": trace_id,
                     "workflow_id": self.agent_id,
                     "workflow_name": wf_name,
+                    "source": wf_source or "workflow",
                     "customer_id": self.customer_id,
                     "user_id": self.user_id,
                     # DESIGN CHANGE: start/end (epoch + ISO-8601) + latency_ms
@@ -373,6 +412,7 @@ class WorkflowExecutor:
                 await trace_store.save_trace(trace_id, result_dict)
                 raise e
             finally:
+                captured_decisions = get_routing_decisions(trace_id)
                 WorkflowExecutor.active_tasks.pop(trace_id, None)
                 try:
                     from app.workflows.service import clear_execution_cache
@@ -386,6 +426,20 @@ class WorkflowExecutor:
                 result_dict = result.copy()
             else:
                 result_dict = {}
+
+            result_dict["routing_decisions"] = captured_decisions
+            if captured_decisions:
+                by_source: Dict[str, List[Dict[str, Any]]] = {}
+                for d in captured_decisions:
+                    src = d.get("source_node_id")
+                    if src:
+                        by_source.setdefault(str(src), []).append(d)
+                for rec in (result_dict.get("agents_executed") or []):
+                    if isinstance(rec, dict) and str(rec.get("node_id")) in by_source:
+                        rec_meta = dict(rec.get("metadata") or {})
+                        rec_meta["routing"] = by_source[str(rec["node_id"])]
+                        rec["metadata"] = rec_meta
+            result_dict["source"] = wf_source or "workflow"
 
             executed_records = result_dict.get("agents_executed") or []
             result_dict["final_node_id"] = (
