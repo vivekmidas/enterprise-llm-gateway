@@ -1275,6 +1275,39 @@ def _refresh_workflows_table(sync_conn):
         sync_conn.exec_driver_sql("ALTER TABLE workflows ADD COLUMN created_at VARCHAR(100)")
 
 
+def _refresh_pending_actions_table(sync_conn):
+    """STORY-HITL-WF-001: Additive workflow approval, hold, escalation & resume snapshot columns."""
+    inspector = inspect(sync_conn)
+    if not inspector.has_table("pending_actions"):
+        return
+
+    columns = {column["name"] for column in inspector.get_columns("pending_actions")}
+    if "node_label" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE pending_actions ADD COLUMN node_label VARCHAR(255)")
+    if "assigned_approver_user_id" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE pending_actions ADD COLUMN assigned_approver_user_id VARCHAR(36)")
+    if "escalation_role" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE pending_actions ADD COLUMN escalation_role VARCHAR(64)")
+    if "pause_reason" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE pending_actions ADD COLUMN pause_reason VARCHAR(255)")
+    if "matched_rule_summary" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE pending_actions ADD COLUMN matched_rule_summary TEXT")
+    if "on_expire_action" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE pending_actions ADD COLUMN on_expire_action VARCHAR(32) NOT NULL DEFAULT 'EXPIRED'")
+    if "hold_timeout_seconds" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE pending_actions ADD COLUMN hold_timeout_seconds INTEGER")
+    if "hold_expires_at" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE pending_actions ADD COLUMN hold_expires_at VARCHAR(100)")
+    if "context_snapshot" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE pending_actions ADD COLUMN context_snapshot JSON")
+    if "workflow_history" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE pending_actions ADD COLUMN workflow_history JSON")
+    if "resume_snapshot" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE pending_actions ADD COLUMN resume_snapshot JSON")
+    if "audit_trail" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE pending_actions ADD COLUMN audit_trail JSON")
+
+
 def _refresh_knowledge_documents_table(sync_conn):
     inspector = inspect(sync_conn)
     if not inspector.has_table("knowledge_documents"):
@@ -1570,6 +1603,7 @@ async def run_schema_migrations(target_engine: Optional[AsyncEngine] = None) -> 
         await conn.run_sync(_refresh_categories_table)
         await conn.run_sync(_refresh_nodes_table)
         await conn.run_sync(_refresh_workflows_table)
+        await conn.run_sync(_refresh_pending_actions_table)
         await conn.run_sync(_refresh_knowledge_documents_table)
         await conn.run_sync(_refresh_knowledge_bases_table)
         await conn.run_sync(_refresh_knowledge_collections_table)

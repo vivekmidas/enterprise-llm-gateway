@@ -86,6 +86,12 @@ async def require_studio_access(
         return current_user
 
     method = (request.method or "GET").upper()
+    # STORY-HITL-WF-001: Allow any authenticated tenant user to hit /api/studio/approvals;
+    # the service layer strictly enforces least-privilege visibility & decision authority
+    # (assigned user / assigned role / tenant_admin / system_admin within customer_id).
+    if request.url.path.startswith("/api/studio/approvals"):
+        return current_user
+
     # STORY-AGENT-002 & EPIC-RESOURCE-001: Tools, Resources & Agents mutations accept `studio:hub:tools`
     is_tools_path = (
         request.url.path.startswith("/api/studio/tools/configured")
@@ -93,7 +99,6 @@ async def require_studio_access(
         or request.url.path.startswith("/api/studio/resources")
         or request.url.path.startswith("/api/studio/v2/tools")
         or request.url.path.startswith("/api/studio/agents")
-        or request.url.path.startswith("/api/studio/approvals")
     )
     is_invoke_path = request.url.path.endswith("/invoke") or request.url.path.endswith("/execute")
     required_any = (

@@ -448,6 +448,132 @@ class WorkflowExecutor:
                 else None
             )
 
+            # STORY-HITL-WF-001: Detect pause from ApprovalGateNode and persist PendingActionDB + resume snapshot.
+            paused_rec = None
+            for rec in reversed(executed_records):
+                if isinstance(rec, dict) and (rec.get("metadata") or {}).get("paused_hitl"):
+                    paused_rec = rec
+                    break
+
+            if paused_rec is not None:
+                p_meta = dict(paused_rec.get("metadata") or {})
+                paused_node_id = str(paused_rec.get("node_id") or "")
+                paused_node_label = paused_rec.get("label") or p_meta.get("title") or paused_node_id
+                now_dt = __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
+                sla_seconds = int(p_meta.get("sla_seconds") or 1800)
+                deadline_iso = (now_dt + __import__("datetime").timedelta(seconds=sla_seconds)).isoformat()
+
+                history_items = [
+                    {
+                        "node_id": r.get("node_id"),
+                        "label": r.get("label") or r.get("agent_name") or r.get("node_id"),
+                        "agent_name": r.get("agent_name"),
+                        "status": r.get("status", "completed"),
+                        "output": r.get("output"),
+                        "comment": (r.get("metadata") or {}).get("comment"),
+                        "decision": (r.get("metadata") or {}).get("decision"),
+                    }
+                    for r in executed_records
+                    if isinstance(r, dict) and r is not paused_rec
+                ]
+
+                resume_snapshot = {
+                    "workflow_id": str(self.agent_id or ""),
+                    "workflow_version": str((self.agent_config or {}).get("version", "1")),
+                    "paused_node_id": paused_node_id,
+                    "paused_node_label": paused_node_label,
+                    "trace_id": trace_id,
+                    "content": result_dict.get("content", input_content),
+                    "masked_content": result_dict.get("masked_content", input_content),
+                    "context": sanitize_payload(result_dict.get("context") or {}),
+                    "agents_executed": sanitize_payload(executed_records),
+                    "user_data": sanitize_payload(user_data or {}),
+                }
+
+                pending_action_id = None
+                try:
+                    from app.core.database import AsyncSessionLocal
+                    from app.models.db_models import PendingActionDB
+
+                    async with AsyncSessionLocal() as db:
+                        pa = PendingActionDB(
+                            customer_id=str(self.customer_id or (user_data or {}).get("customer_id") or ""),
+                            action_type="WORKFLOW_APPROVAL",
+                            status="PENDING",
+                            workflow_id=str(self.agent_id) if self.agent_id else None,
+                            workflow_name=wf_name,
+                            run_id=trace_id,
+                            agent_node_id=paused_node_id,
+                            node_label=paused_node_label,
+                            requested_by=str((user_data or {}).get("user_id") or self.user_id or "") or None,
+                            assigned_approver_role=str(p_meta.get("assigned_approver_role") or "tenant_admin"),
+                            assigned_approver_user_id=p_meta.get("assigned_approver_user_id") or None,
+                            escalation_role=str(p_meta.get("escalation_role") or "tenant_admin"),
+                            pause_reason=str(p_meta.get("pause_reason") or f"Awaiting Approval ({paused_node_label})"),
+                            matched_rule_summary=p_meta.get("matched_rule_summary"),
+                            on_expire_action=str(p_meta.get("on_expire_action") or "EXPIRED"),
+                            hold_timeout_seconds=p_meta.get("hold_timeout_seconds"),
+                            context_snapshot=p_meta.get("context_snapshot") or {},
+                            workflow_history=history_items,
+                            resume_snapshot=resume_snapshot,
+                            audit_trail=[
+                                {
+                                    "event": "PAUSED",
+                                    "status": "PENDING",
+                                    "actor": "workflow_engine",
+                                    "at": now_dt.isoformat(),
+                                    "detail": p_meta.get("matched_rule_summary") or p_meta.get("pause_reason"),
+                                }
+                            ],
+                            summary=str(p_meta.get("summary") or p_meta.get("title") or "Approval Required"),
+                            proposed_payload=dict(p_meta.get("proposed_payload") or {}),
+                            sla_seconds=sla_seconds,
+                            sla_deadline_at=deadline_iso,
+                            created_at=now_dt.isoformat(),
+                        )
+                        db.add(pa)
+                        await db.commit()
+                        await db.refresh(pa)
+                        pending_action_id = pa.id
+                except Exception as pa_exc:
+                    log.error("failed_to_persist_workflow_approval_pending_action", error=str(pa_exc))
+                    result_dict["status"] = "failure"
+                    result_dict["error_message"] = f"Failed to persist approval request: {pa_exc}"
+                    result_dict["error_code"] = 500
+                    await trace_store.save_trace(trace_id, result_dict)
+                    return result_dict
+
+                result_dict["status"] = "paused"
+                result_dict["pause_reason"] = str(p_meta.get("pause_reason") or f"Awaiting Approval ({paused_node_label})")
+                result_dict["paused_node_id"] = paused_node_id
+                result_dict["paused_node_label"] = paused_node_label
+                result_dict["assigned_approver_role"] = str(p_meta.get("assigned_approver_role") or "tenant_admin")
+                result_dict["assigned_approver_user_id"] = p_meta.get("assigned_approver_user_id")
+                result_dict["pending_action_id"] = pending_action_id
+                result_dict["sla_deadline_at"] = deadline_iso
+                result_dict["final_response"] = {
+                    "status": "paused",
+                    "pause_reason": result_dict["pause_reason"],
+                    "paused_node_id": paused_node_id,
+                    "paused_node_label": paused_node_label,
+                    "assigned_approver_role": result_dict["assigned_approver_role"],
+                    "assigned_approver_user_id": result_dict["assigned_approver_user_id"],
+                    "pending_action_id": pending_action_id,
+                    "sla_deadline_at": deadline_iso,
+                }
+                result_dict["trace_id"] = trace_id
+                result_dict["workflow_id"] = self.agent_id
+                result_dict["workflow_name"] = wf_name
+                result_dict["customer_id"] = self.customer_id
+                result_dict["user_id"] = self.user_id
+                result_dict.update(build_timing_metadata(start_time))
+                result_dict["timestamp"] = result_dict["end_time"]
+
+                wf_span.set_output(result_dict["final_response"])
+                wf_span.set_status("paused_hitl")
+                await trace_store.save_trace(trace_id, result_dict)
+                return result_dict
+
             if result_dict.get("violations"):
                 result_dict["status"] = "failure"
 
@@ -523,6 +649,264 @@ class WorkflowExecutor:
                 return loop.run_until_complete(self.execute_async(input_content, trace_id, context))
             else:
                 raise
+
+    @classmethod
+    def resolve_approval_resume_targets(
+        cls,
+        agent_config: Dict[str, Any],
+        paused_node_id: str,
+        outcome: str,
+    ) -> List[str]:
+        """
+        Resolve outgoing edge targets from `paused_node_id` matching the approval outcome
+        (approved, auto_approved, rejected, hold, escalated, expired).
+        Never falls back to an `approved` or `auto_approved` edge when outcome is negative.
+        """
+        edges = (
+            agent_config.get("edges_structure")
+            or agent_config.get("edges")
+            or []
+        )
+        normalized_outcome = str(outcome or "").strip().lower()
+        matched_targets: List[str] = []
+        default_targets: List[str] = []
+
+        for edge in edges:
+            src = str(edge.get("source") or edge.get("from_node") or "")
+            tgt = str(edge.get("target") or edge.get("to_node") or "")
+            if src != str(paused_node_id) or not tgt:
+                continue
+            cond = str(edge.get("condition") or edge.get("sourceHandle") or "").strip().lower()
+            handle = str(edge.get("sourceHandle") or "").strip().lower()
+            if cond == normalized_outcome or handle == normalized_outcome:
+                matched_targets.append(tgt)
+            elif cond in {"", "default", "success"} and normalized_outcome in {"approved", "auto_approved"}:
+                default_targets.append(tgt)
+
+        if matched_targets:
+            return list(dict.fromkeys(matched_targets))
+        return list(dict.fromkeys(default_targets))
+
+    @classmethod
+    async def resume_from_approval(
+        cls,
+        agent_config: Dict[str, Any],
+        resume_snapshot: Dict[str, Any],
+        decision_output: Dict[str, Any],
+        outcome: str,
+    ) -> Dict[str, Any]:
+        """
+        STORY-HITL-WF-001: Resume a paused workflow strictly from the outgoing edge(s)
+        matching `outcome` (approved | rejected | hold | escalated | expired).
+        If downstream nodes hit another `approval_gate`, execution pauses again cleanly.
+        """
+        from app.workflows.service import build_workflow_graph, compile_workflow_graph
+
+        paused_node_id = str(resume_snapshot.get("paused_node_id") or "")
+        trace_id = str(resume_snapshot.get("trace_id") or str(uuid.uuid4()))
+        targets = cls.resolve_approval_resume_targets(agent_config, paused_node_id, outcome)
+
+        # Build updated state & append completed approval_gate record
+        prior_records = list(resume_snapshot.get("agents_executed") or [])
+        updated_records = []
+        replaced = False
+        for rec in prior_records:
+            if (
+                isinstance(rec, dict)
+                and str(rec.get("node_id") or "") == paused_node_id
+                and (rec.get("metadata") or {}).get("paused_hitl")
+            ):
+                new_meta = dict(rec.get("metadata") or {})
+                new_meta.update({
+                    "paused_hitl": False,
+                    "approval_outcome": str(outcome).lower(),
+                    "condition_result": str(outcome).lower(),
+                    "decision": decision_output.get("decision"),
+                    "comment": decision_output.get("comment"),
+                    "approved_by": decision_output.get("approved_by"),
+                })
+                updated_records.append({
+                    **rec,
+                    "status": "completed",
+                    "output": decision_output,
+                    "metadata": new_meta,
+                })
+                replaced = True
+            else:
+                updated_records.append(rec)
+
+        if not replaced:
+            updated_records.append({
+                "node_id": paused_node_id,
+                "label": resume_snapshot.get("paused_node_label") or paused_node_id,
+                "agent_name": "approval_gate",
+                "status": "completed",
+                "output": decision_output,
+                "metadata": {
+                    "paused_hitl": False,
+                    "approval_outcome": str(outcome).lower(),
+                    "condition_result": str(outcome).lower(),
+                    "decision": decision_output.get("decision"),
+                    "comment": decision_output.get("comment"),
+                    "approved_by": decision_output.get("approved_by"),
+                },
+            })
+
+        # No outgoing edge wired for this outcome -> finalize trace cleanly with outcome status
+        if not targets:
+            final_status = "expired" if str(outcome).lower() == "expired" else "completed"
+            final_trace = {
+                "trace_id": trace_id,
+                "workflow_id": agent_config.get("id"),
+                "workflow_name": agent_config.get("name"),
+                "customer_id": agent_config.get("customer_id"),
+                "user_id": agent_config.get("user_id"),
+                "status": final_status,
+                "final_response": decision_output,
+                "agents_executed": updated_records,
+                "timestamp": time.time(),
+            }
+            await trace_store.save_trace(trace_id, final_trace)
+            return {"status": final_status, "trace_id": trace_id, "final_response": decision_output, "resumed_targets": []}
+
+        # Rehydrate context & execute downstream subgraph
+        ctx = dict(resume_snapshot.get("context") or {})
+        if resume_snapshot.get("user_data"):
+            ctx["user_data"] = resume_snapshot["user_data"]
+        ctx.setdefault("state", {})
+        decision_json = json.dumps(decision_output)
+
+        resume_state = AgentState(
+            trace_id=trace_id,
+            content=decision_json,
+            masked_content=decision_json,
+            context=ctx,
+            metadata={"approval_outcome": str(outcome).lower()},
+            violations=[],
+            llm_response="",
+            final_response=None,
+            agents_executed=updated_records,
+        )
+
+        graph = build_workflow_graph(agent_config, entry_targets=targets)
+        compiled = compile_workflow_graph(graph)
+        result = await compiled.ainvoke(resume_state)
+
+        if isinstance(result, AgentState):
+            res_dict = result.model_dump()
+        elif isinstance(result, dict):
+            res_dict = dict(result)
+        else:
+            res_dict = {}
+
+        exec_recs = res_dict.get("agents_executed") or updated_records
+        paused_again = any(
+            isinstance(r, dict) and (r.get("metadata") or {}).get("paused_hitl")
+            for r in reversed(exec_recs[-3:])
+        )
+
+        if paused_again:
+            # Delegate pause persistence to execute_async style via inline helper call
+            new_exec = cls(agent_config=agent_config, compiled_graph=None)
+            p_rec = next(r for r in reversed(exec_recs) if isinstance(r, dict) and (r.get("metadata") or {}).get("paused_hitl"))
+            p_meta = dict(p_rec.get("metadata") or {})
+            now_dt = __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
+            sla_s = int(p_meta.get("sla_seconds") or 1800)
+            deadline_iso = (now_dt + __import__("datetime").timedelta(seconds=sla_s)).isoformat()
+
+            from app.core.database import AsyncSessionLocal
+            from app.models.db_models import PendingActionDB
+
+            async with AsyncSessionLocal() as db:
+                pa2 = PendingActionDB(
+                    customer_id=str(agent_config.get("customer_id") or ""),
+                    action_type="WORKFLOW_APPROVAL",
+                    status="PENDING",
+                    workflow_id=str(agent_config.get("id") or "") or None,
+                    workflow_name=agent_config.get("name"),
+                    run_id=trace_id,
+                    agent_node_id=str(p_rec.get("node_id") or ""),
+                    node_label=p_rec.get("label") or p_meta.get("title") or str(p_rec.get("node_id") or ""),
+                    requested_by=str((ctx.get("user_data") or {}).get("user_id") or agent_config.get("user_id") or "") or None,
+                    assigned_approver_role=str(p_meta.get("assigned_approver_role") or "tenant_admin"),
+                    assigned_approver_user_id=p_meta.get("assigned_approver_user_id") or None,
+                    escalation_role=str(p_meta.get("escalation_role") or "tenant_admin"),
+                    pause_reason=str(p_meta.get("pause_reason") or "Awaiting Approval"),
+                    matched_rule_summary=p_meta.get("matched_rule_summary"),
+                    on_expire_action=str(p_meta.get("on_expire_action") or "EXPIRED"),
+                    hold_timeout_seconds=p_meta.get("hold_timeout_seconds"),
+                    context_snapshot=p_meta.get("context_snapshot") or {},
+                    workflow_history=[
+                        {
+                            "node_id": r.get("node_id"),
+                            "label": r.get("label") or r.get("agent_name") or r.get("node_id"),
+                            "agent_name": r.get("agent_name"),
+                            "status": r.get("status", "completed"),
+                            "output": r.get("output"),
+                            "comment": (r.get("metadata") or {}).get("comment"),
+                            "decision": (r.get("metadata") or {}).get("decision"),
+                        }
+                        for r in exec_recs
+                        if isinstance(r, dict) and r is not p_rec
+                    ],
+                    resume_snapshot={
+                        "workflow_id": str(agent_config.get("id") or ""),
+                        "workflow_version": str(agent_config.get("version", "1")),
+                        "paused_node_id": str(p_rec.get("node_id") or ""),
+                        "paused_node_label": p_rec.get("label") or p_meta.get("title"),
+                        "trace_id": trace_id,
+                        "content": res_dict.get("content", decision_json),
+                        "masked_content": res_dict.get("masked_content", decision_json),
+                        "context": ctx,
+                        "agents_executed": exec_recs,
+                        "user_data": ctx.get("user_data") or {},
+                    },
+                    audit_trail=[
+                        {
+                            "event": "PAUSED",
+                            "status": "PENDING",
+                            "actor": "workflow_engine",
+                            "at": now_dt.isoformat(),
+                            "detail": p_meta.get("matched_rule_summary") or p_meta.get("pause_reason"),
+                        }
+                    ],
+                    summary=str(p_meta.get("summary") or p_meta.get("title") or "Approval Required"),
+                    proposed_payload=dict(p_meta.get("proposed_payload") or {}),
+                    sla_seconds=sla_s,
+                    sla_deadline_at=deadline_iso,
+                    created_at=now_dt.isoformat(),
+                )
+                db.add(pa2)
+                await db.commit()
+                await db.refresh(pa2)
+
+            res_dict.update({
+                "status": "paused",
+                "trace_id": trace_id,
+                "workflow_id": new_exec.agent_id,
+                "workflow_name": agent_config.get("name"),
+                "pending_action_id": pa2.id,
+                "pause_reason": pa2.pause_reason,
+                "paused_node_id": pa2.agent_node_id,
+                "paused_node_label": pa2.node_label,
+                "assigned_approver_role": pa2.assigned_approver_role,
+                "assigned_approver_user_id": pa2.assigned_approver_user_id,
+                "sla_deadline_at": deadline_iso,
+                "timestamp": time.time(),
+            })
+            await trace_store.save_trace(trace_id, res_dict)
+            return res_dict
+
+        final_status = "failure" if res_dict.get("violations") else "completed"
+        res_dict.update({
+            "status": final_status,
+            "trace_id": trace_id,
+            "workflow_id": agent_config.get("id"),
+            "workflow_name": agent_config.get("name"),
+            "timestamp": time.time(),
+        })
+        await trace_store.save_trace(trace_id, res_dict)
+        return res_dict
 
 async def execute_dynamic_agent(
     agent_config: Dict[str, Any],

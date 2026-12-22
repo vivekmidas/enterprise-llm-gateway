@@ -1,0 +1,160 @@
+{
+    "name": "approval_gate",
+    "label": "Approval Gate",
+    "node_type": "NODE",
+    "description": "First-order Human-in-the-Loop (HITL) approval checkpoint with tiered first-match-wins rules, role/user routing, SLA expiry, hold, and escalation.",
+    "version": "1.0.1",
+    "category": "logic",
+    "group": "Governance",
+    "icon": "user-check",
+    "color": "#4f46e5",
+    "badge": "HITL",
+    "sub_label": "Approval",
+    "file_name": "approval_gate_node.py",
+    "class_name": "ApprovalGateNode",
+    "requires_tenant_config": false,
+    "user_properties": [
+        {
+            "key": "title",
+            "type": "string",
+            "label": "Approval Title",
+            "default": "Approval Required",
+            "required": true,
+            "description": "Short heading shown in the approver inbox and run timeline."
+        },
+        {
+            "key": "summary_template",
+            "type": "string",
+            "label": "Summary Template",
+            "default": "Review required for workflow request",
+            "required": false,
+            "description": "Supports {{field}} and {{nodes.<id>.output.<field>}} placeholders from upstream data."
+        },
+        {
+            "key": "approval_rules",
+            "type": "json",
+            "label": "Approval Rules (First Match Wins)",
+            "default": [],
+            "required": false,
+            "description": "Ordered list of rules evaluated top-to-bottom: {label, condition, action (require_approval|auto_approve), approver_type (role|user|expression), approver_role?, approver_user_id?, approver_expression?, sla_seconds?, escalation_role?}. Leave condition empty for fallback rule. Implicit auto-approval never happens."
+        },
+        {
+            "key": "default_approver_type",
+            "type": "choice",
+            "label": "Default Approver Type",
+            "options": ["role", "user", "expression"],
+            "default": "role",
+            "required": false,
+            "description": "Used when no rule matches (never auto-approves)."
+        },
+        {
+            "key": "default_approver_role",
+            "type": "string",
+            "label": "Default Approver Role",
+            "default": "tenant_admin",
+            "required": false,
+            "description": "Fallback role assigned when no rule matches or dynamic expression is empty."
+        },
+        {
+            "key": "default_approver_user_id",
+            "type": "string",
+            "label": "Default Approver User ID",
+            "default": "",
+            "required": false,
+            "description": "Optional specific user ID when default_approver_type is user."
+        },
+        {
+            "key": "default_sla_seconds",
+            "type": "number",
+            "label": "Default SLA (seconds)",
+            "default": 1800,
+            "required": false,
+            "description": "Approval deadline window in seconds (1 to 604800)."
+        },
+        {
+            "key": "on_expire_action",
+            "type": "choice",
+            "label": "On SLA / Hold Timeout",
+            "options": ["expired", "escalated"],
+            "default": "expired",
+            "required": false,
+            "description": "Fail-safe action when SLA or hold timer expires. Auto-approval is never permitted."
+        },
+        {
+            "key": "escalation_role",
+            "type": "string",
+            "label": "Escalation Role",
+            "default": "tenant_admin",
+            "required": false,
+            "description": "Role to escalate to when on_expire_action is escalated or approver clicks Escalate."
+        },
+        {
+            "key": "hold_timeout_seconds",
+            "type": "number",
+            "label": "Hold Timeout (seconds)",
+            "default": 0,
+            "required": false,
+            "description": "Optional max time an item can stay on HOLD before transitioning to on_expire_action (0 = no separate hold timeout)."
+        },
+        {
+            "key": "allow_hold",
+            "type": "boolean",
+            "label": "Allow Hold Action",
+            "default": true,
+            "required": false,
+            "description": "Lets the approver place the request on Hold with a required comment."
+        },
+        {
+            "key": "allow_escalate",
+            "type": "boolean",
+            "label": "Allow Escalate Action",
+            "default": true,
+            "required": false,
+            "description": "Lets the approver escalate the request to escalation_role with a required comment."
+        },
+        {
+            "key": "context_fields",
+            "type": "json",
+            "label": "Context Fields to Display",
+            "default": [],
+            "required": false,
+            "description": "Optional list of field names from incoming data to highlight for the approver."
+        }
+    ],
+    "system_properties": [],
+    "input_contract": {
+        "type": "object",
+        "additionalProperties": true
+    },
+    "output_contract": {
+        "type": "object",
+        "properties": {
+            "decision": {
+                "type": "string",
+                "enum": ["APPROVED", "AUTO_APPROVED", "REJECTED", "HOLD", "ESCALATED", "EXPIRED"]
+            },
+            "approved_by": {
+                "type": ["string", "null"]
+            },
+            "approved_by_name": {
+                "type": ["string", "null"]
+            },
+            "comment": {
+                "type": ["string", "null"]
+            },
+            "matched_rule": {
+                "type": ["string", "null"]
+            },
+            "pending_action_id": {
+                "type": ["string", "null"]
+            },
+            "decided_at": {
+                "type": ["string", "null"]
+            },
+            "modified_payload": {
+                "type": ["object", "null"]
+            }
+        },
+        "additionalProperties": true
+    }
+}

@@ -413,6 +413,19 @@ def create_conditional_router(mapping: Dict[str, Dict[str, Any]], source_node_id
                 },
             )
 
+        # STORY-HITL-WF-001: If this node paused execution for Human-in-the-Loop approval,
+        # halt downstream traversal cleanly until an approver acts or SLA/hold expires.
+        src_node_meta = _get_node_metadata(state, source_node_id)
+        if src_node_meta.get("paused_hitl"):
+            logger.info("node_paused_hitl_halting_edges", source_node_id=source_node_id, trace_id=trace_id)
+            _record(
+                "paused_hitl",
+                ["paused_hitl"],
+                [{"condition": "paused_hitl", "expression": None, "matched": True, "targets": []}],
+                ["__end__"],
+            )
+            return "__end__"
+
         # Check for failure
         has_failed = bool(state.violations)
 
@@ -475,20 +488,26 @@ def create_conditional_router(mapping: Dict[str, Dict[str, Any]], source_node_id
         success_targets: List[str] = []
         mode = "expression" if matched_expression_targets else "success"
 
-        # If a condition_result is explicitly defined by the source node (e.g. custom logic node).
+        # If a condition_result is explicitly defined by the source node (e.g. custom logic / approval_gate node).
         # Node-scoped metadata first, workflow-level metadata as fallback.
-        condition_result = _get_node_metadata(state, source_node_id).get("condition_result") or state.metadata.get("condition_result")
-        if condition_result and condition_result in mapping:
-            cond_targets = list(mapping[condition_result]["targets"])
-            success_targets.extend(cond_targets)
-            matched_conditions.append(str(condition_result))
-            mode = "condition_result"
-            evaluated.append({
-                "condition": str(condition_result),
-                "expression": None,
-                "matched": True,
-                "targets": cond_targets,
-            })
+        condition_result = src_node_meta.get("condition_result") or state.metadata.get("condition_result")
+        if condition_result:
+            # Case-insensitive match supports APPROVED/approved, AUTO_APPROVED/auto_approved, etc.
+            matched_key = next(
+                (k for k in mapping.keys() if str(k).strip().lower() == str(condition_result).strip().lower()),
+                None,
+            )
+            if matched_key is not None:
+                cond_targets = list(mapping[matched_key]["targets"])
+                success_targets.extend(cond_targets)
+                matched_conditions.append(str(matched_key))
+                mode = "condition_result"
+                evaluated.append({
+                    "condition": str(matched_key),
+                    "expression": None,
+                    "matched": True,
+                    "targets": cond_targets,
+                })
 
         # Unconditional edges (condition is empty or default) or explicit "success" edge
         if "success" in mapping:
@@ -646,10 +665,12 @@ def create_node_execution_wrapper(
                 effective_config = dict(node_config or {})
                 # EPIC-LLM-001: Protect locked system_properties from CustomerNodeDB overrides as well,
                 # allowing only user_properties and explicitly `tenant_editable` system keys (e.g. llm_profile_id).
-                from app.nodes.properties import get_tenant_editable_system_keys
+                from app.nodes.properties import get_tenant_editable_system_keys, property_entries_to_dict
                 raw_node_def = agent.get_node_definition() if hasattr(agent, "get_node_definition") else {}
                 tenant_editable_sys_keys = get_tenant_editable_system_keys(raw_node_def.get("system_properties"))
-                sys_only_keys = set((getattr(agent, "system_properties", None) or {}).keys()) - set((getattr(agent, "user_properties", None) or {}).keys())
+                sys_props_map = property_entries_to_dict(getattr(agent, "system_properties", None))
+                user_props_map = property_entries_to_dict(getattr(agent, "user_properties", None))
+                sys_only_keys = set(sys_props_map.keys()) - set(user_props_map.keys())
                 locked_sys_keys = sys_only_keys - tenant_editable_sys_keys
 
                 parent_base_name = getattr(agent, "parent_node_name", None) if getattr(agent, "is_configured_tool", False) else None
@@ -684,7 +705,6 @@ def create_node_execution_wrapper(
                         #     Prevents workflow instance overrides from mutating
                         #     system_properties keys not declared in user_properties.
                         # ======================================================
-                        sys_only_keys = set((getattr(agent, "system_properties", None) or {}).keys()) - set((getattr(agent, "user_properties", None) or {}).keys())
                         safe_wf_props = {
                             k: v for k, v in wf_props.items()
                             if k not in sys_only_keys and v != "••••••••"
@@ -905,7 +925,7 @@ def create_node_execution_wrapper(
     return agent_node
 
 
-def build_workflow_graph(agent_config: Dict[str, Any]) -> Any:
+def build_workflow_graph(agent_config: Dict[str, Any], entry_targets: Optional[List[str]] = None) -> Any:
     """
     Builds StateGraph from Workflow agent_config (uncompiled).
     Separates graph construction concern.
@@ -1031,7 +1051,17 @@ def build_workflow_graph(agent_config: Dict[str, Any]) -> Any:
             break
     
     if nodes_raw:
-        graph.add_edge(START, entry_node_id or nodes_raw[0]["id"])
+        if entry_targets:
+            # STORY-HITL-WF-001: Resume graph directly from approval_gate outcome target(s)
+            valid_node_ids = {n["id"] for n in nodes_raw}
+            resolved_targets = [t for t in entry_targets if t in valid_node_ids]
+            if resolved_targets:
+                for tgt in resolved_targets:
+                    graph.add_edge(START, tgt)
+            else:
+                graph.add_edge(START, entry_node_id or nodes_raw[0]["id"])
+        else:
+            graph.add_edge(START, entry_node_id or nodes_raw[0]["id"])
         for node in nodes_raw:
             if node["id"] not in source_edges:
                 graph.add_edge(node["id"], END)

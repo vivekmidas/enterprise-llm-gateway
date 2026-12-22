@@ -119,6 +119,38 @@ async def test_negative_security_and_validation_guards():
 
 
 @pytest.mark.asyncio
+async def test_validate_input_contract_coerces_values_to_strings():
+    tool = _make_notification_tool()
+    tool.input_contract = {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "channel", "field_type": "string", "required": False, "allowed_values": ["webhook", "email", "log"]},
+            {"field_name": "to", "field_type": "array", "required": False},
+            {"field_name": "subject", "field_type": "string", "required": False},
+            {"field_name": "body", "field_type": "string", "required": False},
+            {"field_name": "priority", "field_type": "string", "required": False, "allowed_values": ["low", "normal", "high", "critical"]},
+        ],
+        "additional_fields": True,
+    }
+
+    inp = _inp({"body": 500, "subject": None, "to": ["ops@gateway.com", 123], "meta": {"code": 500}}, {"channel": "log"})
+    contract_err = await tool.validate_input_contract(inp)
+    assert contract_err is None
+
+    coerced = json.loads(inp.data)
+    assert coerced["body"] == "500"
+    assert "subject" not in coerced
+    assert coerced["to"] == ["ops@gateway.com", "123"]
+    assert coerced["meta"] == '{"code": 500}'
+
+    out = await tool.execute(inp)
+    assert out.status == "success"
+    parsed = json.loads(out.data)
+    assert parsed["subject"] == "Gateway Notification"
+    assert parsed["recipients"] == ["ops@gateway.com", "123"]
+
+
+@pytest.mark.asyncio
 async def test_workflow_chaining_set_variable_to_notification_tool():
     notif = _make_notification_tool()
     set_var = SetVariableNode(name="set_variable", description="Assign vars", properties={})

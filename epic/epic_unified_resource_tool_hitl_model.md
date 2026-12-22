@@ -209,3 +209,36 @@ Per Anthropic/MCP specification, **Resources** (read-only context attached by Ho
    * **`/studio/resources` (`Resources`):** Dedicated CRUD for `STATIC_DOC` & `KNOWLEDGE_BASE` context resources (List default / Grid toggle, search, type filter).
    * **`/studio/mcp` (`MCP Server`):** Dedicated MCP exposure page separated from Base Nodes (`POST /api/mcp`), splitting **Exposed Tools (`tools/*`)** vs **Exposed Resources (`resources/*`)**.
    * **`/studio/agents/[id]` (`Agent Builder` — last):** Separate **Context Resources** and **Tools** sections, inline `+ Create New` / `+ Attach Existing`, and native slide-over drawers to edit Tools, Node Configs, and Resources in place.
+
+---
+
+## 7. Addendum — First-Order Workflow Approval Gate Node (`STORY-HITL-WF-001`, v1.2.0)
+
+Adds deterministic, first-order Human-in-the-Loop (HITL) governance directly to workflow DAGs, reusing the unified `pending_actions` table and `/studio/approvals` inbox without adding hidden state to conditional arrows.
+
+### 7.1 Execution Lifecycle States & Pause Metadata
+* Workflow runs expose a clear lifecycle state: `pending` | `running` | `paused` (with `pause_reason`, `paused_node_id`, `paused_node_label`, `assigned_to`, `pending_action_id`, and `sla_deadline_at`) | `completed` | `failure` | `cancelled` | `expired`.
+* Multiple sequential or branched `approval_gate` nodes are supported in a single workflow run.
+
+### 7.2 First-Order Built-In Node: `approval_gate`
+* **Location:** `backend/app/nodes/built_in/approval_gate/` (`node_type: "NODE"`, `category: "logic"`, `group: "Governance"`).
+* **Compact Canvas Variant (`CustomNode.tsx`):** Smaller card with `UserCheck` icon badge, node label, active authority/rule summary, status dot, multiple input handles (`target-left`, `target-top`), and outcome source handles (`approved`, `auto_approved`, `rejected`, `hold`, `escalated`, `expired`).
+* **Ordered Approval Rules (`first match wins`):**
+  * Each rule specifies `{ priority, label, condition, approver_type (role|user|expression), approver_role, approver_user_id, approver_expression, action (require_approval|auto_approve), sla_seconds, escalation_role }`.
+  * **Zero implicit auto-approval:** `auto_approved` triggers *only* when an explicit rule with `action == "auto_approve"` matches. Timeouts and Hold expirations **never** auto-approve — they transition strictly to `EXPIRED` (fail-safe stop / branch) or `ESCALATED` (if `escalation_role` configured).
+* **Hold & Escalation:**
+  * Approvers can take `APPROVED`, `REJECTED`, `HOLD`, or `ESCALATED` actions.
+  * Comments are optional on `APPROVED` and **required** (`400`) on `REJECTED`, `HOLD`, and `ESCALATED`.
+  * Optional `hold_timeout_seconds` transitions overdue `HOLD` items to `EXPIRED` or `ESCALATED` (never auto-approved).
+
+### 7.3 Unified Queue & Least-Privilege Routing (`pending_actions`)
+* Adds `WORKFLOW_APPROVAL` action type and statuses `HOLD`, `ESCALATED` alongside `PENDING`, `APPROVED`, `REJECTED`, `EXPIRED`.
+* Adds additive columns: `assigned_approver_user_id`, `escalation_role`, `pause_reason`, `matched_rule_summary`, `hold_expires_at`, `context_snapshot`, `workflow_history`, `resume_snapshot`, `audit_trail`.
+* **Authorization:** Non-admin tenant users may view and decide **only** items assigned to their user ID or role within their tenant (`customer_id`). `system_admin` and `tenant_admin` retain tenant-scoped visibility and override.
+* **Approver Inbox (`/studio/approvals`):** Shows **Waiting** (`PENDING` / `HOLD` / `ESCALATED`) and **History**, matched rule context, key workflow snapshot fields, prior-step history (including earlier gates' comments), and comment-enforced action controls.
+
+### 7.4 Design System Color Coding & Inline Connector Labels
+* Semantic outcome color tokens live in `frontend/app/globals.css`:
+  `--hitl-auto-approved`, `--hitl-approved`, `--hitl-rejected`, `--hitl-hold`, `--hitl-escalated`, `--hitl-expired`, `--hitl-pending`.
+* Outgoing connectors from condition and `approval_gate` nodes always display their condition/outcome text inline on the edge, tinted with the matching token color.
+* `RunVisualizerModal.tsx` highlights the taken path and displays pause reason, paused step, and assignee.
