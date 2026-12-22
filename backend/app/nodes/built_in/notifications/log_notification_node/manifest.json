@@ -1,0 +1,57 @@
+{
+    "name": "log_notification",
+    "label": "Log Notification",
+    "node_type": "TOOL",
+    "description": "Emit sandbox-safe structured notification log entries for testing and audit workflows.",
+    "version": "1.0.0",
+    "category": "notification_channels",
+    "group": "Tools",
+    "icon": "file-text",
+    "color": "#5E0CEC",
+    "badge": "Tool",
+    "sub_label": "Log",
+    "file_name": "log_notification_node.py",
+    "class_name": "LogNotificationNode",
+    "user_properties": [
+        {
+            "key": "subject",
+            "type": "string",
+            "label": "Default Subject / Title",
+            "default": "",
+            "required": false,
+            "description": "Default subject/title when not supplied in runtime input."
+        },
+        {
+            "key": "to",
+            "type": "string",
+            "label": "Default Recipients (comma-separated)",
+            "default": "",
+            "required": false,
+            "description": "Optional target identifiers recorded in the log entry."
+        }
+    ],
+    "system_properties": [],
+    "input_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "to", "field_type": "array", "required": false, "description": "Optional target identifier(s)."},
+            {"field_name": "subject", "field_type": "string", "required": false, "description": "Notification subject/title."},
+            {"field_name": "body", "field_type": "string", "required": false, "description": "Message body text."},
+            {"field_name": "priority", "field_type": "string", "required": false, "allowed_values": ["low", "normal", "high", "critical"]}
+        ],
+        "additional_fields": true
+    },
+    "output_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "sent", "field_type": "boolean", "required": true},
+            {"field_name": "mode", "field_type": "string", "required": true},
+            {"field_name": "channel", "field_type": "string", "required": true},
+            {"field_name": "recipients", "field_type": "array", "required": true},
+            {"field_name": "subject", "field_type": "string", "required": true},
+            {"field_name": "message_id", "field_type": "string", "required": true},
+            {"field_name": "sent_at", "field_type": "string", "required": true}
+        ],
+        "additional_fields": true
+    }
+}
