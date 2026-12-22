@@ -1,10 +1,10 @@
 {
     "name": "notification_tool",
-    "label": "Notification Tool",
+    "label": "Notification Tool (Deprecated)",
     "node_type": "TOOL",
-    "description": "Outbound notification tool supporting Email (SMTP), Slack/Teams/generic Webhook, and dry-run Log mode with recipient/host allowlists.",
+    "description": "DEPRECATED: Use email_notification, webhook_notification, or log_notification instead.",
     "version": "1.0.0",
-    "category": "communication",
+    "category": "notification_channels",
     "group": "Tools",
     "icon": "bell",
     "color": "#5E0CEC",
@@ -61,6 +61,20 @@
             "label": "Allowed Webhook Hosts (comma-separated)",
             "default": "",
             "description": "Optional allowlist of hostnames permitted for outbound webhooks (SSRF guard)."
+        },
+        {
+            "key": "webhook_api_key",
+            "type": "string",
+            "label": "Webhook API Key",
+            "default": "",
+            "description": "Optional API key sent in request header for authenticated webhooks (e.g. 2factor.in)."
+        },
+        {
+            "key": "webhook_api_key_header",
+            "type": "string",
+            "label": "Webhook API Key Header",
+            "default": "x-api-key",
+            "description": "HTTP header name carrying the webhook API key (default: 'x-api-key')."
         },
         {
             "key": "smtp_host",
