@@ -411,19 +411,32 @@ class PendingActionDB(Base):
 
     id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
     customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
-    # RUNTIME_EXECUTION | TOOL_PUBLISH
+    # RUNTIME_EXECUTION | TOOL_PUBLISH | WORKFLOW_APPROVAL
     action_type = Column(String(32), default="RUNTIME_EXECUTION", nullable=False, index=True)
-    # PENDING | APPROVED | REJECTED | EXPIRED
+    # PENDING | HOLD | ESCALATED | APPROVED | REJECTED | EXPIRED | AUTO_APPROVED
     status = Column(String(32), default="PENDING", nullable=False, index=True)
     workflow_id = Column(String(255), nullable=True, index=True)
     workflow_name = Column(String(255), nullable=True)
     run_id = Column(String(128), nullable=True, index=True)
     agent_node_id = Column(String(128), nullable=True)
+    node_label = Column(String(255), nullable=True)
     tool_id = Column(String(36), nullable=True, index=True)
     tool_slug = Column(String(128), nullable=True)
     tool_version_number = Column(Integer, nullable=True)
     requested_by = Column(String(36), nullable=True, index=True)
     assigned_approver_role = Column(String(64), default="tenant_admin", nullable=False)
+    # STORY-HITL-WF-001: Specific user assignment, escalation, hold, and pause/resume snapshots
+    assigned_approver_user_id = Column(String(36), nullable=True, index=True)
+    escalation_role = Column(String(64), nullable=True)
+    pause_reason = Column(String(255), nullable=True)
+    matched_rule_summary = Column(Text, nullable=True)
+    on_expire_action = Column(String(32), default="EXPIRED", nullable=False)
+    hold_timeout_seconds = Column(Integer, nullable=True)
+    hold_expires_at = Column(String(100), nullable=True, index=True)
+    context_snapshot = Column(JSON, nullable=True)
+    workflow_history = Column(JSON, nullable=True)
+    resume_snapshot = Column(JSON, nullable=True)
+    audit_trail = Column(JSON, nullable=True)
     summary = Column(Text, nullable=False)
     proposed_payload = Column(JSON, nullable=False, default=dict)
     sla_seconds = Column(Integer, default=1800, nullable=False)

@@ -65,6 +65,24 @@ class NotificationTool(BaseNode):
     async def init(self) -> None:
         await super().init()
 
+    async def validate_input_contract(self, inp: NodeInput) -> Optional[NodeOutput]:
+        """Coerce payload values to strings before contract validation.
+
+        Notification channels expect string payloads; downstream nodes may pass
+        ints, floats, booleans, dicts, or nulls (e.g. ``{"body": 500, "subject": null}``).
+        """
+        raw_data = inp.data
+        if isinstance(raw_data, str) and raw_data.strip():
+            try:
+                parsed = json.loads(raw_data)
+            except (json.JSONDecodeError, TypeError):
+                parsed = None
+            if isinstance(parsed, dict):
+                inp.data = json.dumps(self._coerce_payload_to_strings(parsed))
+        elif isinstance(raw_data, dict):
+            inp.data = json.dumps(self._coerce_payload_to_strings(raw_data))
+        return await super().validate_input_contract(inp)
+
     async def validate_input(self, inp: NodeInput) -> Optional[NodeOutput]:
         cfg = inp.config or {}
         channel = str(cfg.get("channel") or "log").strip().lower()
@@ -221,6 +239,26 @@ class NotificationTool(BaseNode):
             trace_id=inp.trace_id,
         )
         return self._ok(inp, message_id, sent_at, channel, recipients, subject, priority, sent=True, mode="log")
+
+    @staticmethod
+    def _coerce_payload_to_strings(payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Convert all non-null values to strings while keeping ``to`` as a list of strings.
+
+        Drops ``None`` values so defaults apply instead of serializing to ``"None"``.
+        """
+        normalized: Dict[str, Any] = {}
+        for key, value in payload.items():
+            if value is None:
+                continue
+            if key == "to" and isinstance(value, list):
+                normalized[key] = [str(v) for v in value if v is not None]
+            elif isinstance(value, str):
+                normalized[key] = value
+            elif isinstance(value, (dict, list)):
+                normalized[key] = json.dumps(value)
+            else:
+                normalized[key] = str(value)
+        return normalized
 
     @staticmethod
     def _parse_payload(raw_data: str) -> Dict[str, Any]:

@@ -112,6 +112,13 @@ test.describe('@feature:workflow-builder Workflow Builder Run Status & Clear Con
       await expect(llmCard.getByText('Done')).toBeVisible({ timeout: 10_000 });
       await expect(builder.runLogDialog).toBeVisible();
       await expect(builder.runLogDialog.getByText('2 steps')).toBeVisible();
+      // Run Log shows user-set labels instead of internal node names, and node icons instead of category text pills
+      await expect(builder.runLogDialog.getByText('Webhook Entry', { exact: true })).toBeVisible();
+      await expect(builder.runLogDialog.getByText('Draft Reply LLM', { exact: true })).toBeVisible();
+      await expect(builder.runLogDialog.getByText('webhook_trigger')).toBeHidden();
+      await expect(builder.runLogDialog.getByText('response_llm')).toBeHidden();
+      await expect(builder.runLogDialog.locator('[aria-label="Trigger"] svg')).toBeVisible();
+      await expect(builder.runLogDialog.locator('[aria-label="LLM"] svg')).toBeVisible();
       await expect(builder.runLogClearButton).toBeVisible();
       await expect(builder.clearRunToolbarButton).toBeVisible();
 

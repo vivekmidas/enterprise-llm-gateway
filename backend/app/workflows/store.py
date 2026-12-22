@@ -182,7 +182,10 @@ async def get_workflow_node_properties(workflow_id: str, agent_node_id: str) -> 
     async with AsyncSessionLocal() as session:
         workflow_node = await _get_workflow_node(session, workflow_id, agent_node_id)
         if not workflow_node:
-            raise HTTPException(status_code=404, detail="Workflow node not found")
+            raise HTTPException(
+                status_code=404,
+                detail=f"Workflow node '{agent_node_id}' not found in workflow '{workflow_id}'",
+            )
         
         # Load workflow metadata to get customer_id
         stmt = select(WorkflowDB).where(WorkflowDB.id == workflow_id)
@@ -267,7 +270,10 @@ async def get_nodes_properties(agent_name: str) -> dict:
     async with AsyncSessionLocal() as session:
         nodeProperties = await _get_nodes_properties(session,agent_name)
         if not nodeProperties:
-            raise HTTPException(status_code=404, detail="Workflow node not found")
+            raise HTTPException(
+                status_code=404,
+                detail=f"Workflow node '{agent_name}' not found",
+            )
         return await _load_workflow_node_properties(session,agent_name)
 
 def is_trigger_node(
@@ -321,7 +327,10 @@ async def update_workflow_node_properties(
                 res = await session.execute(stmt)
                 db_wf = res.scalar_one_or_none()
                 if not db_wf:
-                    raise HTTPException(status_code=404, detail="Workflow node not found")
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Workflow '{workflow_id}' not found when updating node '{agent_node_id}'",
+                    )
 
                 agent_name = properties.get("name") or properties.get("agent_name") or ""
                 if not agent_name and db_wf.definition:
@@ -824,13 +833,15 @@ async def save_workflow_to_store(
                     result = await session.execute(stmt)
                     db_workflow = result.scalar_one_or_none()
                     
-                    if not db_workflow:
+                    is_new_workflow = db_workflow is None
+                    if is_new_workflow:
+                        resolved_creator = user_id or definition.user_id
                         db_workflow = WorkflowDB(
                             id=definition.id,
                             customer_id=customer_id if customer_id is not None else definition.customer_id,
-                            user_id=user_id or definition.user_id
+                            user_id=resolved_creator,
+                            created_by=resolved_creator,
                         )
-                        session.add(db_workflow)
 
                     # Validate webhook path uniqueness
                     if definition.is_enabled:
@@ -909,15 +920,22 @@ async def save_workflow_to_store(
                     }
                     
                     # Priority: 1. Explicit user_id argument, 2. user_id from definition
-                    target_user_id =  sanitized_definition.user_id
+                    target_user_id = user_id or sanitized_definition.user_id
                     if target_user_id:
                         db_workflow.user_id = target_user_id
+                        if not getattr(db_workflow, "created_by", None):
+                            db_workflow.created_by = target_user_id
                         
                     target_customer_id = customer_id if customer_id is not None else definition.customer_id
                     if target_customer_id is not None:
                         db_workflow.customer_id = target_customer_id
                         
                     db_workflow.updated_at = datetime.utcnow().isoformat()
+
+                    # Add only after validation queries and required field assignment
+                    # to prevent premature autoflush with NULL columns (e.g. created_by).
+                    if is_new_workflow:
+                        session.add(db_workflow)
                     
                     # 2. Sync Node-to-Workflow associations
                     # Fetch existing saved properties before clearing

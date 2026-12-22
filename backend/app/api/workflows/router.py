@@ -936,7 +936,10 @@ async def get_node_properties(
         async with AsyncSessionLocal() as session:
             workflow_node = await _get_workflow_node(session, workflow_id, agent_node_id)
             if not workflow_node:
-                raise HTTPException(status_code=404, detail="Workflow node not found")
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Workflow node '{agent_node_id}' not found in workflow '{workflow_id}'",
+                )
             
             # Verify authorization
             workflow = await get_workflow(workflow_id)
@@ -1178,8 +1181,10 @@ async def get_node_properties(
                 "input_contract": input_contract,
                 "output_contract": output_contract
             }
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error("get_workflow_error", workflow_id=workflow_id, error=str(e))
+        logger.error("get_workflow_error", workflow_id=workflow_id, agent_node_id=agent_node_id, error=str(e))
         raise HTTPException(status_code=500, detail=str(e))
 
 
