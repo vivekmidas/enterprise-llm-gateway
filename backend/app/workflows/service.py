@@ -380,66 +380,156 @@ def create_conditional_router(mapping: Dict[str, Dict[str, Any]], source_node_id
 
     DESIGN CHANGE (node-scoped metadata refactor): source_node_id lets the router read
     the source node's metadata from its latest agents_executed record.
+    Also records every routing decision (evaluated conditions, matched branches,
+    and selected targets) per trace_id so run traces show which path executed.
     """
+    import time as _time
+    from app.utils.time_utils import to_iso_utc
+
     async def router(state: Any) -> Any:
-        logger.info("routing_evaluation_started", violations=state.violations, metadata=state.metadata, trace_id=state.trace_id)
-        
+        trace_id = getattr(state, "trace_id", None)
+        logger.info(
+            "routing_evaluation_started",
+            source_node_id=source_node_id,
+            violations=state.violations,
+            metadata=state.metadata,
+            trace_id=trace_id,
+        )
+
+        def _record(mode: str, matched: List[str], evaluated: List[Dict[str, Any]], selected: List[str]) -> None:
+            if not trace_id:
+                return
+            ts = _time.time()
+            record_routing_decision(
+                trace_id,
+                {
+                    "source_node_id": source_node_id,
+                    "mode": mode,
+                    "matched_conditions": matched,
+                    "evaluated": evaluated,
+                    "selected_targets": selected,
+                    "timestamp": ts,
+                    "timestamp_iso": to_iso_utc(ts),
+                },
+            )
+
         # Check for failure
         has_failed = bool(state.violations)
-        
+
         if has_failed:
-            logger.info("node_failed_routing_checking",  trace_id=state.trace_id,mapping_keys=list(mapping.keys()))
+            logger.info("node_failed_routing_checking", source_node_id=source_node_id, trace_id=trace_id, mapping_keys=list(mapping.keys()))
             targets = []
+            matched_cond: List[str] = []
             # Check failure / has_violations conditions
             if "failure" in mapping:
-                targets = mapping["failure"]["targets"]
+                targets = list(mapping["failure"]["targets"])
+                matched_cond = ["failure"]
             elif "has_violations" in mapping:
-                targets = mapping["has_violations"]["targets"]
-            
+                targets = list(mapping["has_violations"]["targets"])
+                matched_cond = ["has_violations"]
+
             if not targets:
-                logger.info("no_failure_path_defined_graceful_stop", trace_id=state.trace_id)
+                logger.info("no_failure_path_defined_graceful_stop", source_node_id=source_node_id, trace_id=trace_id)
+                _record("stop", [], [{"condition": "failure", "expression": None, "matched": False, "targets": []}], ["__end__"])
                 return "__end__"
-            
-            logger.info("following_failure_path", targets=targets, trace_id=state.trace_id)
+
+            logger.info("following_failure_path", source_node_id=source_node_id, targets=targets, trace_id=trace_id)
+            _record(
+                "failure",
+                matched_cond,
+                [{"condition": matched_cond[0], "expression": None, "matched": True, "targets": targets}],
+                targets,
+            )
             return targets[0] if len(targets) == 1 else targets
 
         # On Success:
         # 1. Evaluate custom expression conditions
         special_keys = {"success", "failure", "has_violations", "default"}
-        matched_expression_targets = []
+        matched_expression_targets: List[str] = []
+        matched_conditions: List[str] = []
+        evaluated: List[Dict[str, Any]] = []
+
         for cond_name, info in mapping.items():
             if cond_name not in special_keys:
                 expr_to_eval = info.get("expression") or cond_name
-                if evaluate_condition_expression(expr_to_eval, state, source_node_id):
-                    logger.info("expression_condition_matched", condition=cond_name, expression=expr_to_eval, targets=info["targets"], trace_id=state.trace_id)
+                is_match = evaluate_condition_expression(expr_to_eval, state, source_node_id)
+                evaluated.append({
+                    "condition": cond_name,
+                    "expression": expr_to_eval,
+                    "matched": bool(is_match),
+                    "targets": list(info["targets"]),
+                })
+                if is_match:
+                    logger.info(
+                        "expression_condition_matched",
+                        source_node_id=source_node_id,
+                        condition=cond_name,
+                        expression=expr_to_eval,
+                        targets=info["targets"],
+                        trace_id=trace_id,
+                    )
+                    matched_conditions.append(cond_name)
                     matched_expression_targets.extend(info["targets"])
 
         # 2. Check standard success conditions / unconditional edges
-        success_targets = []
-        
+        success_targets: List[str] = []
+        mode = "expression" if matched_expression_targets else "success"
+
         # If a condition_result is explicitly defined by the source node (e.g. custom logic node).
         # Node-scoped metadata first, workflow-level metadata as fallback.
         condition_result = _get_node_metadata(state, source_node_id).get("condition_result") or state.metadata.get("condition_result")
         if condition_result and condition_result in mapping:
-            success_targets.extend(mapping[condition_result]["targets"])
-        
+            cond_targets = list(mapping[condition_result]["targets"])
+            success_targets.extend(cond_targets)
+            matched_conditions.append(str(condition_result))
+            mode = "condition_result"
+            evaluated.append({
+                "condition": str(condition_result),
+                "expression": None,
+                "matched": True,
+                "targets": cond_targets,
+            })
+
         # Unconditional edges (condition is empty or default) or explicit "success" edge
         if "success" in mapping:
-            success_targets.extend(mapping["success"]["targets"])
-        
-        # Combine matched expression targets and normal success targets
-        all_success_targets = list(set(matched_expression_targets + success_targets))
-        
+            s_targets = list(mapping["success"]["targets"])
+            success_targets.extend(s_targets)
+            matched_conditions.append("success")
+            evaluated.append({
+                "condition": "success",
+                "expression": None,
+                "matched": True,
+                "targets": s_targets,
+            })
+
+        # Preserve deterministic target order while deduplicating.
+        all_success_targets = list(dict.fromkeys(matched_expression_targets + success_targets))
+
         if not all_success_targets:
-            logger.info("no_matching_success_path_stop", trace_id=state.trace_id)
+            logger.info("no_matching_success_path_stop", source_node_id=source_node_id, trace_id=trace_id)
+            _record("stop", matched_conditions, evaluated, ["__end__"])
             return "__end__"
-        
-        logger.info("following_success_paths", targets=all_success_targets, trace_id=state.trace_id)
+
+        logger.info("following_success_paths", source_node_id=source_node_id, targets=all_success_targets, trace_id=trace_id)
+        _record(mode, list(dict.fromkeys(matched_conditions)), evaluated, all_success_targets)
         return all_success_targets[0] if len(all_success_targets) == 1 else all_success_targets
     return router
 
 
 _db_cache: Dict[str, Dict[str, Any]] = {}
+# Per-trace ordered list of conditional routing decisions emitted during execution.
+_routing_decisions: Dict[str, List[Dict[str, Any]]] = {}
+
+
+def record_routing_decision(trace_id: str, decision: Dict[str, Any]) -> None:
+    """Append a routing decision for a running trace."""
+    _routing_decisions.setdefault(trace_id, []).append(decision)
+
+
+def get_routing_decisions(trace_id: str) -> List[Dict[str, Any]]:
+    """Return a copy of routing decisions recorded for a trace."""
+    return list(_routing_decisions.get(trace_id, []))
+
 
 async def populate_execution_cache(trace_id: str, customer_id: Optional[str], workflow_id: Optional[str]):
     """Pre-fetch and cache all required db models for the execution to avoid queries inside node wrapper."""
@@ -473,6 +563,7 @@ async def get_or_populate_cache(trace_id: str, customer_id: Optional[str], workf
 
 def clear_execution_cache(trace_id: str):
     _db_cache.pop(trace_id, None)
+    _routing_decisions.pop(trace_id, None)
 
 
 def create_node_execution_wrapper(

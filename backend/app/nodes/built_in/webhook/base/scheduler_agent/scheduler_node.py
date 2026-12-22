@@ -303,7 +303,18 @@ class SchedulerAgent(TriggerNode):
         overlap_policy = str(config.get("overlap_policy") or "skip").strip().lower()
 
         while True:
-            next_run = compute_next_run_at(config)
+            try:
+                next_run = compute_next_run_at(config)
+            except Exception as exc:
+                self.logger.error(
+                    "scheduler_compute_next_run_failed",
+                    agent_node_id=agent_node_id,
+                    mode=mode,
+                    error=str(exc),
+                    exc_info=True,
+                )
+                return
+
             if next_run is None:
                 self.logger.info("scheduler_no_future_run", agent_node_id=agent_node_id, mode=mode)
                 return
@@ -318,17 +329,53 @@ class SchedulerAgent(TriggerNode):
                 continue
 
             self._in_flight.add(agent_node_id)
+            envelope: Optional[Dict[str, Any]] = None
             try:
                 envelope = build_trigger_envelope(config, schedule_id=agent_node_id, fired_at=next_run)
                 self.logger.info(
                     "scheduler_firing",
                     agent_node_id=agent_node_id,
                     run_id=envelope["run_id"],
+                    trace_id=envelope["run_id"],
                     target_type=envelope["target_type"],
+                    schedule_mode=mode,
                 )
-                await self.execute_dynamic_agent(agent_node_id=agent_node_id, payload=envelope["payload"])
+                trigger_context = {
+                    "metadata": {
+                        "source": self.name or "scheduler_agent",
+                        "trigger_type": "schedule",
+                        "schedule_id": agent_node_id,
+                        "schedule_mode": mode,
+                        "run_id": envelope["run_id"],
+                        "fired_at": envelope["fired_at"],
+                        "timezone": envelope["timezone"],
+                    }
+                }
+                result = await self.execute_dynamic_agent(
+                    agent_node_id=agent_node_id,
+                    payload=envelope["payload"],
+                    trace_id=envelope["run_id"],
+                    context=trigger_context,
+                )
+                if isinstance(result, dict) and result.get("status") == "failure":
+                    self.logger.error(
+                        "scheduler_execution_returned_failure",
+                        agent_node_id=agent_node_id,
+                        trace_id=envelope["run_id"],
+                        error_code=result.get("error_code"),
+                        error_message=result.get("error_message"),
+                    )
+            except asyncio.CancelledError:
+                self.logger.info("scheduler_loop_cancelled", agent_node_id=agent_node_id)
+                raise
             except Exception as exc:
-                self.logger.error("scheduler_execution_failed", agent_node_id=agent_node_id, error=str(exc))
+                self.logger.error(
+                    "scheduler_execution_failed",
+                    agent_node_id=agent_node_id,
+                    trace_id=envelope["run_id"] if envelope else None,
+                    error=str(exc),
+                    exc_info=True,
+                )
             finally:
                 self._in_flight.discard(agent_node_id)
 
