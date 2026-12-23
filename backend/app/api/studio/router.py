@@ -6,10 +6,11 @@ Protected by default-deny `dynamic_api_guard` + `get_current_user`.
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
+from fastapi.responses import HTMLResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth.dependencies import dynamic_api_guard, get_current_user
-from app.api.studio import agents_service, approvals_service, context_resources_service, mcp_discovery_service, mcp_servers_service, resources_service, service, tools_service
+from app.api.studio import agents_service, approvals_service, context_resources_service, mcp_discovery_service, mcp_oauth_service, mcp_servers_service, resources_service, service, tools_service
 from app.api.studio.mcp_server_schemas import (
     AvailableMcpToolsResponse,
     BulkAssignMcpTenantsRequest,
@@ -128,6 +129,7 @@ async def require_studio_access(
         or request.url.path.startswith("/api/studio/v2/tools")
         or request.url.path.startswith("/api/studio/agents")
         or request.url.path.startswith("/api/studio/mcp-servers")
+        or request.url.path.startswith("/api/studio/mcp-oauth-apps")
     )
     is_invoke_path = request.url.path.endswith("/invoke") or request.url.path.endswith("/execute")
     required_any = (
@@ -157,6 +159,27 @@ router = APIRouter(
     tags=["Studio Control Panel"],
     dependencies=[Depends(require_studio_access)],
 )
+
+# Public callback router for external OAuth provider redirects (authenticated via one-time CSRF state nonce).
+public_mcp_oauth_router = APIRouter(prefix="/api/studio", tags=["Studio MCP OAuth"])
+
+
+@public_mcp_oauth_router.get("/mcp-servers/oauth/callback", response_class=HTMLResponse)
+async def studio_mcp_oauth_callback(
+    code: Optional[str] = Query(default=None),
+    state: Optional[str] = Query(default=None),
+    error: Optional[str] = Query(default=None),
+    error_description: Optional[str] = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    html_body = await mcp_oauth_service.handle_oauth_callback(
+        db,
+        code=code,
+        state=state,
+        error=error,
+        error_description=error_description,
+    )
+    return HTMLResponse(content=html_body)
 
 
 @router.get("/overview", response_model=StudioOverviewResponse)
@@ -548,6 +571,75 @@ async def delete_studio_context_resource(
     return await context_resources_service.delete_context_resource(
         db, current_user, resource_id, requested_customer_id=customer_id
     )
+
+
+# ==============================================================================
+# EXTERNAL MCP OAUTH 2.0 APPS & CONNECTIONS (EPIC-MCP-001 / STORY-MCP-007 / #16)
+# ==============================================================================
+@router.get("/mcp-oauth-apps/presets", response_model=list[mcp_oauth_service.McpOAuthPresetSummary])
+async def list_studio_mcp_oauth_presets(
+    current_user: User = Depends(get_current_user),
+):
+    return mcp_oauth_service.list_oauth_presets()
+
+
+@router.get("/mcp-oauth-apps", response_model=mcp_oauth_service.McpOAuthAppListResponse)
+async def list_studio_mcp_oauth_apps(
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_oauth_service.list_oauth_apps(db, current_user, requested_customer_id=customer_id)
+
+
+@router.post("/mcp-oauth-apps", response_model=mcp_oauth_service.McpOAuthAppSummary, status_code=status.HTTP_201_CREATED)
+async def create_studio_mcp_oauth_app(
+    body: mcp_oauth_service.McpOAuthAppCreateRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_oauth_service.create_oauth_app(db, current_user, body)
+
+
+@router.put("/mcp-oauth-apps/{app_id}", response_model=mcp_oauth_service.McpOAuthAppSummary)
+async def update_studio_mcp_oauth_app(
+    body: mcp_oauth_service.McpOAuthAppUpdateRequest,
+    app_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_oauth_service.update_oauth_app(db, current_user, app_id, body)
+
+
+@router.delete("/mcp-oauth-apps/{app_id}")
+async def delete_studio_mcp_oauth_app(
+    app_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_oauth_service.delete_oauth_app(db, current_user, app_id)
+
+
+@router.post("/mcp-servers/{server_id}/oauth/authorize", response_model=mcp_oauth_service.McpOAuthAuthorizeResponse)
+async def authorize_studio_mcp_server_oauth(
+    request: Request,
+    body: mcp_oauth_service.McpOAuthAuthorizeRequest,
+    server_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    base_url = str(request.base_url).rstrip("/")
+    return await mcp_oauth_service.start_oauth_authorize(db, current_user, server_id, body, request_base_url=base_url)
+
+
+@router.post("/mcp-servers/{server_id}/oauth/disconnect", response_model=mcp_oauth_service.McpOAuthConnectionStatusResponse)
+async def disconnect_studio_mcp_server_oauth(
+    body: mcp_oauth_service.McpOAuthDisconnectRequest,
+    server_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_oauth_service.disconnect_mcp_server_oauth(db, current_user, server_id, body)
 
 
 # ==============================================================================

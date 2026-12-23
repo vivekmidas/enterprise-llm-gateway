@@ -171,6 +171,39 @@ def _resolve_effective_auth(
     return auth_type, rec.auth_header_name, secret, False
 
 
+async def _resolve_effective_auth_async(
+    db: AsyncSession,
+    rec: McpServerDB,
+    ov: Optional[McpServerTenantOverrideDB],
+    tenant_id: Optional[str],
+) -> Tuple[str, Optional[str], Optional[str], bool]:
+    """
+    Async wrapper over `_resolve_effective_auth` that also resolves `oauth2`
+    bearer tokens (with proactive refresh and fail-closed `needs_reauth`).
+    Returns (client_auth_type, auth_header_name, plaintext_secret, is_tenant_override_auth).
+    """
+    is_override = rec.scope == "generic" and ov is not None and ov.auth_mode == "override"
+    raw_auth_type = (ov.auth_type if is_override else rec.auth_type) or "none"
+    if raw_auth_type == "oauth2":
+        eff_tenant = str(tenant_id or rec.customer_id or "")
+        if not eff_tenant:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Tenant context is required for OAuth 2.0 MCP servers",
+            )
+        eff_app_id = ov.oauth_app_id if is_override else rec.oauth_app_id
+        from app.api.studio.mcp_oauth_service import resolve_oauth_bearer_token
+
+        token = await resolve_oauth_bearer_token(
+            db,
+            server=rec,
+            customer_id=eff_tenant,
+            oauth_app_id=eff_app_id,
+        )
+        return "bearer", None, token, is_override
+    return _resolve_effective_auth(rec, ov)
+
+
 def _enforce_tenant_generic_allowed(
     current_user: User,
     rec: McpServerDB,
@@ -220,7 +253,7 @@ async def test_mcp_server_connection(
     _enforce_tenant_generic_allowed(current_user, rec, tenant_id, ov)
     _enforce_rate_limit(f"test:{current_user.id}:{rec.id}")
 
-    auth_type, auth_header, secret, using_override = _resolve_effective_auth(rec, ov)
+    auth_type, auth_header, secret, using_override = await _resolve_effective_auth_async(db, rec, ov, tenant_id)
     client = SafeMcpHttpClient(
         endpoint_url=rec.endpoint_url,
         allowed_hosts=list(rec.allowed_hosts or []),
@@ -464,7 +497,7 @@ async def sync_mcp_server(
             detail="A sync is already in progress for this MCP server",
         )
 
-    auth_type, auth_header, secret, using_override = _resolve_effective_auth(rec, ov)
+    auth_type, auth_header, secret, using_override = await _resolve_effective_auth_async(db, rec, ov, tenant_id)
     # Q1: Generic server with tenant auth override verifies connectivity/health only (no catalog mutation)
     connectivity_only = (
         rec.scope == "generic"
@@ -1087,7 +1120,7 @@ async def test_mcp_server_tool(
                 detail="Audit reason is required when System Admin tests a tool on a disabled server",
             )
 
-    auth_type, auth_header, secret, _ = _resolve_effective_auth(rec, ov)
+    auth_type, auth_header, secret, _ = await _resolve_effective_auth_async(db, rec, ov, tenant_id)
     trace_id = str(uuid.uuid4())
     client = SafeMcpHttpClient(
         endpoint_url=rec.endpoint_url,
@@ -1579,7 +1612,7 @@ async def execute_bound_mcp_tool(
             detail=refusal_reason or "MCP tool is currently unavailable",
         )
 
-    auth_type, auth_header, secret, _ = _resolve_effective_auth(server, ov)
+    auth_type, auth_header, secret, _ = await _resolve_effective_auth_async(db, server, ov, tenant_id)
     final_inputs = dict(runtime_inputs or {})
     if locked_inputs:
         final_inputs.update(locked_inputs)
@@ -1601,9 +1634,42 @@ async def execute_bound_mcp_tool(
     try:
         res = await client.call_tool(tool.name, final_inputs)
     except McpClientError as exc:
-        clean_err = sanitize_mcp_text(str(exc), max_len=1000, secret=secret)
-        obs = sanitize_mcp_text(f"MCP tool error: {clean_err}", max_len=MCP_OBSERVATION_MAX_CHARS, secret=secret)
-        return "ERROR", {"error": clean_err, "error_code": exc.code, "trace_id": trace_id}, obs
+        # One-time forced OAuth refresh & retry if upstream returned 401 before local expires_at
+        is_override = server.scope == "generic" and ov is not None and ov.auth_mode == "override"
+        raw_auth_type = (ov.auth_type if is_override else server.auth_type) or "none"
+        if exc.status_code == 401 and raw_auth_type == "oauth2":
+            from app.api.studio.mcp_oauth_service import resolve_oauth_bearer_token
+
+            eff_app_id = ov.oauth_app_id if is_override else server.oauth_app_id
+            secret = await resolve_oauth_bearer_token(
+                db,
+                server=server,
+                customer_id=str(tenant_id),
+                oauth_app_id=eff_app_id,
+                force_refresh=True,
+            )
+            client = SafeMcpHttpClient(
+                endpoint_url=server.endpoint_url,
+                allowed_hosts=list(server.allowed_hosts or []),
+                auth_type="bearer",
+                auth_header_name=None,
+                secret=secret,
+                read_timeout_s=TOOL_CALL_TIMEOUT_S,
+                correlation_headers={
+                    "X-Correlation-Id": trace_id,
+                    "X-Gateway-Hop-Count": "1",
+                },
+            )
+            try:
+                res = await client.call_tool(tool.name, final_inputs)
+            except McpClientError as retry_exc:
+                clean_err = sanitize_mcp_text(str(retry_exc), max_len=1000, secret=secret)
+                obs = sanitize_mcp_text(f"MCP tool error: {clean_err}", max_len=MCP_OBSERVATION_MAX_CHARS, secret=secret)
+                return "ERROR", {"error": clean_err, "error_code": retry_exc.code, "trace_id": trace_id}, obs
+        else:
+            clean_err = sanitize_mcp_text(str(exc), max_len=1000, secret=secret)
+            obs = sanitize_mcp_text(f"MCP tool error: {clean_err}", max_len=MCP_OBSERVATION_MAX_CHARS, secret=secret)
+            return "ERROR", {"error": clean_err, "error_code": exc.code, "trace_id": trace_id}, obs
 
     clean_content = sanitize_mcp_value(res.content or [], secret=secret)
     clean_proto_err = (

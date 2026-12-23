@@ -287,3 +287,43 @@ Prevent silent quality collapse, recursive self-calling loops, and runaway MCP/A
 - [x] `StudioAgentBuilder.tsx` includes External MCP tab, `Unavailable` badge (`is_available`), and Edit-button guards in bound list + `AgentTracePanel`.
 - [x] `/studio/mcp` invalidates `mcp-tools-available` cache on mutations and links enabled tools to `/studio/agents`.
 - [x] Automated backend (`test_agent_mcp_tools.py`) and Playwright E2E (`agent-mcp-tools.spec.ts`) tests passing.
+
+---
+
+## 10. STORY-MCP-007 Detailed Spec (Issue #16)
+
+**Branch:** `feat/16-mcp-oauth2`
+**Status:** Spec Approved (In Progress)
+
+### Confirmed Product Decisions
+1. **Multiple Named OAuth App Configs per Tenant (Option A):** Each tenant can create and manage any number of named OAuth app configs (`client_id`, `client_secret`, `auth_url`, `token_url`, optional `revocation_url`, `scopes`, `use_pkce`) so the same tenant can use different `client_id` / `client_secret` pairs side by side (e.g., separate Google Cloud apps for Support Gmail vs. Legal Drive MCP) without clobbering existing connections.
+2. **Skip Platform-Level `client_id` / `client_secret` for Now:** System level provides optional provider URL templates/presets (`google`, `microsoft`, `github`, `custom`) for convenience only. No platform-managed shared `client_id` / `client_secret` is required or implemented in `#16` (deferred until SaaS 1-click Connect is needed).
+3. **Browser Login & Bearer Token Reuse:** Admin clicks **Connect / Authorize** to open the browser OAuth consent flow. On callback, the Gateway exchanges the authorization code (with PKCE `S256` by default) for the bearer/access token (and optional refresh token), encrypts and stores it per `(tenant, MCP server)`, and reuses it across Test, Sync, Test Tool Call, and Agent tool calls. When the token expires (and has no valid refresh token, or refresh fails), the connection fails closed with `needs_reauth` and prompts the admin to re-authorize in the browser.
+4. **Credential Change Safety:**
+   - **Rotating `client_secret` (same `client_id`):** Existing tokens stay active; refresh continues with the rotated secret.
+   - **Switching `client_id` or changing `oauth_app_id`:** Old tokens are purged immediately, connection/health transitions to `needs_reauth`, and calls fail closed until reconnected.
+5. **Agents Use Bound Tools via Server OAuth:** Agents continue binding `MCP_TOOL` via `AgentToolBindingDB` (`STORY-MCP-004`). No credentials are copied into agents; each outbound call resolves the owning `(tenant, MCP server)` OAuth bearer token live and fails closed on `needs_reauth` / `disconnected`.
+6. **Disconnect / Revoke:** Calls the provider's `revocation_url` (best-effort if configured) and immediately purges stored `access_token` / `refresh_token` while **keeping** the named OAuth app config intact so admins can reconnect in one click. Records a masked audit event (`oauth_disconnected`).
+
+### Access Matrix
+- `system_admin`: Create/edit/delete named OAuth apps for any tenant; select OAuth app, Connect, Disconnect on any tenant server (or generic server in tenant context with audit reason).
+- `tenant_admin`: Create/edit/delete named OAuth apps for own tenant; select OAuth app, Connect, Disconnect on own tenant servers and generic server tenant overrides.
+- `workflow_designer`: Read-only view of enabled servers/tools (`403` on OAuth app CRUD, Connect, Disconnect). Never sees `client_id`, `client_secret`, or tokens.
+- `tenant_user`: No access (`403`).
+
+### Security & Lifecycle Guardrails
+- **Encryption at Rest:** `client_id`, `client_secret`, `access_token`, and `refresh_token` are Fernet-encrypted at rest and never returned in plaintext or logged in audit diffs/traces.
+- **CSRF State & PKCE:** One-time opaque `state` nonce (TTL 10 min) stored in Redis with process-local fallback, bound to `server_id`, `customer_id`, `oauth_app_id`, `user_id`, `client_id_fingerprint`, and PKCE `code_verifier`.
+- **Single Centralized Callback URL:** `<gateway-origin>/api/studio/mcp-servers/oauth/callback` renders an XSS-safe popup closer using `window.opener.postMessage` (with `/studio/mcp` fallback link).
+- **SSRF & HTTPS Defense:** `auth_url`, `token_url`, and `revocation_url` require `https://` outside dev mode; backend token exchange, refresh, and revocation requests pass SSRF validation and reject `3xx` redirects.
+- **Proactive Refresh & Locking:** Tokens within 60s of expiry attempt refresh under a per-`(server_id, customer_id)` async lock. Missing/failed refresh purges stale tokens and sets `needs_reauth`.
+- **Secret Scrubbing:** All decrypted OAuth secrets/tokens are scrubbed (`[REDACTED]`) from error strings, responses, and trace observations.
+
+### Acceptance Criteria (Issue #16)
+- [ ] Tenant-scoped named OAuth app CRUD (`mcp_oauth_apps`) with encrypted `client_id`/`client_secret` and optional provider presets (`google`, `microsoft`, `github`, `custom`).
+- [ ] `mcp_servers` and `mcp_server_tenant_overrides` support `auth_type="oauth2"` and `oauth_app_id` selection (plus `mcpServers` JSON `oauth` import helper in UI).
+- [ ] Per-`(server_id, customer_id)` encrypted token store (`mcp_oauth_connections`) with `client_id_fingerprint` change invalidation.
+- [ ] OAuth authorize redirect + centralized callback handler with PKCE `S256` and one-time CSRF `state` validation (Redis + in-memory fallback).
+- [ ] Automatic token refresh before expiry; clear `needs_reauth` state and fail-closed enforcement when expired/revoked or missing refresh token.
+- [ ] Disconnect/revoke calls optional `revocation_url`, purges stored tokens immediately, preserves named OAuth app config, and records masked audit event.
+- [ ] Studio `/studio/mcp` UI supports managing named OAuth apps, selecting them on MCP servers, and Connect / Reconnect / Disconnect with status badges.

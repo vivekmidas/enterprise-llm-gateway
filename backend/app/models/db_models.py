@@ -1219,10 +1219,12 @@ class McpServerDB(Base):
     endpoint_url = Column(String(1024), nullable=False)
     # Lowercase exact hostnames permitted for outbound calls (defaults to endpoint host)
     allowed_hosts = Column(JSON, nullable=False, default=list)
-    # none | bearer | api_key_header
+    # none | bearer | api_key_header | oauth2
     auth_type = Column(String(32), nullable=False, default="none")
     auth_header_name = Column(String(128), nullable=True)
     auth_secret_encrypted = Column(Text, nullable=True)
+    # STORY-MCP-007: Optional named tenant OAuth app used when auth_type == "oauth2"
+    oauth_app_id = Column(String(36), ForeignKey("mcp_oauth_apps.id", ondelete="SET NULL"), nullable=True, index=True)
     # Global toggle for generic servers; local toggle for tenant servers (OFF by default)
     is_enabled = Column(Boolean, default=False, nullable=False, index=True)
     health_status = Column(String(32), default="untested", nullable=False)
@@ -1255,6 +1257,8 @@ class McpServerTenantOverrideDB(Base):
     auth_type = Column(String(32), nullable=True)
     auth_header_name = Column(String(128), nullable=True)
     auth_secret_encrypted = Column(Text, nullable=True)
+    # STORY-MCP-007: Per-tenant named OAuth app override for generic servers
+    oauth_app_id = Column(String(36), ForeignKey("mcp_oauth_apps.id", ondelete="SET NULL"), nullable=True, index=True)
     health_status = Column(String(32), default="untested", nullable=False)
     last_error = Column(Text, nullable=True)
     last_tested_at = Column(String(100), nullable=True)
@@ -1343,6 +1347,61 @@ class McpServerResourceDB(Base):
     description = Column(Text, nullable=True)
     is_stale = Column(Boolean, default=False, nullable=False, index=True)
     created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
+    updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
+
+
+# ===============================================================================
+# EXTERNAL MCP OAUTH 2.0 APPS & CONNECTIONS (EPIC-MCP-001 / STORY-MCP-007 / #16)
+# ===============================================================================
+class McpOAuthAppDB(Base):
+    """Tenant-scoped named OAuth 2.0 app configuration (supports multiple apps per tenant)."""
+    __tablename__ = "mcp_oauth_apps"
+    __table_args__ = (
+        UniqueConstraint("customer_id", "name", name="uq_mcp_oauth_app_customer_name"),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
+    customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String(255), nullable=False)
+    # google | microsoft | github | custom
+    provider_preset = Column(String(32), nullable=False, default="custom")
+    auth_url = Column(String(1024), nullable=False)
+    token_url = Column(String(1024), nullable=False)
+    revocation_url = Column(String(1024), nullable=True)
+    scopes = Column(Text, nullable=True)
+    use_pkce = Column(Boolean, default=True, nullable=False)
+    client_id_encrypted = Column(Text, nullable=False)
+    # SHA-256 hex digest of plaintext client_id to detect client_id swaps without exposing it
+    client_id_fingerprint = Column(String(64), nullable=False, index=True)
+    client_secret_encrypted = Column(Text, nullable=True)
+    created_by = Column(String(36), nullable=True, index=True)
+    created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
+    updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
+
+
+class McpOAuthConnectionDB(Base):
+    """Encrypted OAuth bearer/refresh tokens per (MCP server, tenant)."""
+    __tablename__ = "mcp_oauth_connections"
+    __table_args__ = (
+        UniqueConstraint("server_id", "customer_id", name="uq_mcp_oauth_conn_server_customer"),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
+    server_id = Column(String(36), ForeignKey("mcp_servers.id", ondelete="CASCADE"), nullable=False, index=True)
+    customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    oauth_app_id = Column(String(36), ForeignKey("mcp_oauth_apps.id", ondelete="SET NULL"), nullable=True, index=True)
+    client_id_fingerprint = Column(String(64), nullable=False)
+    # connected | needs_reauth | disconnected
+    status = Column(String(32), nullable=False, default="disconnected", index=True)
+    access_token_encrypted = Column(Text, nullable=True)
+    refresh_token_encrypted = Column(Text, nullable=True)
+    token_type = Column(String(32), nullable=True, default="Bearer")
+    scope = Column(Text, nullable=True)
+    expires_at = Column(String(100), nullable=True)
+    last_refreshed_at = Column(String(100), nullable=True)
+    last_error = Column(Text, nullable=True)
+    connected_by = Column(String(36), nullable=True)
+    connected_at = Column(String(100), nullable=True)
     updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
 
 
