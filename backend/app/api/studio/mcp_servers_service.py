@@ -1,0 +1,976 @@
+"""
+External MCP Server Registry service (EPIC-MCP-001 / STORY-MCP-002 / Issue #11).
+
+Simple, fail-closed CRUD + tenant opt-in + all-or-nothing credential override +
+encrypted secret storage + masked audit logging.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import ipaddress
+import re
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
+
+from cryptography.fernet import Fernet, InvalidToken
+from fastapi import HTTPException, status
+from sqlalchemy import delete, func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.studio.mcp_server_schemas import (
+    CreateMcpServerRequest,
+    DeleteMcpServerResponse,
+    McpAuditLogListResponse,
+    McpAuditLogSummary,
+    McpServerListResponse,
+    McpServerSummary,
+    TenantOverrideRequest,
+    ToggleMcpServerRequest,
+    UpdateMcpServerRequest,
+)
+from app.core.config import get_settings
+from app.core.types.users import User
+from app.models.db_models import (
+    CustomerDB,
+    McpServerAuditLogDB,
+    McpServerDB,
+    McpServerTenantOverrideDB,
+)
+
+SLUG_RE = re.compile(r"^[a-z][a-z0-9_-]{1,127}$")
+HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+RESERVED_HEADERS = {
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "cookie",
+    "authorization",
+    "proxy-authorization",
+    "origin",
+    "referer",
+}
+RESERVED_HEADER_PREFIXES = ("x-forwarded-", "x-tenant-", "x-customer-", "x-user-", "x-gateway-")
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _fernet() -> Fernet:
+    key = base64.urlsafe_b64encode(hashlib.sha256(get_settings().SECRET_KEY.encode("utf-8")).digest())
+    return Fernet(key)
+
+
+def encrypt_secret(plain: Optional[str]) -> Optional[str]:
+    if not plain or not plain.strip():
+        return None
+    return _fernet().encrypt(plain.strip().encode("utf-8")).decode("utf-8")
+
+
+def decrypt_secret(token: Optional[str]) -> Optional[str]:
+    if not token:
+        return None
+    try:
+        return _fernet().decrypt(token.encode("utf-8")).decode("utf-8")
+    except (InvalidToken, ValueError):
+        return None
+
+
+def _is_sys_admin(user: User) -> bool:
+    role = (getattr(user, "role_type", None) or "").lower()
+    return role == "system_admin" or bool(getattr(user, "is_system_admin", False))
+
+
+def _is_tenant_admin(user: User) -> bool:
+    return (getattr(user, "role_type", None) or "").lower() == "tenant_admin"
+
+
+def _is_designer(user: User) -> bool:
+    role = (getattr(user, "role_type", None) or "").lower()
+    return role in {"workflow_designer", "developer", "builder"} or (
+        not _is_sys_admin(user)
+        and not _is_tenant_admin(user)
+        and user.has_permission("studio:hub:view", "GET")
+    )
+
+
+def _actor_role(user: User) -> str:
+    return (getattr(user, "role_type", None) or "unknown").lower()
+
+
+def _require_admin(user: User) -> None:
+    if not (_is_sys_admin(user) or _is_tenant_admin(user)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access Denied: System Admin or Tenant Admin role required",
+        )
+
+
+def _require_viewer(user: User) -> None:
+    if not (_is_sys_admin(user) or _is_tenant_admin(user) or _is_designer(user)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access Denied: Studio view permission required",
+        )
+
+
+def _resolve_tenant_id(user: User, requested: Optional[str]) -> Optional[str]:
+    if _is_sys_admin(user):
+        if requested and requested != "all":
+            return str(requested)
+        return None
+    if user.customer_id is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Tenant context required")
+    if requested and requested != "all" and str(requested) != str(user.customer_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant access denied")
+    return str(user.customer_id)
+
+
+def _is_dev_mode() -> bool:
+    return get_settings().ENVIRONMENT.strip().lower() in ("development", "dev", "test")
+
+
+def _validate_endpoint_url(raw_url: str, auth_type: str) -> str:
+    url = raw_url.strip()
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+
+    if scheme not in {"http", "https"} or not host:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Endpoint URL must be a valid http(s) URL")
+
+    if scheme == "http" and auth_type != "none" and not _is_dev_mode():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="HTTPS is required when authentication is enabled",
+        )
+
+    # Self-loop guard: block registering Gateway's own /api/mcp endpoint
+    if (parsed.path or "").rstrip("/").endswith("/api/mcp"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot register the Gateway's own /api/mcp endpoint as an external server",
+        )
+
+    # Block localhost / private / link-local / metadata IPs (SSRF protection)
+    if host in {"localhost", "localhost.localdomain"}:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Loopback hosts are not permitted")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Private, loopback, or metadata IP addresses are not permitted",
+            )
+    except ValueError:
+        pass
+
+    return url
+
+
+def _normalize_allowed_hosts(raw_hosts: Optional[List[str]], endpoint_url: str) -> List[str]:
+    endpoint_host = (urlparse(endpoint_url).hostname or "").lower()
+    cleaned = sorted({h.strip().lower() for h in (raw_hosts or []) if h and h.strip()})
+    if not cleaned:
+        return [endpoint_host] if endpoint_host else []
+    if endpoint_host and endpoint_host not in cleaned:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Allowed Hosts must include the Endpoint URL host '{endpoint_host}'",
+        )
+    return cleaned
+
+
+def _validate_auth_header(auth_type: str, header_name: Optional[str]) -> Optional[str]:
+    if auth_type != "api_key_header":
+        return None
+    name = (header_name or "X-API-Key").strip()
+    if not HEADER_NAME_RE.match(name):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid auth header name format")
+    low = name.lower()
+    if low in RESERVED_HEADERS or any(low.startswith(p) for p in RESERVED_HEADER_PREFIXES):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Auth header '{name}' is reserved and cannot be used",
+        )
+    return name
+
+
+def _write_audit(
+    db: AsyncSession,
+    *,
+    server_id: Optional[str],
+    server_slug: str,
+    server_scope: str,
+    customer_id: Optional[str],
+    actor: User,
+    action: str,
+    reason: Optional[str] = None,
+    diff: Optional[Dict[str, Any]] = None,
+) -> None:
+    db.add(
+        McpServerAuditLogDB(
+            server_id=server_id,
+            server_slug=server_slug,
+            server_scope=server_scope,
+            customer_id=customer_id,
+            actor_user_id=str(actor.id) if actor.id is not None else None,
+            actor_role=_actor_role(actor),
+            action=action,
+            reason=reason,
+            diff_json=diff or {},
+            created_at=_now_iso(),
+        )
+    )
+
+
+def _to_summary(
+    row: Dict[str, Any],
+    *,
+    customer_name: Optional[str],
+    override: Optional[Dict[str, Any]],
+    opted_in_count: Optional[int],
+    redact_sensitive: bool,
+) -> McpServerSummary:
+    is_generic = row["scope"] == "generic"
+    global_on = bool(row["is_enabled"])
+    tenant_on = bool(override["is_enabled"]) if override else False
+    effective_on = (global_on and tenant_on) if (is_generic and override is not None or (is_generic and redact_sensitive)) else global_on
+    if is_generic and override is None and not redact_sensitive:
+        # Generic server with no tenant override row yet => OFF for tenant
+        effective_on = False
+
+    summary = McpServerSummary(
+        id=row["id"],
+        scope=row["scope"],
+        customer_id=row["customer_id"],
+        customer_name="All Tenants" if is_generic else customer_name,
+        slug=row["slug"],
+        name=row["name"],
+        description=row["description"],
+        endpoint_url=row["endpoint_url"],
+        is_enabled=global_on,
+        tenant_enabled=tenant_on if is_generic else global_on,
+        effective_enabled=effective_on,
+        disabled_globally=is_generic and not global_on,
+        opted_in_tenants_count=opted_in_count if is_generic else None,
+        health_status=row["health_status"],
+        tenant_health_status=(override["health_status"] if override else "untested") if is_generic else row["health_status"],
+        last_synced_at=row["last_synced_at"],
+        tenant_last_synced_at=(override["last_synced_at"] if override else None) if is_generic else row["last_synced_at"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+    if not redact_sensitive:
+        summary.allowed_hosts = list(row["allowed_hosts"] or [])
+        summary.auth_type = row["auth_type"]
+        summary.auth_header_name = row["auth_header_name"]
+        summary.has_secret = bool(row["auth_secret_encrypted"])
+        if is_generic:
+            summary.auth_mode = override["auth_mode"] if override else "inherit"
+            summary.override_auth_type = override["auth_type"] if override else None
+            summary.override_auth_header_name = override["auth_header_name"] if override else None
+            summary.override_has_secret = bool(override["auth_secret_encrypted"]) if override else False
+    return summary
+
+
+async def list_mcp_servers(
+    db: AsyncSession,
+    current_user: User,
+    *,
+    scope: str = "all",
+    requested_customer_id: Optional[str] = None,
+) -> McpServerListResponse:
+    _require_viewer(current_user)
+    is_sys = _is_sys_admin(current_user)
+    is_designer = not is_sys and not _is_tenant_admin(current_user)
+    tenant_id = _resolve_tenant_id(current_user, requested_customer_id)
+
+    stmt = select(
+        McpServerDB.id,
+        McpServerDB.scope,
+        McpServerDB.customer_id,
+        McpServerDB.slug,
+        McpServerDB.name,
+        McpServerDB.description,
+        McpServerDB.endpoint_url,
+        McpServerDB.allowed_hosts,
+        McpServerDB.auth_type,
+        McpServerDB.auth_header_name,
+        McpServerDB.auth_secret_encrypted,
+        McpServerDB.is_enabled,
+        McpServerDB.health_status,
+        McpServerDB.last_synced_at,
+        McpServerDB.created_at,
+        McpServerDB.updated_at,
+    )
+    if scope in {"generic", "tenant"}:
+        stmt = stmt.where(McpServerDB.scope == scope)
+    if tenant_id is not None:
+        stmt = stmt.where(or_(McpServerDB.scope == "generic", McpServerDB.customer_id == tenant_id))
+    rows = (await db.execute(stmt.order_by(McpServerDB.created_at.desc()))).mappings().all()
+
+    if not rows:
+        return McpServerListResponse(items=[], total=0)
+
+    customer_ids = {r["customer_id"] for r in rows if r["customer_id"]}
+    customer_names: Dict[str, str] = {}
+    if customer_ids:
+        c_rows = (
+            await db.execute(select(CustomerDB.id, CustomerDB.name).where(CustomerDB.id.in_(customer_ids)))
+        ).mappings().all()
+        customer_names = {str(c["id"]): c["name"] for c in c_rows}
+
+    generic_ids = [r["id"] for r in rows if r["scope"] == "generic"]
+    overrides_by_server: Dict[str, Dict[str, Any]] = {}
+    opted_in_counts: Dict[str, int] = {}
+
+    if generic_ids:
+        if tenant_id is not None:
+            ov_rows = (
+                await db.execute(
+                    select(
+                        McpServerTenantOverrideDB.server_id,
+                        McpServerTenantOverrideDB.is_enabled,
+                        McpServerTenantOverrideDB.auth_mode,
+                        McpServerTenantOverrideDB.auth_type,
+                        McpServerTenantOverrideDB.auth_header_name,
+                        McpServerTenantOverrideDB.auth_secret_encrypted,
+                        McpServerTenantOverrideDB.health_status,
+                        McpServerTenantOverrideDB.last_synced_at,
+                    ).where(
+                        McpServerTenantOverrideDB.server_id.in_(generic_ids),
+                        McpServerTenantOverrideDB.customer_id == tenant_id,
+                    )
+                )
+            ).mappings().all()
+            overrides_by_server = {str(o["server_id"]): dict(o) for o in ov_rows}
+
+        if is_sys:
+            cnt_rows = (
+                await db.execute(
+                    select(McpServerTenantOverrideDB.server_id, func.count(McpServerTenantOverrideDB.id))
+                    .where(
+                        McpServerTenantOverrideDB.server_id.in_(generic_ids),
+                        McpServerTenantOverrideDB.is_enabled.is_(True),
+                    )
+                    .group_by(McpServerTenantOverrideDB.server_id)
+                )
+            ).all()
+            opted_in_counts = {str(sid): int(cnt) for sid, cnt in cnt_rows}
+
+    items: List[McpServerSummary] = []
+    for r in rows:
+        row_dict = dict(r)
+        ov = overrides_by_server.get(row_dict["id"])
+        # System admin viewing "all" tenants sees global enabled status
+        if is_sys and tenant_id is None and row_dict["scope"] == "generic":
+            item = _to_summary(
+                row_dict,
+                customer_name=None,
+                override=None,
+                opted_in_count=opted_in_counts.get(row_dict["id"], 0),
+                redact_sensitive=False,
+            )
+            item.tenant_enabled = None
+            item.effective_enabled = bool(row_dict["is_enabled"])
+        else:
+            item = _to_summary(
+                row_dict,
+                customer_name=customer_names.get(str(row_dict["customer_id"] or "")),
+                override=ov,
+                opted_in_count=opted_in_counts.get(row_dict["id"], 0) if is_sys else None,
+                redact_sensitive=is_designer,
+            )
+        if is_designer and not item.effective_enabled:
+            continue
+        items.append(item)
+
+    return McpServerListResponse(items=items, total=len(items))
+
+
+async def count_effective_mcp_servers(
+    db: AsyncSession,
+    current_user: User,
+    tenant_id: Optional[str],
+) -> int:
+    """Count effectively enabled MCP servers for Studio Overview KPI."""
+    try:
+        res = await list_mcp_servers(
+            db,
+            current_user,
+            scope="all",
+            requested_customer_id=tenant_id,
+        )
+        return sum(1 for item in res.items if item.effective_enabled)
+    except HTTPException:
+        return 0
+
+
+async def _get_server_or_404(db: AsyncSession, server_id: str) -> McpServerDB:
+    rec = (await db.execute(select(McpServerDB).where(McpServerDB.id == server_id))).scalar_one_or_none()
+    if rec is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not found")
+    return rec
+
+
+async def create_mcp_server(
+    db: AsyncSession,
+    current_user: User,
+    payload: CreateMcpServerRequest,
+) -> McpServerSummary:
+    _require_admin(current_user)
+    is_sys = _is_sys_admin(current_user)
+
+    slug = payload.slug.strip().lower()
+    if not SLUG_RE.match(slug):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Slug must start with a letter and use lowercase letters, numbers, '-' or '_'",
+        )
+
+    if payload.scope == "generic":
+        if not is_sys:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only System Admin can create generic MCP servers")
+        target_customer_id = None
+    else:
+        target_customer_id = _resolve_tenant_id(current_user, payload.customer_id)
+        if not target_customer_id:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="customer_id is required for tenant MCP servers")
+
+    # Explicit uniqueness check (NULL != NULL in SQL unique indexes for generic scope)
+    dup_stmt = select(McpServerDB.id).where(McpServerDB.scope == payload.scope, McpServerDB.slug == slug)
+    dup_stmt = dup_stmt.where(McpServerDB.customer_id.is_(None) if target_customer_id is None else McpServerDB.customer_id == target_customer_id)
+    if (await db.execute(dup_stmt)).scalar_one_or_none():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"An MCP server with slug '{slug}' already exists in this scope",
+        )
+
+    url = _validate_endpoint_url(payload.endpoint_url, payload.auth_type)
+    allowed_hosts = _normalize_allowed_hosts(payload.allowed_hosts, url)
+    header_name = _validate_auth_header(payload.auth_type, payload.auth_header_name)
+    encrypted_secret = None if payload.auth_type == "none" else encrypt_secret(payload.auth_secret)
+
+    # BYOC guard: tenant servers with auth != none cannot be enabled without a secret
+    if payload.scope == "tenant" and payload.auth_type != "none" and payload.is_enabled and not encrypted_secret:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Auth secret is required to enable a server with authentication",
+        )
+
+    now = _now_iso()
+    rec = McpServerDB(
+        scope=payload.scope,
+        customer_id=target_customer_id,
+        slug=slug,
+        name=payload.name.strip(),
+        description=payload.description,
+        endpoint_url=url,
+        allowed_hosts=allowed_hosts,
+        auth_type=payload.auth_type,
+        auth_header_name=header_name,
+        auth_secret_encrypted=encrypted_secret,
+        is_enabled=payload.is_enabled,
+        health_status="untested",
+        created_by=str(current_user.id) if current_user.id is not None else None,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(rec)
+    await db.flush()
+
+    _write_audit(
+        db,
+        server_id=rec.id,
+        server_slug=rec.slug,
+        server_scope=rec.scope,
+        customer_id=rec.customer_id,
+        actor=current_user,
+        action="server.created",
+        diff={"name": rec.name, "endpoint_url": rec.endpoint_url, "auth_type": rec.auth_type, "has_secret": bool(encrypted_secret), "is_enabled": rec.is_enabled},
+    )
+    await db.commit()
+    await db.refresh(rec)
+
+    return _to_summary(
+        {
+            "id": rec.id, "scope": rec.scope, "customer_id": rec.customer_id, "slug": rec.slug,
+            "name": rec.name, "description": rec.description, "endpoint_url": rec.endpoint_url,
+            "allowed_hosts": rec.allowed_hosts, "auth_type": rec.auth_type,
+            "auth_header_name": rec.auth_header_name, "auth_secret_encrypted": rec.auth_secret_encrypted,
+            "is_enabled": rec.is_enabled, "health_status": rec.health_status,
+            "last_synced_at": rec.last_synced_at, "created_at": rec.created_at, "updated_at": rec.updated_at,
+        },
+        customer_name=None,
+        override=None,
+        opted_in_count=0 if rec.scope == "generic" else None,
+        redact_sensitive=False,
+    )
+
+
+async def update_mcp_server(
+    db: AsyncSession,
+    current_user: User,
+    server_id: str,
+    payload: UpdateMcpServerRequest,
+) -> McpServerSummary:
+    _require_admin(current_user)
+    is_sys = _is_sys_admin(current_user)
+    rec = await _get_server_or_404(db, server_id)
+
+    if rec.scope == "generic" and not is_sys:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only System Admin can edit generic MCP servers")
+    if rec.scope == "tenant" and not is_sys and str(rec.customer_id) != str(current_user.customer_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant access denied")
+
+    diff: Dict[str, Any] = {}
+    url_changed = False
+    next_auth_type = payload.auth_type if payload.auth_type is not None else rec.auth_type
+    next_url = rec.endpoint_url
+
+    if payload.endpoint_url is not None and payload.endpoint_url.strip() != rec.endpoint_url:
+        next_url = _validate_endpoint_url(payload.endpoint_url, next_auth_type)
+        diff["endpoint_url"] = {"from": rec.endpoint_url, "to": next_url}
+        rec.endpoint_url = next_url
+        url_changed = True
+    elif payload.auth_type is not None:
+        _validate_endpoint_url(rec.endpoint_url, next_auth_type)
+
+    if payload.name is not None:
+        rec.name = payload.name.strip()
+        diff["name"] = rec.name
+    if payload.description is not None:
+        rec.description = payload.description
+    if payload.allowed_hosts is not None or url_changed:
+        raw_hosts = payload.allowed_hosts if payload.allowed_hosts is not None else (rec.allowed_hosts or [])
+        # When URL changes without explicit new allowed_hosts, re-default to new host if old list misses it
+        if url_changed and payload.allowed_hosts is None:
+            new_host = (urlparse(next_url).hostname or "").lower()
+            raw_hosts = [new_host] if new_host and new_host not in raw_hosts else raw_hosts
+        rec.allowed_hosts = _normalize_allowed_hosts(raw_hosts, next_url)
+        diff["allowed_hosts"] = rec.allowed_hosts
+
+    if payload.auth_type is not None and payload.auth_type != rec.auth_type:
+        diff["auth_type"] = {"from": rec.auth_type, "to": payload.auth_type}
+        rec.auth_type = payload.auth_type
+
+    if next_auth_type == "none":
+        if rec.auth_secret_encrypted:
+            diff["secret_purged"] = True
+        rec.auth_secret_encrypted = None
+        rec.auth_header_name = None
+    else:
+        if payload.auth_header_name is not None or payload.auth_type is not None:
+            rec.auth_header_name = _validate_auth_header(next_auth_type, payload.auth_header_name or rec.auth_header_name)
+        if payload.auth_secret and payload.auth_secret.strip():
+            rec.auth_secret_encrypted = encrypt_secret(payload.auth_secret)
+            diff["secret_rotated"] = True
+
+    if payload.is_enabled is not None:
+        if rec.scope == "tenant" and next_auth_type != "none" and payload.is_enabled and not rec.auth_secret_encrypted:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Auth secret is required to enable a server with authentication",
+            )
+        if payload.is_enabled != rec.is_enabled:
+            diff["is_enabled"] = {"from": rec.is_enabled, "to": payload.is_enabled}
+        rec.is_enabled = payload.is_enabled
+
+    # P0: Changing a generic server's Endpoint URL pauses all tenant opt-ins until re-confirmed
+    if rec.scope == "generic" and url_changed:
+        ov_rows = (
+            await db.execute(select(McpServerTenantOverrideDB).where(McpServerTenantOverrideDB.server_id == rec.id))
+        ).scalars().all()
+        paused = 0
+        for ov in ov_rows:
+            if ov.is_enabled:
+                ov.is_enabled = False
+                ov.updated_at = _now_iso()
+                paused += 1
+        diff["paused_tenant_opt_ins"] = paused
+
+    rec.updated_at = _now_iso()
+    _write_audit(
+        db,
+        server_id=rec.id,
+        server_slug=rec.slug,
+        server_scope=rec.scope,
+        customer_id=rec.customer_id,
+        actor=current_user,
+        action="server.url_changed" if url_changed else "server.updated",
+        reason=payload.reason,
+        diff=diff,
+    )
+    await db.commit()
+    await db.refresh(rec)
+
+    return _to_summary(
+        {
+            "id": rec.id, "scope": rec.scope, "customer_id": rec.customer_id, "slug": rec.slug,
+            "name": rec.name, "description": rec.description, "endpoint_url": rec.endpoint_url,
+            "allowed_hosts": rec.allowed_hosts, "auth_type": rec.auth_type,
+            "auth_header_name": rec.auth_header_name, "auth_secret_encrypted": rec.auth_secret_encrypted,
+            "is_enabled": rec.is_enabled, "health_status": rec.health_status,
+            "last_synced_at": rec.last_synced_at, "created_at": rec.created_at, "updated_at": rec.updated_at,
+        },
+        customer_name=None,
+        override=None,
+        opted_in_count=None,
+        redact_sensitive=False,
+    )
+
+
+async def toggle_mcp_server(
+    db: AsyncSession,
+    current_user: User,
+    server_id: str,
+    payload: ToggleMcpServerRequest,
+) -> McpServerSummary:
+    _require_admin(current_user)
+    is_sys = _is_sys_admin(current_user)
+    rec = await _get_server_or_404(db, server_id)
+
+    if rec.scope == "tenant":
+        if not is_sys and str(rec.customer_id) != str(current_user.customer_id):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant access denied")
+        if payload.is_enabled and rec.auth_type != "none" and not rec.auth_secret_encrypted:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Auth secret is required to enable a server with authentication",
+            )
+        prev = rec.is_enabled
+        rec.is_enabled = payload.is_enabled
+        rec.updated_at = _now_iso()
+        _write_audit(
+            db,
+            server_id=rec.id,
+            server_slug=rec.slug,
+            server_scope=rec.scope,
+            customer_id=rec.customer_id,
+            actor=current_user,
+            action="server.toggled",
+            reason=payload.reason,
+            diff={"is_enabled": {"from": prev, "to": payload.is_enabled}},
+        )
+        await db.commit()
+        return _to_summary(
+            {
+                "id": rec.id, "scope": rec.scope, "customer_id": rec.customer_id, "slug": rec.slug,
+                "name": rec.name, "description": rec.description, "endpoint_url": rec.endpoint_url,
+                "allowed_hosts": rec.allowed_hosts, "auth_type": rec.auth_type,
+                "auth_header_name": rec.auth_header_name, "auth_secret_encrypted": rec.auth_secret_encrypted,
+                "is_enabled": rec.is_enabled, "health_status": rec.health_status,
+                "last_synced_at": rec.last_synced_at, "created_at": rec.created_at, "updated_at": rec.updated_at,
+            },
+            customer_name=None,
+            override=None,
+            opted_in_count=None,
+            redact_sensitive=False,
+        )
+
+    # Generic server: if system_admin provides no customer_id -> global toggle (preserves tenant opt-ins!)
+    if is_sys and (not payload.customer_id or payload.customer_id == "all"):
+        prev = rec.is_enabled
+        rec.is_enabled = payload.is_enabled
+        rec.updated_at = _now_iso()
+        _write_audit(
+            db,
+            server_id=rec.id,
+            server_slug=rec.slug,
+            server_scope=rec.scope,
+            customer_id=None,
+            actor=current_user,
+            action="server.global_toggled",
+            reason=payload.reason,
+            diff={"is_enabled": {"from": prev, "to": payload.is_enabled}},
+        )
+        await db.commit()
+        return _to_summary(
+            {
+                "id": rec.id, "scope": rec.scope, "customer_id": None, "slug": rec.slug,
+                "name": rec.name, "description": rec.description, "endpoint_url": rec.endpoint_url,
+                "allowed_hosts": rec.allowed_hosts, "auth_type": rec.auth_type,
+                "auth_header_name": rec.auth_header_name, "auth_secret_encrypted": rec.auth_secret_encrypted,
+                "is_enabled": rec.is_enabled, "health_status": rec.health_status,
+                "last_synced_at": rec.last_synced_at, "created_at": rec.created_at, "updated_at": rec.updated_at,
+            },
+            customer_name=None,
+            override=None,
+            opted_in_count=None,
+            redact_sensitive=False,
+        )
+
+    # Otherwise -> per-tenant opt-in toggle on generic server
+    tenant_id = _resolve_tenant_id(current_user, payload.customer_id)
+    if not tenant_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Tenant context required")
+    if is_sys and payload.is_enabled and not (payload.reason and payload.reason.strip()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit reason is required when System Admin force-enables a generic server for a tenant",
+        )
+
+    ov = (
+        await db.execute(
+            select(McpServerTenantOverrideDB).where(
+                McpServerTenantOverrideDB.server_id == rec.id,
+                McpServerTenantOverrideDB.customer_id == tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+
+    # BYOC guard: enabling requires either global secret or tenant override secret when auth != none
+    if payload.is_enabled:
+        eff_auth_type = (ov.auth_type if (ov and ov.auth_mode == "override" and ov.auth_type) else rec.auth_type)
+        eff_has_secret = bool(ov.auth_secret_encrypted) if (ov and ov.auth_mode == "override") else bool(rec.auth_secret_encrypted)
+        if eff_auth_type != "none" and not eff_has_secret:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Configure a tenant credential override before enabling this server",
+            )
+
+    now = _now_iso()
+    if ov is None:
+        ov = McpServerTenantOverrideDB(
+            server_id=rec.id,
+            customer_id=tenant_id,
+            is_enabled=payload.is_enabled,
+            auth_mode="inherit",
+            updated_by=str(current_user.id) if current_user.id is not None else None,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(ov)
+        prev = False
+    else:
+        prev = ov.is_enabled
+        ov.is_enabled = payload.is_enabled
+        ov.updated_by = str(current_user.id) if current_user.id is not None else None
+        ov.updated_at = now
+
+    _write_audit(
+        db,
+        server_id=rec.id,
+        server_slug=rec.slug,
+        server_scope=rec.scope,
+        customer_id=tenant_id,
+        actor=current_user,
+        action="override.toggled",
+        reason=payload.reason,
+        diff={"tenant_enabled": {"from": prev, "to": payload.is_enabled}},
+    )
+    await db.commit()
+    await db.refresh(ov)
+
+    return _to_summary(
+        {
+            "id": rec.id, "scope": rec.scope, "customer_id": None, "slug": rec.slug,
+            "name": rec.name, "description": rec.description, "endpoint_url": rec.endpoint_url,
+            "allowed_hosts": rec.allowed_hosts, "auth_type": rec.auth_type,
+            "auth_header_name": rec.auth_header_name, "auth_secret_encrypted": rec.auth_secret_encrypted,
+            "is_enabled": rec.is_enabled, "health_status": rec.health_status,
+            "last_synced_at": rec.last_synced_at, "created_at": rec.created_at, "updated_at": rec.updated_at,
+        },
+        customer_name=None,
+        override={
+            "is_enabled": ov.is_enabled, "auth_mode": ov.auth_mode, "auth_type": ov.auth_type,
+            "auth_header_name": ov.auth_header_name, "auth_secret_encrypted": ov.auth_secret_encrypted,
+            "health_status": ov.health_status, "last_synced_at": ov.last_synced_at,
+        },
+        opted_in_count=None,
+        redact_sensitive=False,
+    )
+
+
+async def upsert_tenant_override(
+    db: AsyncSession,
+    current_user: User,
+    server_id: str,
+    payload: TenantOverrideRequest,
+) -> McpServerSummary:
+    _require_admin(current_user)
+    is_sys = _is_sys_admin(current_user)
+    rec = await _get_server_or_404(db, server_id)
+    if rec.scope != "generic":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Tenant overrides apply only to generic MCP servers",
+        )
+
+    tenant_id = _resolve_tenant_id(current_user, payload.customer_id)
+    if not tenant_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Tenant context required")
+
+    ov = (
+        await db.execute(
+            select(McpServerTenantOverrideDB).where(
+                McpServerTenantOverrideDB.server_id == rec.id,
+                McpServerTenantOverrideDB.customer_id == tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+
+    if is_sys and payload.is_enabled is True and (ov is None or not ov.is_enabled) and not (payload.reason and payload.reason.strip()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit reason is required when System Admin force-enables a generic server for a tenant",
+        )
+
+    now = _now_iso()
+    if ov is None:
+        ov = McpServerTenantOverrideDB(
+            server_id=rec.id,
+            customer_id=tenant_id,
+            is_enabled=False,
+            auth_mode="inherit",
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(ov)
+
+    diff: Dict[str, Any] = {"auth_mode": payload.auth_mode}
+    if payload.auth_mode == "inherit":
+        if ov.auth_secret_encrypted:
+            diff["override_secret_purged"] = True
+        ov.auth_mode = "inherit"
+        ov.auth_type = None
+        ov.auth_header_name = None
+        ov.auth_secret_encrypted = None
+    else:
+        if not payload.auth_type:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="auth_type is required when auth_mode is 'override'")
+        # Reviewer note: Tenant Admin cannot downgrade required auth to 'none'
+        if rec.auth_type != "none" and payload.auth_type == "none":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot downgrade authentication to 'none' on a generic server that requires auth",
+            )
+        _validate_endpoint_url(rec.endpoint_url, payload.auth_type)
+        ov.auth_mode = "override"
+        ov.auth_type = payload.auth_type
+        ov.auth_header_name = _validate_auth_header(payload.auth_type, payload.auth_header_name or ov.auth_header_name)
+        if payload.auth_type == "none":
+            ov.auth_secret_encrypted = None
+        elif payload.auth_secret and payload.auth_secret.strip():
+            ov.auth_secret_encrypted = encrypt_secret(payload.auth_secret)
+            diff["override_secret_rotated"] = True
+        diff["override_auth_type"] = payload.auth_type
+
+    next_enabled = ov.is_enabled if payload.is_enabled is None else payload.is_enabled
+    if next_enabled:
+        eff_auth_type = ov.auth_type if ov.auth_mode == "override" and ov.auth_type else rec.auth_type
+        eff_has_secret = bool(ov.auth_secret_encrypted) if ov.auth_mode == "override" else bool(rec.auth_secret_encrypted)
+        if eff_auth_type != "none" and not eff_has_secret:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Auth secret is required to enable this server",
+            )
+    ov.is_enabled = next_enabled
+    ov.updated_by = str(current_user.id) if current_user.id is not None else None
+    ov.updated_at = now
+    diff["tenant_enabled"] = next_enabled
+
+    _write_audit(
+        db,
+        server_id=rec.id,
+        server_slug=rec.slug,
+        server_scope=rec.scope,
+        customer_id=tenant_id,
+        actor=current_user,
+        action="override.reset" if payload.auth_mode == "inherit" else "override.updated",
+        reason=payload.reason,
+        diff=diff,
+    )
+    await db.commit()
+    await db.refresh(ov)
+
+    return _to_summary(
+        {
+            "id": rec.id, "scope": rec.scope, "customer_id": None, "slug": rec.slug,
+            "name": rec.name, "description": rec.description, "endpoint_url": rec.endpoint_url,
+            "allowed_hosts": rec.allowed_hosts, "auth_type": rec.auth_type,
+            "auth_header_name": rec.auth_header_name, "auth_secret_encrypted": rec.auth_secret_encrypted,
+            "is_enabled": rec.is_enabled, "health_status": rec.health_status,
+            "last_synced_at": rec.last_synced_at, "created_at": rec.created_at, "updated_at": rec.updated_at,
+        },
+        customer_name=None,
+        override={
+            "is_enabled": ov.is_enabled, "auth_mode": ov.auth_mode, "auth_type": ov.auth_type,
+            "auth_header_name": ov.auth_header_name, "auth_secret_encrypted": ov.auth_secret_encrypted,
+            "health_status": ov.health_status, "last_synced_at": ov.last_synced_at,
+        },
+        opted_in_count=None,
+        redact_sensitive=False,
+    )
+
+
+async def delete_mcp_server(
+    db: AsyncSession,
+    current_user: User,
+    server_id: str,
+) -> DeleteMcpServerResponse:
+    _require_admin(current_user)
+    is_sys = _is_sys_admin(current_user)
+    rec = await _get_server_or_404(db, server_id)
+
+    if rec.scope == "generic" and not is_sys:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only System Admin can delete generic MCP servers")
+    if rec.scope == "tenant" and not is_sys and str(rec.customer_id) != str(current_user.customer_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant access denied")
+
+    _write_audit(
+        db,
+        server_id=rec.id,
+        server_slug=rec.slug,
+        server_scope=rec.scope,
+        customer_id=rec.customer_id,
+        actor=current_user,
+        action="server.deleted",
+        diff={"purged_secret": bool(rec.auth_secret_encrypted)},
+    )
+    await db.execute(delete(McpServerTenantOverrideDB).where(McpServerTenantOverrideDB.server_id == rec.id))
+    await db.delete(rec)
+    await db.commit()
+    return DeleteMcpServerResponse(id=server_id, deleted=True)
+
+
+async def list_mcp_audit_logs(
+    db: AsyncSession,
+    current_user: User,
+    *,
+    server_id: Optional[str] = None,
+    requested_customer_id: Optional[str] = None,
+    limit: int = 50,
+) -> McpAuditLogListResponse:
+    _require_admin(current_user)
+    tenant_id = _resolve_tenant_id(current_user, requested_customer_id)
+
+    stmt = select(
+        McpServerAuditLogDB.id,
+        McpServerAuditLogDB.server_id,
+        McpServerAuditLogDB.server_slug,
+        McpServerAuditLogDB.server_scope,
+        McpServerAuditLogDB.customer_id,
+        McpServerAuditLogDB.actor_user_id,
+        McpServerAuditLogDB.actor_role,
+        McpServerAuditLogDB.action,
+        McpServerAuditLogDB.reason,
+        McpServerAuditLogDB.diff_json,
+        McpServerAuditLogDB.created_at,
+    )
+    if server_id:
+        stmt = stmt.where(McpServerAuditLogDB.server_id == server_id)
+    if tenant_id is not None:
+        stmt = stmt.where(McpServerAuditLogDB.customer_id == tenant_id)
+
+    rows = (
+        await db.execute(stmt.order_by(McpServerAuditLogDB.created_at.desc()).limit(min(max(limit, 1), 200)))
+    ).mappings().all()
+    items = [McpAuditLogSummary(**dict(r)) for r in rows]
+    return McpAuditLogListResponse(items=items, total=len(items))

@@ -28,6 +28,7 @@ from app.api.studio.schemas import (
     StudioAssetSummary,
     StudioBaseToolSummary,
     StudioKpiSummary,
+    StudioMcpServerSummary,
     StudioOverviewResponse,
     StudioRunsListResponse,
     StudioRunSummary,
@@ -35,6 +36,7 @@ from app.api.studio.schemas import (
     StudioSearchResponse,
     StudioToolsCatalogResponse,
     StudioToolUtilization,
+
 )
 from app.core.cache import studio_cache, trace_store
 from app.core.types.users import User
@@ -489,6 +491,12 @@ async def get_studio_overview(
     )
     recent_runs = all_overview_runs[:10]
 
+    from app.api.studio import mcp_servers_service
+
+    mcp_servers_count = await mcp_servers_service.count_effective_mcp_servers(
+        db, current_user, target_tenant_id
+    )
+
     response = StudioOverviewResponse(
         tenant_id=target_tenant_id,
         tenant_name=tenant_name,
@@ -500,7 +508,7 @@ async def get_studio_overview(
             total_workflows=total_workflows,
             base_tools_count=base_tools_count,
             configured_tools_count=configured_tools_count,
-            mcp_servers_count=0,
+            mcp_servers_count=mcp_servers_count,
             runs_24h=runs_24h,
             success_rate_24h=success_rate,
             avg_latency_ms_24h=avg_lat,
@@ -908,6 +916,23 @@ async def list_studio_tools(
             cat_map=cat_map,
         )
 
+    from app.api.studio import mcp_servers_service
+
+    mcp_list = await mcp_servers_service.list_mcp_servers(
+        db, current_user, scope="all", requested_customer_id=target_tenant_id
+    )
+    mcp_summaries = [
+        StudioMcpServerSummary(
+            id=m.id,
+            name=m.name,
+            endpoint_url=m.endpoint_url,
+            health_status=m.tenant_health_status or m.health_status,
+            discovered_tools_count=0,
+            is_enabled=m.effective_enabled,
+        )
+        for m in mcp_list.items
+    ]
+
     return StudioToolsCatalogResponse(
         base_tools=paged_base,
         base_tools_total=total_base,
@@ -915,8 +940,8 @@ async def list_studio_tools(
         configured_tools_total=len(configured),
         configured_tools_feature_ready=True,
         categories=categories,
-        mcp_servers=[],
-        mcp_servers_feature_ready=False,
+        mcp_servers=mcp_summaries,
+        mcp_servers_feature_ready=True,
         mcp_endpoint_path="/api/mcp",
         limit=limit,
         offset=offset,

@@ -1197,3 +1197,80 @@ class IngestionSourceLedgerDB(Base):
     last_synced_at = Column(DateTime, server_default=func.now(), onupdate=func.now(), nullable=False)
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
 
+
+# ===============================================================================
+# EXTERNAL MCP SERVER REGISTRY (EPIC-MCP-001 / STORY-MCP-002 / Issue #11)
+# ===============================================================================
+class McpServerDB(Base):
+    """External HTTP MCP server (generic system-shared or tenant-scoped)."""
+    __tablename__ = "mcp_servers"
+    __table_args__ = (
+        UniqueConstraint("customer_id", "scope", "slug", name="uq_mcp_server_customer_scope_slug"),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
+    # generic | tenant
+    scope = Column(String(16), nullable=False, default="tenant", index=True)
+    # NULL for generic servers; FK to customers.id for tenant-scoped servers
+    customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=True, index=True)
+    slug = Column(String(128), nullable=False, index=True)
+    name = Column(String(255), nullable=False)
+    description = Column(Text, nullable=True)
+    endpoint_url = Column(String(1024), nullable=False)
+    # Lowercase exact hostnames permitted for outbound calls (defaults to endpoint host)
+    allowed_hosts = Column(JSON, nullable=False, default=list)
+    # none | bearer | api_key_header
+    auth_type = Column(String(32), nullable=False, default="none")
+    auth_header_name = Column(String(128), nullable=True)
+    auth_secret_encrypted = Column(Text, nullable=True)
+    # Global toggle for generic servers; local toggle for tenant servers (OFF by default)
+    is_enabled = Column(Boolean, default=False, nullable=False, index=True)
+    health_status = Column(String(32), default="untested", nullable=False)
+    last_synced_at = Column(String(100), nullable=True)
+    created_by = Column(String(36), nullable=True, index=True)
+    created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
+    updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
+
+
+class McpServerTenantOverrideDB(Base):
+    """Per-tenant opt-in (default OFF) and all-or-nothing auth override for generic MCP servers."""
+    __tablename__ = "mcp_server_tenant_overrides"
+    __table_args__ = (
+        UniqueConstraint("server_id", "customer_id", name="uq_mcp_override_server_customer"),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
+    server_id = Column(String(36), ForeignKey("mcp_servers.id", ondelete="CASCADE"), nullable=False, index=True)
+    customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    # Generic servers start disabled (False) per tenant until Tenant Admin opts in
+    is_enabled = Column(Boolean, default=False, nullable=False, index=True)
+    # inherit | override
+    auth_mode = Column(String(16), default="inherit", nullable=False)
+    auth_type = Column(String(32), nullable=True)
+    auth_header_name = Column(String(128), nullable=True)
+    auth_secret_encrypted = Column(Text, nullable=True)
+    health_status = Column(String(32), default="untested", nullable=False)
+    last_synced_at = Column(String(100), nullable=True)
+    updated_by = Column(String(36), nullable=True)
+    created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
+    updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
+
+
+class McpServerAuditLogDB(Base):
+    """Immutable masked audit trail for MCP server lifecycle, secret, toggle, and override events."""
+    __tablename__ = "mcp_server_audit_logs"
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
+    # Kept as plain string (no FK) so audit history survives hard delete
+    server_id = Column(String(36), nullable=True, index=True)
+    server_slug = Column(String(128), nullable=False, index=True)
+    server_scope = Column(String(16), nullable=False)
+    customer_id = Column(String(36), nullable=True, index=True)
+    actor_user_id = Column(String(36), nullable=True, index=True)
+    actor_role = Column(String(64), nullable=False)
+    action = Column(String(64), nullable=False, index=True)
+    reason = Column(Text, nullable=True)
+    diff_json = Column(JSON, nullable=True, default=dict)
+    created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), index=True)
+
+
