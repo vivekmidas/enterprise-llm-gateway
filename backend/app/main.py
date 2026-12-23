@@ -84,6 +84,11 @@ async def startup_event():
     from app.knowledge.ekp_v3.worker import start_background_cron_loop
     asyncio.create_task(start_background_cron_loop(30))
     logger.info("ekp_v3_background_worker_started")
+
+    # Start optional per-server MCP auto-sync scheduler (OFF by default per server)
+    from app.api.studio.mcp_discovery_service import start_mcp_auto_sync_loop
+    asyncio.create_task(start_mcp_auto_sync_loop(AsyncSessionLocal, 300))
+    logger.info("mcp_auto_sync_scheduler_started")
 from app.api.llm_profiles import router as llm_profiles_router
 from app.api.profiles.router import router as profiles_router
 from app.api.playground import router as playground_router

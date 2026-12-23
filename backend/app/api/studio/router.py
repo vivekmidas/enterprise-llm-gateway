@@ -9,15 +9,27 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, sta
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth.dependencies import dynamic_api_guard, get_current_user
-from app.api.studio import agents_service, approvals_service, context_resources_service, mcp_servers_service, resources_service, service, tools_service
+from app.api.studio import agents_service, approvals_service, context_resources_service, mcp_discovery_service, mcp_servers_service, resources_service, service, tools_service
 from app.api.studio.mcp_server_schemas import (
     CreateMcpServerRequest,
     DeleteMcpServerResponse,
+    DeleteMcpToolResponse,
     McpAuditLogListResponse,
     McpServerListResponse,
+    McpServerResourceListResponse,
     McpServerSummary,
+    McpServerToolListResponse,
+    McpServerToolSummary,
+    SyncMcpServerRequest,
+    SyncMcpServerResponse,
     TenantOverrideRequest,
+    TestMcpConnectionRequest,
+    TestMcpConnectionResponse,
+    TestMcpToolRequest,
+    TestMcpToolResponse,
     ToggleMcpServerRequest,
+    ToggleMcpToolRequest,
+    UpdateMcpScheduleRequest,
     UpdateMcpServerRequest,
 )
 from app.api.studio.context_resource_schemas import (
@@ -606,6 +618,104 @@ async def delete_studio_mcp_server(
     db: AsyncSession = Depends(get_db),
 ):
     return await mcp_servers_service.delete_mcp_server(db, current_user, server_id)
+
+
+# ==============================================================================
+# STORY-MCP-003 (Issue #12): Discovery, Sync, Optional Auto-Sync & Tool Testing
+# ==============================================================================
+
+@router.post("/mcp-servers/{server_id}/test", response_model=TestMcpConnectionResponse)
+async def test_studio_mcp_server(
+    body: TestMcpConnectionRequest = TestMcpConnectionRequest(),
+    server_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_discovery_service.test_mcp_server_connection(
+        db, current_user, server_id, body.customer_id
+    )
+
+
+@router.post("/mcp-servers/{server_id}/sync", response_model=SyncMcpServerResponse)
+async def sync_studio_mcp_server(
+    body: SyncMcpServerRequest = SyncMcpServerRequest(),
+    server_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_discovery_service.sync_mcp_server(
+        db, current_user, server_id, body.customer_id
+    )
+
+
+@router.patch("/mcp-servers/{server_id}/schedule")
+async def update_studio_mcp_server_schedule(
+    body: UpdateMcpScheduleRequest,
+    server_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_discovery_service.update_mcp_schedule(db, current_user, server_id, body)
+
+
+@router.get("/mcp-servers/{server_id}/tools", response_model=McpServerToolListResponse)
+async def list_studio_mcp_server_tools(
+    server_id: str = Path(..., min_length=1, max_length=36),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_discovery_service.list_mcp_server_tools(db, current_user, server_id, customer_id)
+
+
+@router.patch("/mcp-servers/{server_id}/tools/{tool_id}", response_model=McpServerToolSummary)
+async def toggle_studio_mcp_server_tool(
+    body: ToggleMcpToolRequest,
+    server_id: str = Path(..., min_length=1, max_length=36),
+    tool_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_discovery_service.toggle_mcp_server_tool(db, current_user, server_id, tool_id, body)
+
+
+@router.delete("/mcp-servers/{server_id}/tools/{tool_id}", response_model=DeleteMcpToolResponse)
+async def delete_studio_stale_mcp_tool(
+    server_id: str = Path(..., min_length=1, max_length=36),
+    tool_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_discovery_service.delete_stale_mcp_tool(db, current_user, server_id, tool_id)
+
+
+@router.post("/mcp-servers/{server_id}/tools/{tool_id}/test", response_model=TestMcpToolResponse)
+async def test_studio_mcp_server_tool(
+    body: TestMcpToolRequest,
+    server_id: str = Path(..., min_length=1, max_length=36),
+    tool_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_discovery_service.test_mcp_server_tool(
+        db=db,
+        current_user=current_user,
+        server_id=server_id,
+        tool_id=tool_id,
+        arguments=body.arguments,
+        requested_customer_id=body.customer_id,
+        reason=body.reason,
+    )
+
+
+@router.get("/mcp-servers/{server_id}/resources", response_model=McpServerResourceListResponse)
+async def list_studio_mcp_server_resources(
+    server_id: str = Path(..., min_length=1, max_length=36),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_discovery_service.list_mcp_server_resources(db, current_user, server_id, customer_id)
 
 
 @router.get("/v2/tools", response_model=TenantToolListResponse)

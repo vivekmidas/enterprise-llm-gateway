@@ -12,6 +12,10 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "development"
     # STORY-TENANT-PROTECT-001: Enables Select-All bulk tenant deletion ONLY when ENVIRONMENT is development/dev
     ALLOW_BULK_TENANT_DELETE: bool = True
+    # EPIC-MCP-001 / STORY-MCP-003: Explicit opt-in for loopback/private IPs in local dev/tests.
+    # Never tied to ENVIRONMENT. Cloud metadata (169.254.0.0/16) and /api/mcp self-loop stay blocked.
+    MCP_ALLOW_PRIVATE_NETWORKS: bool = False
+    MCP_PUBLIC_BASE_URL: str | None = None
     # Changed default DATABASE_URL from SQLite to MySQL async connection string
     DATABASE_URL: str = "mysql+aiomysql://root:password@localhost:3306/enterprise_gateway"
     # ==========================================================================
