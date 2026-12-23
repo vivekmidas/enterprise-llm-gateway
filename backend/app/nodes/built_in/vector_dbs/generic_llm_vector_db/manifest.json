@@ -3,7 +3,7 @@
     "label": "Vector DB Integration",
     "node_type": "NODE",
     "description": "Connects to a Vector Database via URL to write embeddings (text, docs, images) or perform similarity searches.",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "category": "data",
     "group": "Custom",
     "icon": "blocks",
@@ -13,29 +13,6 @@
     "file_name": "generic_vector_db_node.py",
     "class_name": "GenericLLMVectorDB",
     "user_properties": [
-        {
-            "key": "url",
-            "type": "string",
-            "label": "Vector DB URL",
-            "default": "http://localhost:6333"
-        },
-        {
-            "key": "db_type",
-            "type": "choice",
-            "label": "Vector DB Type",
-            "default": "qdrant",
-            "options": [
-                "qdrant",
-                "pinecone",
-                "faiss"
-            ]
-        },
-        {
-            "key": "api_key",
-            "type": "password",
-            "label": "API Key",
-            "default": ""
-        },
         {
             "key": "collection_name",
             "type": "string",
@@ -76,22 +53,10 @@
             "default": 200
         },
         {
-            "key": "embedding_api_url",
-            "type": "string",
-            "label": "Embedding API URL",
-            "default": "http://127.0.0.1:11434/v1/embeddings"
-        },
-        {
             "key": "embedding_model",
             "type": "string",
             "label": "Embedding Model",
             "default": "nomic-embed-text"
-        },
-        {
-            "key": "embedding_api_key",
-            "type": "password",
-            "label": "Embedding API Key",
-            "default": ""
         },
         {
             "key": "similarity_threshold",
@@ -124,7 +89,43 @@
             "placeholder": "Local file path or base64 data string"
         }
     ],
-    "system_properties": {},
+    "system_properties": [
+        {
+            "key": "url",
+            "type": "string",
+            "label": "Vector DB URL",
+            "default": "http://localhost:6333"
+        },
+        {
+            "key": "db_type",
+            "type": "choice",
+            "label": "Vector DB Type",
+            "default": "qdrant",
+            "options": [
+                "qdrant",
+                "pinecone",
+                "faiss"
+            ]
+        },
+        {
+            "key": "api_key",
+            "type": "password",
+            "label": "API Key",
+            "default": ""
+        },
+        {
+            "key": "embedding_api_url",
+            "type": "string",
+            "label": "Embedding API URL",
+            "default": "http://127.0.0.1:11434/v1/embeddings"
+        },
+        {
+            "key": "embedding_api_key",
+            "type": "password",
+            "label": "Embedding API Key",
+            "default": ""
+        }
+    ],
     "input_contract": {},
     "output_contract": {}
 }

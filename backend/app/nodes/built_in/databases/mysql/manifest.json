@@ -3,7 +3,7 @@
     "label": "MySQL ",
     "node_type": "TOOL",
     "description": "Executes parameterized SQL queries on MySQL databases using unified :named runtime parameters.",
-    "version": "2.0.1",
+    "version": "2.0.2",
     "category": "database",
     "group": "Data",
     "icon": "database",
@@ -13,14 +13,14 @@
     "file_name": "generic_mysql_node.py",
     "class_name": "GenericMySQLDBExecutor",
     "user_properties": [
-        {"key": "allow_node_testing", "type": "boolean", "label": "allow_node_testing", "value": true, "default": true, "description": ""},
-        {"key": "username", "type": "string", "label": "username", "value": "", "default": "", "description": "Database username"},
-        {"key": "password", "type": "password", "label": "password", "value": "", "default": "", "description": "Database password"}
+        {"key": "allow_node_testing", "type": "boolean", "label": "allow_node_testing", "value": true, "default": true, "description": ""}
     ],
     "system_properties": [
         {"key": "host", "type": "string", "label": "host", "value": "", "default": "", "description": "Database host / IP address or qualified name"},
         {"key": "port", "type": "integer", "label": "port", "value": 3306, "default": 3306, "description": "Database port"},
         {"key": "database", "type": "string", "label": "database", "value": "", "default": "", "description": "Target database name"},
+        {"key": "username", "type": "string", "label": "username", "value": "", "default": "", "description": "Database username"},
+        {"key": "password", "type": "password", "label": "password", "value": "", "default": "", "description": "Database password"},
         {"key": "ssl", "type": "boolean", "label": "ssl", "value": false, "default": false, "description": "Use SSL for database connection"} ,
         {"key": "connect_timeout", "type": "integer", "label": "connect_timeout", "value": 10, "default": 10, "description": "Connection timeout in seconds"},
         {"key": "read_timeout", "type": "integer", "label": "read_timeout", "value": 30, "default": 30, "description": "Read timeout in seconds"},
