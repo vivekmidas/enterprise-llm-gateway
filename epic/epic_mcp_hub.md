@@ -205,3 +205,85 @@ Prevent silent quality collapse, recursive self-calling loops, and runaway MCP/A
 - [ ] Per-tool `Agent` vs `Gateway MCP [Pending #15]` toggles persist and enforce dual-gate tenant isolation.
 - [ ] `workflow_designer` sees read-only `View Tools` drawer only (`403` on mutations/tests).
 - [ ] IP-pinned SSRF, 3xx rejection, self-loop guard, streaming `2 MB` cap, secret scrubbing, masked audit & telemetry enforced.
+
+---
+
+## 9. STORY-MCP-004 Detailed Spec (Issue #13)
+
+**Branch:** `feat/13-agent-mcp-tools`
+**Status:** Implemented (Backend + Frontend + E2E)
+
+### Confirmed Product Decisions
+1. **Reuse `AgentToolBindingDB` (Zero New Tables):** External MCP tools bind using `target_type="MCP_TOOL"` and `target_id=<McpServerToolDB.id>` (`pinned_version_number=None`). No duplicate tool table or credential copying.
+2. **Governance vs. Binding Separation:**
+   - **Enablement & Credentials** live strictly in `/studio/mcp` (`StudioMcpToolsDrawer` → `Agent` checkbox, dual-gated for generic servers).
+   - **Agent Binding** lives in `/studio/agents/[id]` (`StudioAgentBuilder` → **Attach Tool** → **External MCP** tab).
+   - Edit buttons for `MCP_TOOL` are hidden in both the bound tool list and `AgentTracePanel` (even for admins).
+3. **Fail-Closed Availability & Existing Binding Retention:**
+   - Creating an agent or adding a *new* `MCP_TOOL` binding that is disabled, stale, errored, or not opted-in is rejected (`400`; cross-tenant `404`).
+   - Existing bound `MCP_TOOL`s that later become unavailable remain visible with `is_available = false` (`"Unavailable"` badge) so designers can still edit instructions or remove the binding.
+4. **Live Schema & Drift Safety:** Uses live `McpServerToolDB.input_schema`. Because `#12` auto-pauses `enabled_for_agent = false` whenever `schema_hash` changes, drifted tools automatically fail closed until re-approved.
+5. **HITL Governance Parity:** Designers can opt into `require_hitl` + SLA override per bound MCP tool. Pause metadata is stored in `PendingActionDB.context_snapshot` (`tool_id` remains `None` so Tier-2 resume paths never fire erroneously).
+
+### Access Matrix
+| Persona | Picker API (`GET /api/studio/mcp-tools/available`) | Bind / Unbind on Agent | Execute (Direct / HITL Resume) | Edit MCP Creds / Tool Toggles |
+| --- | --- | --- | --- | --- |
+| `system_admin` | `200` (requires `customer_id`, else `400`) | Allowed (tenant-scoped) | Allowed (tenant-scoped) | Allowed (`/studio/mcp`) |
+| `tenant_admin` | `200` (own tenant only; cross-tenant `403`) | Allowed (own tenant) | Allowed (own tenant) | Allowed (own tenant + generic opt-in) |
+| `workflow_designer` | `200` (own tenant only; secrets redacted) | Allowed (own tenant) | Allowed (own tenant) | `403` (read-only **View Tools** in `/studio/mcp`) |
+| `tenant_user` | `403` | `403` | Only via approved agent/HITL assignment | `403` |
+
+### API Contracts & Data Model
+- **Picker Endpoint:** `GET /api/studio/mcp-tools/available?customer_id=...`
+  - Returns `AvailableMcpToolsResponse { items: AvailableMcpToolSummary[], total: number }`.
+  - Includes only tools where:
+    - Tenant server: `customer_id == tenant_id`, `is_enabled == true`, `health_status != "error"`, `is_stale == false`, `enabled_for_agent == true`.
+    - Generic server: `global is_enabled == true`, tenant opt-in `ov.is_enabled == true`, effective health != `"error"`, `is_stale == false`, global `enabled_for_agent == true`, tenant override `enabled_for_agent == true`.
+  - Projected SQL queries only (`auth_secret_encrypted` never selected on picker/hydration paths).
+- **Agent CRUD (`POST /api/studio/agents`, `PUT /api/studio/agents/{id}`, `GET /api/studio/agents/{id}`):**
+  - Accepts `tool_bindings` entries with `target_type="MCP_TOOL"`, `target_id`, `agent_locked_inputs`, `require_hitl`, `sla_seconds_override`, `usage_instructions_override`, `is_enabled`.
+  - Hydrates `AgentToolBindingDetail` (`category_label="MCP · <server_name>"`, `exposed_param_names`, `llm_visible_param_names`, `is_available`) and `llm_tool_specs` (omitting unavailable bindings and stripping locked keys).
+- **HITL Snapshot (`PendingActionDB.context_snapshot`):**
+  - `tool_id`: `None` for `MCP_TOOL`.
+  - `context_snapshot`: `{ "target_type": "MCP_TOOL", "mcp_tool_id": "<McpServerToolDB.id>", "agent_locked_inputs": { ...resolved... } }`.
+- **HITL Resume (`POST /api/studio/approvals/{id}/decide`):**
+  - When `action_type="RUNTIME_EXECUTION"`, `decision="APPROVED"`, and `context_snapshot.target_type == "MCP_TOOL"`:
+    - Unconditionally re-applies `context_snapshot.agent_locked_inputs` over `modified_payload` / `proposed_payload`.
+    - Calls `execute_bound_mcp_tool(..., origin="hitl_approved")` which re-runs the full fail-closed live gate.
+    - Gate failure returns `execution_result = { "status": "skipped", "detail": "..." }` without calling upstream.
+
+### Naming, Security & Prompt-Injection Guardrails
+- **Collision-Free LLM Tool Names:**
+  - `mcp_g_<server_slug>__<tool_name>` (generic) / `mcp_t_<server_slug>__<tool_name>` (tenant).
+  - Normalized to `^[a-zA-Z0-9_-]{1,64}$`; appends deterministic `_{6-char sha256(raw)}` suffix whenever any character is modified or length > 64.
+- **Locked Inputs (`agent_locked_inputs`):**
+  - Stripped from `llm_tool_specs.function.parameters.properties` and `required`.
+  - Unconditionally re-applied on both direct execution (LLM + deterministic fallback) and HITL resume (winning over approver `modified_payload`).
+- **Sanitization & Caps:**
+  - Descriptions stripped of control chars (`[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]`) and capped at `1000` chars (schema property descriptions capped at `500` chars).
+  - Observations scrubbed of decrypted auth secrets (`[REDACTED]`), stripped of control chars, and capped at `2000` chars.
+- **Fail-Closed Live Gate (`execute_bound_mcp_tool`):**
+  - Re-queries DB immediately before `SafeMcpHttpClient.call_tool(...)`: verifies tenant isolation, server enabled (global + tenant opt-in), health != `error`, `is_stale == false`, and dual-gate `enabled_for_agent == true`.
+  - Emits structured `mcp_tool_call_telemetry` with `origin` (`"agent"` / `"hitl_approved"`), `trace_id`, input/output SHA-256 hashes, `latency_ms`, and `provenance`.
+
+### UI Placement & States
+- **`/studio/agents/[id]` & `/studio/agents/new` (`StudioAgentBuilder.tsx`):**
+  - **Attach Tool** drawer has **Tier-2 Tools** and **External MCP** tabs.
+  - Bound MCP cards show `MCP` badge, `MCP · <server_name>`, and `Unavailable` badge when `is_available === false`.
+  - **Edit** button is guarded out for `MCP_TOOL` (and `WORKFLOW_AS_TOOL`) in both the bound list and `AgentTracePanel`.
+  - Empty state links to `/studio/mcp`; `system_admin` with no tenant selected sees a tenant-selection prompt instead of a `400`; API errors render inline.
+- **`/studio/mcp` & `StudioMcpToolsDrawer.tsx`:**
+  - Server/tool mutations invalidate `['studio', 'mcp-tools-available']` and `['studio', 'agent-detail']` so Agent Builder picker stays fresh immediately.
+  - Enabled `Agent` tool rows show a **`Use in Agents →`** link to `/studio/agents`.
+
+### Acceptance Criteria (Issue #13)
+- [x] `GET /api/studio/mcp-tools/available` enforces AuthN (`401`), RBAC (`403`), cross-tenant IDOR (`403`), `system_admin` `customer_id` (`400`), and dual-gate + non-stale + non-errored filtering.
+- [x] Collision-free `mcp_g_` / `mcp_t_` naming matches `^[a-zA-Z0-9_-]{1,64}$` with deterministic 6-char SHA-256 suffix.
+- [x] `AgentToolBindingDB` supports `MCP_TOOL` with zero new DB tables; rejects invalid/cross-tenant new bindings and retains existing unavailable bindings as `is_available = false`.
+- [x] `agent_locked_inputs` stripped from LLM schema and unconditionally re-applied on direct execution and HITL resume.
+- [x] Control-char stripping, secret scrubbing, 1000-char description cap, and 2000-char observation cap enforced.
+- [x] Schema drift auto-pause (`#12`) causes bound Agent tools to fail closed until re-approved.
+- [x] HITL resume in `approvals_service.py` re-checks live gate using `PendingActionDB.context_snapshot`.
+- [x] `StudioAgentBuilder.tsx` includes External MCP tab, `Unavailable` badge (`is_available`), and Edit-button guards in bound list + `AgentTracePanel`.
+- [x] `/studio/mcp` invalidates `mcp-tools-available` cache on mutations and links enabled tools to `/studio/agents`.
+- [x] Automated backend (`test_agent_mcp_tools.py`) and Playwright E2E (`agent-mcp-tools.spec.ts`) tests passing.
