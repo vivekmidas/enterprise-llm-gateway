@@ -9,7 +9,17 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, sta
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth.dependencies import dynamic_api_guard, get_current_user
-from app.api.studio import agents_service, approvals_service, context_resources_service, resources_service, service, tools_service
+from app.api.studio import agents_service, approvals_service, context_resources_service, mcp_servers_service, resources_service, service, tools_service
+from app.api.studio.mcp_server_schemas import (
+    CreateMcpServerRequest,
+    DeleteMcpServerResponse,
+    McpAuditLogListResponse,
+    McpServerListResponse,
+    McpServerSummary,
+    TenantOverrideRequest,
+    ToggleMcpServerRequest,
+    UpdateMcpServerRequest,
+)
 from app.api.studio.context_resource_schemas import (
     ContextResourceDetailResponse,
     ContextResourceListResponse,
@@ -99,6 +109,7 @@ async def require_studio_access(
         or request.url.path.startswith("/api/studio/resources")
         or request.url.path.startswith("/api/studio/v2/tools")
         or request.url.path.startswith("/api/studio/agents")
+        or request.url.path.startswith("/api/studio/mcp-servers")
     )
     is_invoke_path = request.url.path.endswith("/invoke") or request.url.path.endswith("/execute")
     required_any = (
@@ -519,6 +530,82 @@ async def delete_studio_context_resource(
     return await context_resources_service.delete_context_resource(
         db, current_user, resource_id, requested_customer_id=customer_id
     )
+
+
+# ==============================================================================
+# EXTERNAL MCP SERVER REGISTRY (EPIC-MCP-001 / STORY-MCP-002 / Issue #11)
+# ==============================================================================
+@router.get("/mcp-servers", response_model=McpServerListResponse)
+async def list_studio_mcp_servers(
+    scope: Literal["all", "generic", "tenant"] = Query(default="all"),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_servers_service.list_mcp_servers(
+        db, current_user, scope=scope, requested_customer_id=customer_id
+    )
+
+
+@router.get("/mcp-servers/audit-logs", response_model=McpAuditLogListResponse)
+async def list_studio_mcp_audit_logs(
+    server_id: Optional[str] = Query(default=None),
+    customer_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_servers_service.list_mcp_audit_logs(
+        db, current_user, server_id=server_id, requested_customer_id=customer_id, limit=limit
+    )
+
+
+@router.post("/mcp-servers", response_model=McpServerSummary, status_code=status.HTTP_201_CREATED)
+async def create_studio_mcp_server(
+    body: CreateMcpServerRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_servers_service.create_mcp_server(db, current_user, body)
+
+
+@router.put("/mcp-servers/{server_id}", response_model=McpServerSummary)
+async def update_studio_mcp_server(
+    body: UpdateMcpServerRequest,
+    server_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_servers_service.update_mcp_server(db, current_user, server_id, body)
+
+
+@router.post("/mcp-servers/{server_id}/toggle", response_model=McpServerSummary)
+async def toggle_studio_mcp_server(
+    body: ToggleMcpServerRequest,
+    server_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_servers_service.toggle_mcp_server(db, current_user, server_id, body)
+
+
+@router.put("/mcp-servers/{server_id}/override", response_model=McpServerSummary)
+async def upsert_studio_mcp_server_override(
+    body: TenantOverrideRequest,
+    server_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_servers_service.upsert_tenant_override(db, current_user, server_id, body)
+
+
+@router.delete("/mcp-servers/{server_id}", response_model=DeleteMcpServerResponse)
+async def delete_studio_mcp_server(
+    server_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_servers_service.delete_mcp_server(db, current_user, server_id)
 
 
 @router.get("/v2/tools", response_model=TenantToolListResponse)
