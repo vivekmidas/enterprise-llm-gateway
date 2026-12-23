@@ -1329,6 +1329,10 @@ def _refresh_mcp_tables(sync_conn):
             sync_conn.exec_driver_sql("ALTER TABLE mcp_server_tenant_overrides ADD COLUMN last_error TEXT")
         if "last_tested_at" not in ov_cols:
             sync_conn.exec_driver_sql("ALTER TABLE mcp_server_tenant_overrides ADD COLUMN last_tested_at VARCHAR(100)")
+    if inspector.has_table("mcp_server_tools"):
+        tool_cols = {c["name"] for c in inspector.get_columns("mcp_server_tools")}
+        if "category" not in tool_cols:
+            sync_conn.exec_driver_sql("ALTER TABLE mcp_server_tools ADD COLUMN category VARCHAR(128)")
 
 
 def _refresh_knowledge_documents_table(sync_conn):

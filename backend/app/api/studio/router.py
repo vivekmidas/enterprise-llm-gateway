@@ -11,6 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.auth.dependencies import dynamic_api_guard, get_current_user
 from app.api.studio import agents_service, approvals_service, context_resources_service, mcp_discovery_service, mcp_servers_service, resources_service, service, tools_service
 from app.api.studio.mcp_server_schemas import (
+    AvailableMcpToolsResponse,
+    BulkAssignMcpTenantsRequest,
+    BulkAssignMcpTenantsResponse,
+    BulkToggleMcpToolsRequest,
+    BulkToggleMcpToolsResponse,
     CreateMcpServerRequest,
     DeleteMcpServerResponse,
     DeleteMcpToolResponse,
@@ -18,6 +23,7 @@ from app.api.studio.mcp_server_schemas import (
     McpServerListResponse,
     McpServerResourceListResponse,
     McpServerSummary,
+    McpServerTenantAssignmentsResponse,
     McpServerToolListResponse,
     McpServerToolSummary,
     SyncMcpServerRequest,
@@ -611,6 +617,25 @@ async def upsert_studio_mcp_server_override(
     return await mcp_servers_service.upsert_tenant_override(db, current_user, server_id, body)
 
 
+@router.get("/mcp-servers/{server_id}/tenants", response_model=McpServerTenantAssignmentsResponse)
+async def list_studio_mcp_server_tenants(
+    server_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_servers_service.list_mcp_server_tenants(db, current_user, server_id)
+
+
+@router.put("/mcp-servers/{server_id}/tenants", response_model=BulkAssignMcpTenantsResponse)
+async def bulk_assign_studio_mcp_server_tenants(
+    body: BulkAssignMcpTenantsRequest,
+    server_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_servers_service.bulk_assign_mcp_server_tenants(db, current_user, server_id, body)
+
+
 @router.delete("/mcp-servers/{server_id}", response_model=DeleteMcpServerResponse)
 async def delete_studio_mcp_server(
     server_id: str = Path(..., min_length=1, max_length=36),
@@ -668,6 +693,16 @@ async def list_studio_mcp_server_tools(
     return await mcp_discovery_service.list_mcp_server_tools(db, current_user, server_id, customer_id)
 
 
+@router.post("/mcp-servers/{server_id}/tools/bulk-toggle", response_model=BulkToggleMcpToolsResponse)
+async def bulk_toggle_studio_mcp_server_tools(
+    body: BulkToggleMcpToolsRequest,
+    server_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_discovery_service.bulk_toggle_mcp_server_tools(db, current_user, server_id, body)
+
+
 @router.patch("/mcp-servers/{server_id}/tools/{tool_id}", response_model=McpServerToolSummary)
 async def toggle_studio_mcp_server_tool(
     body: ToggleMcpToolRequest,
@@ -716,6 +751,15 @@ async def list_studio_mcp_server_resources(
     db: AsyncSession = Depends(get_db),
 ):
     return await mcp_discovery_service.list_mcp_server_resources(db, current_user, server_id, customer_id)
+
+
+@router.get("/mcp-tools/available", response_model=AvailableMcpToolsResponse)
+async def list_studio_available_mcp_tools(
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_discovery_service.list_available_mcp_tools(db, current_user, customer_id)
 
 
 @router.get("/v2/tools", response_model=TenantToolListResponse)

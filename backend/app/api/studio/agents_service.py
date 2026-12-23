@@ -49,6 +49,14 @@ from app.api.studio.resource_schemas import (
 )
 from app.api.studio.approvals_service import create_pending_action
 from app.api.studio.context_resources_service import render_context_resource_content
+from app.api.studio.mcp_discovery_service import (
+    MCP_DESCRIPTION_MAX_CHARS,
+    build_mcp_llm_tool_name,
+    check_mcp_tool_availability,
+    execute_bound_mcp_tool,
+    sanitize_mcp_input_schema,
+    sanitize_mcp_text,
+)
 from app.api.studio.resources_service import (
     _resolve_tenant_id,
     execute_runnable_resource,
@@ -64,6 +72,10 @@ from app.models.db_models import (
     ContextResourceDB,
     CustomerDB,
     LLMProfileDB,
+    McpServerDB,
+    McpServerTenantOverrideDB,
+    McpServerToolDB,
+    McpServerToolTenantOverrideDB,
     NodeDB,
     TenantNodeConfigDB,
     TenantToolDB,
@@ -115,11 +127,14 @@ async def _validate_and_prepare_bindings(
     tenant_id: str,
     workflow_id: str,
     bindings: List[AgentToolBindingInput],
+    *,
+    existing_mcp_ids: Optional[set[str]] = None,
 ) -> List[AgentToolBindingDB]:
     """Validates every target belongs to tenant_id and respects RUNNABLE & versioning rules."""
     now = _now_iso()
     rows_to_add: List[AgentToolBindingDB] = []
     seen_targets = set()
+    existing_mcp_set = existing_mcp_ids or set()
 
     for b in bindings:
         dedup_key = (b.target_type, b.target_id)
@@ -166,6 +181,95 @@ async def _validate_and_prepare_bindings(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Workflow '{b.target_id}' not found",
                 )
+
+        elif b.target_type == "MCP_TOOL":
+            pinned_ver = None
+            t_row = (
+                await db.execute(
+                    select(
+                        McpServerToolDB.id,
+                        McpServerToolDB.server_id,
+                        McpServerToolDB.enabled_for_agent,
+                        McpServerToolDB.is_stale,
+                    ).where(McpServerToolDB.id == b.target_id)
+                )
+            ).mappings().first()
+            if not t_row:
+                if b.target_id in existing_mcp_set:
+                    # Keep pre-existing binding on agent update so Designer sees Unavailable badge
+                    rows_to_add.append(
+                        AgentToolBindingDB(
+                            customer_id=tenant_id,
+                            workflow_id=workflow_id,
+                            agent_node_id=DEFAULT_AGENT_NODE_ID,
+                            target_type=b.target_type,
+                            target_id=b.target_id,
+                            pinned_version_number=None,
+                            pin_strategy=b.pin_strategy,
+                            agent_locked_inputs=dict(b.agent_locked_inputs or {}),
+                            require_hitl=bool(b.require_hitl),
+                            sla_seconds_override=b.sla_seconds_override,
+                            usage_instructions_override=b.usage_instructions_override,
+                            is_enabled=bool(b.is_enabled),
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                    continue
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"MCP Tool '{b.target_id}' not found",
+                )
+
+            s_row = (
+                await db.execute(
+                    select(
+                        McpServerDB.id,
+                        McpServerDB.scope,
+                        McpServerDB.customer_id,
+                        McpServerDB.is_enabled,
+                        McpServerDB.health_status,
+                    ).where(McpServerDB.id == t_row["server_id"])
+                )
+            ).mappings().first()
+            if not s_row or (s_row["scope"] == "tenant" and str(s_row["customer_id"]) != str(tenant_id)):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"MCP Tool '{b.target_id}' not found",
+                )
+
+            if b.target_id not in existing_mcp_set:
+                srv_ov = None
+                tool_ov = None
+                if s_row["scope"] == "generic":
+                    srv_ov = (
+                        await db.execute(
+                            select(
+                                McpServerTenantOverrideDB.is_enabled,
+                                McpServerTenantOverrideDB.auth_mode,
+                                McpServerTenantOverrideDB.health_status,
+                            ).where(
+                                McpServerTenantOverrideDB.server_id == s_row["id"],
+                                McpServerTenantOverrideDB.customer_id == tenant_id,
+                            )
+                        )
+                    ).mappings().first()
+                    tool_ov = (
+                        await db.execute(
+                            select(McpServerToolTenantOverrideDB.enabled_for_agent).where(
+                                McpServerToolTenantOverrideDB.tool_id == t_row["id"],
+                                McpServerToolTenantOverrideDB.customer_id == tenant_id,
+                            )
+                        )
+                    ).mappings().first()
+                is_avail, refusal_reason, _ = check_mcp_tool_availability(
+                    server=s_row, tool=t_row, server_override=srv_ov, tool_override=tool_ov
+                )
+                if not is_avail:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=refusal_reason or f"MCP Tool '{b.target_id}' is not available",
+                    )
 
         rows_to_add.append(
             AgentToolBindingDB(
@@ -220,6 +324,7 @@ async def _hydrate_bindings_and_specs(
     tool_ids = [b["target_id"] for b in b_rows if b["target_type"] == "TENANT_TOOL"]
     res_ids = [b["target_id"] for b in b_rows if b["target_type"] == "TENANT_RESOURCE"]
     wf_ids = [b["target_id"] for b in b_rows if b["target_type"] == "WORKFLOW_AS_TOOL"]
+    mcp_tool_ids = [b["target_id"] for b in b_rows if b["target_type"] == "MCP_TOOL"]
 
     tools_map: Dict[str, Dict[str, Any]] = {}
     parent_res_ids: List[str] = list(res_ids)
@@ -309,6 +414,77 @@ async def _hydrate_bindings_and_specs(
             )
         ).mappings().all()
         wf_map = {w["id"]: dict(w) for w in w_rows}
+
+    mcp_tools_map: Dict[str, Dict[str, Any]] = {}
+    mcp_servers_map: Dict[str, Dict[str, Any]] = {}
+    mcp_srv_ovs: Dict[str, Dict[str, Any]] = {}
+    mcp_tool_ovs: Dict[str, Dict[str, Any]] = {}
+    if mcp_tool_ids:
+        mt_rows = (
+            await db.execute(
+                select(
+                    McpServerToolDB.id,
+                    McpServerToolDB.server_id,
+                    McpServerToolDB.name,
+                    McpServerToolDB.description,
+                    McpServerToolDB.input_schema,
+                    McpServerToolDB.schema_hash,
+                    McpServerToolDB.enabled_for_agent,
+                    McpServerToolDB.is_stale,
+                ).where(McpServerToolDB.id.in_(mcp_tool_ids))
+            )
+        ).mappings().all()
+        mcp_tools_map = {str(mt["id"]): dict(mt) for mt in mt_rows}
+        mcp_srv_ids = list({str(mt["server_id"]) for mt in mt_rows})
+        if mcp_srv_ids:
+            ms_rows = (
+                await db.execute(
+                    select(
+                        McpServerDB.id,
+                        McpServerDB.scope,
+                        McpServerDB.customer_id,
+                        McpServerDB.slug,
+                        McpServerDB.name,
+                        McpServerDB.is_enabled,
+                        McpServerDB.health_status,
+                    ).where(McpServerDB.id.in_(mcp_srv_ids))
+                )
+            ).mappings().all()
+            mcp_servers_map = {str(ms["id"]): dict(ms) for ms in ms_rows}
+            generic_srv_ids = [str(ms["id"]) for ms in ms_rows if ms["scope"] == "generic"]
+            if generic_srv_ids:
+                sov_rows = (
+                    await db.execute(
+                        select(
+                            McpServerTenantOverrideDB.server_id,
+                            McpServerTenantOverrideDB.is_enabled,
+                            McpServerTenantOverrideDB.auth_mode,
+                            McpServerTenantOverrideDB.health_status,
+                        ).where(
+                            McpServerTenantOverrideDB.server_id.in_(generic_srv_ids),
+                            McpServerTenantOverrideDB.customer_id == tenant_id,
+                        )
+                    )
+                ).mappings().all()
+                mcp_srv_ovs = {str(o["server_id"]): dict(o) for o in sov_rows}
+                generic_t_ids = [
+                    str(mt["id"])
+                    for mt in mt_rows
+                    if mcp_servers_map.get(str(mt["server_id"]), {}).get("scope") == "generic"
+                ]
+                if generic_t_ids:
+                    tov_rows = (
+                        await db.execute(
+                            select(
+                                McpServerToolTenantOverrideDB.tool_id,
+                                McpServerToolTenantOverrideDB.enabled_for_agent,
+                            ).where(
+                                McpServerToolTenantOverrideDB.tool_id.in_(generic_t_ids),
+                                McpServerToolTenantOverrideDB.customer_id == tenant_id,
+                            )
+                        )
+                    ).mappings().all()
+                    mcp_tool_ovs = {str(o["tool_id"]): dict(o) for o in tov_rows}
 
     ver_map: Dict[Tuple[str, int], Dict[str, Any]] = {}
     if tool_ids:
@@ -514,6 +690,103 @@ async def _hydrate_bindings_and_specs(
                             "name": slug,
                             "description": b["usage_instructions_override"] or w["description"] or f"Run workflow {w['name']}",
                             "parameters": {"type": "object", "properties": {}, "required": []},
+                        },
+                        "x_hitl_required": effective_hitl,
+                        "x_sla_seconds": effective_sla,
+                    }
+                )
+
+        elif b["target_type"] == "MCP_TOOL":
+            t = mcp_tools_map.get(b["target_id"])
+            srv = mcp_servers_map.get(str(t["server_id"])) if t else None
+            if not t or not srv or (srv["scope"] == "tenant" and str(srv["customer_id"]) != str(tenant_id)):
+                effective_hitl = bool(b["require_hitl"])
+                details.append(
+                    AgentToolBindingDetail(
+                        id=b["id"],
+                        target_type="MCP_TOOL",
+                        target_id=b["target_id"],
+                        target_name="Removed MCP Tool",
+                        target_slug=f"mcp_removed_{b['target_id'][:8]}",
+                        target_description="This MCP tool or server is no longer available.",
+                        category_label="MCP · Unavailable",
+                        require_hitl=effective_hitl,
+                        effective_hitl_required=effective_hitl,
+                        sla_seconds_override=b["sla_seconds_override"],
+                        effective_sla_seconds=b["sla_seconds_override"]
+                        or (DEFAULT_TENANT_SLA_SECONDS if effective_hitl else None),
+                        agent_locked_inputs=locked_inputs,
+                        usage_instructions_override=b["usage_instructions_override"],
+                        is_enabled=bool(b["is_enabled"]),
+                        is_available=False,
+                    )
+                )
+                continue
+
+            srv_ov = mcp_srv_ovs.get(str(srv["id"])) if srv["scope"] == "generic" else None
+            t_ov = mcp_tool_ovs.get(str(t["id"])) if srv["scope"] == "generic" else None
+            live_avail, _, _ = check_mcp_tool_availability(
+                server=srv, tool=t, server_override=srv_ov, tool_override=t_ov
+            )
+            is_avail = bool(b["is_enabled"]) and live_avail
+            llm_name = build_mcp_llm_tool_name(srv["scope"], srv["slug"], t["name"])
+            clean_schema = sanitize_mcp_input_schema(
+                t["input_schema"] if isinstance(t["input_schema"], dict) else {}
+            )
+            raw_props = dict(clean_schema.get("properties") or {})
+            raw_req = list(clean_schema.get("required") or [])
+            llm_props = {k: v for k, v in raw_props.items() if k not in locked_keys}
+            llm_req = [k for k in raw_req if k not in locked_keys]
+            effective_hitl = bool(b["require_hitl"])
+            effective_sla = b["sla_seconds_override"] or (
+                DEFAULT_TENANT_SLA_SECONDS if effective_hitl else None
+            )
+            clean_desc = sanitize_mcp_text(t["description"], max_len=MCP_DESCRIPTION_MAX_CHARS) or None
+
+            details.append(
+                AgentToolBindingDetail(
+                    id=b["id"],
+                    target_type="MCP_TOOL",
+                    target_id=str(t["id"]),
+                    target_name=str(t["name"]),
+                    target_slug=llm_name,
+                    target_description=clean_desc,
+                    category_label=f"MCP · {srv['name']}",
+                    author_name="Generic MCP" if srv["scope"] == "generic" else "Tenant MCP",
+                    pinned_version_number=None,
+                    latest_version_number=None,
+                    has_newer_version=False,
+                    pin_strategy=b["pin_strategy"],
+                    risk_level="READ_ONLY",
+                    tool_hitl_policy="OPTIONAL",
+                    require_hitl=effective_hitl,
+                    effective_hitl_required=effective_hitl,
+                    sla_seconds_override=b["sla_seconds_override"],
+                    effective_sla_seconds=effective_sla,
+                    agent_locked_inputs=locked_inputs,
+                    exposed_param_names=list(raw_props.keys()),
+                    llm_visible_param_names=list(llm_props.keys()),
+                    usage_instructions_override=b["usage_instructions_override"],
+                    is_enabled=bool(b["is_enabled"]),
+                    is_available=is_avail,
+                )
+            )
+            if is_avail:
+                desc = sanitize_mcp_text(
+                    b["usage_instructions_override"] or t["description"] or f"Execute {t['name']}",
+                    max_len=MCP_DESCRIPTION_MAX_CHARS,
+                )
+                llm_specs.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": llm_name,
+                            "description": desc,
+                            "parameters": {
+                                "type": "object",
+                                "properties": llm_props,
+                                "required": llm_req,
+                            },
                         },
                         "x_hitl_required": effective_hitl,
                         "x_sla_seconds": effective_sla,
@@ -804,13 +1077,26 @@ async def update_agent(
     wf.updated_at = _now_iso()
 
     if payload.tool_bindings is not None:
+        existing_mcp_ids = set(
+            (
+                await db.execute(
+                    select(AgentToolBindingDB.target_id).where(
+                        AgentToolBindingDB.workflow_id == agent_id,
+                        AgentToolBindingDB.customer_id == tenant_id,
+                        AgentToolBindingDB.target_type == "MCP_TOOL",
+                    )
+                )
+            ).scalars().all()
+        )
+        new_rows = await _validate_and_prepare_bindings(
+            db, tenant_id, agent_id, payload.tool_bindings, existing_mcp_ids=existing_mcp_ids
+        )
         await db.execute(
             delete(AgentToolBindingDB).where(
                 AgentToolBindingDB.workflow_id == agent_id,
                 AgentToolBindingDB.customer_id == tenant_id,
             )
         )
-        new_rows = await _validate_and_prepare_bindings(db, tenant_id, agent_id, payload.tool_bindings)
         for r in new_rows:
             db.add(r)
 
@@ -1095,11 +1381,27 @@ async def _execute_bound_tool(
     tenant_id: str,
     binding: AgentToolBindingDetail,
     proposed_inputs: Dict[str, Any],
+    locked_inputs: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, Any, str]:
     """
-    Executes a bound Tier-2 tool against its live Base Node (HITL already checked by caller).
+    Executes a bound Tier-2 tool against its live Base Node or bound external MCP tool
+    (HITL already checked by caller).
     Falls back to runtime payload resolution if Base Node is not loaded in an isolated mock test.
     """
+    if binding.target_type == "MCP_TOOL":
+        try:
+            return await execute_bound_mcp_tool(
+                db=db,
+                current_user=current_user,
+                tenant_id=tenant_id,
+                mcp_tool_id=binding.target_id,
+                runtime_inputs=proposed_inputs,
+                locked_inputs=locked_inputs,
+                origin="agent",
+            )
+        except HTTPException as he:
+            return "ERROR", {"error": str(he.detail)}, f"MCP tool rejected ({he.status_code}): {he.detail}"
+
     if binding.target_type == "TENANT_RESOURCE":
         try:
             exec_res = await execute_runnable_resource(
@@ -1358,11 +1660,19 @@ async def _pause_for_hitl(
     iteration: int,
     state: _AgentRunState,
     thought: str,
+    locked_inputs: Optional[Dict[str, Any]] = None,
     extra_metadata: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Create a PendingAction approval record and pause the agent run before executing a gated tool."""
     state.paused_for_hitl = True
     effective_sla = binding.effective_sla_seconds or DEFAULT_TENANT_SLA_SECONDS
+    pause_context_snapshot: Dict[str, Any] = {
+        "target_type": binding.target_type,
+        "agent_locked_inputs": dict(locked_inputs or {}),
+    }
+    if binding.target_type == "MCP_TOOL":
+        pause_context_snapshot["mcp_tool_id"] = binding.target_id
+
     created_pa = await create_pending_action(
         db,
         current_user,
@@ -1377,6 +1687,7 @@ async def _pause_for_hitl(
             tool_version_number=binding.pinned_version_number,
             summary=f"{binding.target_name} requested by {cfg.name}: \"{user_message[:140]}\"",
             proposed_payload=proposed,
+            context_snapshot=pause_context_snapshot,
             sla_seconds=effective_sla,
             customer_id=cfg.customer_id,
         ),
@@ -1424,12 +1735,13 @@ async def _run_tool_and_record(
     iteration: int,
     state: _AgentRunState,
     thought: str,
+    locked_inputs: Optional[Dict[str, Any]] = None,
     extra_metadata: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Execute one bound tool live, record latency/step/trace, and return its text observation."""
     tool_t0 = time.perf_counter()
     step_status, tool_output, obs = await _execute_bound_tool(
-        db, current_user, cfg.customer_id, binding, proposed
+        db, current_user, cfg.customer_id, binding, proposed, locked_inputs=locked_inputs
     )
     tool_dt = (time.perf_counter() - tool_t0) * 1000.0
     state.tool_latency_ms += tool_dt
@@ -1571,6 +1883,7 @@ async def _run_llm_loop(
                     iteration=iteration,
                     state=state,
                     thought=f"LLM chose '{binding.target_name}' which requires Human Approval (HITL).",
+                    locked_inputs=pinned,
                     extra_metadata=param_trace_meta,
                 )
                 break
@@ -1584,6 +1897,7 @@ async def _run_llm_loop(
                 iteration=iteration,
                 state=state,
                 thought=f"LLM invoked '{binding.target_name}' (v{binding.pinned_version_number or 1}).",
+                locked_inputs=pinned,
                 extra_metadata=param_trace_meta,
             )
             llm_messages.append({"role": "tool", "name": slug, "content": obs})
@@ -1724,6 +2038,7 @@ async def _run_deterministic_fallback(
                 iteration=idx,
                 state=state,
                 thought=f"Tool '{b.target_name}' matches user request and requires Human Approval (HITL).",
+                locked_inputs=pinned,
                 extra_metadata=param_trace_meta,
             )
             break
@@ -1737,6 +2052,7 @@ async def _run_deterministic_fallback(
             iteration=idx,
             state=state,
             thought=f"Invoking '{b.target_name}' (v{b.pinned_version_number or 1}) to fulfill request.",
+            locked_inputs=pinned,
             extra_metadata={"match_mode": "keyword" if scored else "default_first_tool", **param_trace_meta},
         )
         # Stop after the clear top-scoring intent tool to avoid unnecessary secondary mutations.

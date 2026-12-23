@@ -21,12 +21,16 @@ from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.studio.mcp_server_schemas import (
+    BulkAssignMcpTenantsRequest,
+    BulkAssignMcpTenantsResponse,
     CreateMcpServerRequest,
     DeleteMcpServerResponse,
     McpAuditLogListResponse,
     McpAuditLogSummary,
     McpServerListResponse,
     McpServerSummary,
+    McpServerTenantAssignmentSummary,
+    McpServerTenantAssignmentsResponse,
     TenantOverrideRequest,
     ToggleMcpServerRequest,
     UpdateMcpServerRequest,
@@ -40,6 +44,7 @@ from app.models.db_models import (
     McpServerResourceDB,
     McpServerTenantOverrideDB,
     McpServerToolDB,
+    McpServerToolTenantOverrideDB,
 )
 
 SLUG_RE = re.compile(r"^[a-z][a-z0-9_-]{1,127}$")
@@ -859,6 +864,214 @@ async def toggle_mcp_server(
         opted_in_count=None,
         redact_sensitive=False,
     )
+
+
+async def list_mcp_server_tenants(
+    db: AsyncSession,
+    current_user: User,
+    server_id: str,
+) -> McpServerTenantAssignmentsResponse:
+    """System Admin: list all tenants and their opt-in / tool-enablement status for a generic MCP server."""
+    if not _is_sys_admin(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only System Admin can manage tenant assignments for generic MCP servers",
+        )
+    rec = await _get_server_or_404(db, server_id)
+    if rec.scope != "generic":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Tenant assignments apply only to generic MCP servers",
+        )
+
+    customers = (
+        await db.execute(
+            select(CustomerDB.id, CustomerDB.name, CustomerDB.domain).order_by(CustomerDB.name.asc())
+        )
+    ).mappings().all()
+
+    overrides = (
+        await db.execute(
+            select(
+                McpServerTenantOverrideDB.customer_id,
+                McpServerTenantOverrideDB.is_enabled,
+                McpServerTenantOverrideDB.auth_mode,
+                McpServerTenantOverrideDB.auth_secret_encrypted,
+                McpServerTenantOverrideDB.health_status,
+                McpServerTenantOverrideDB.last_error,
+            ).where(McpServerTenantOverrideDB.server_id == rec.id)
+        )
+    ).mappings().all()
+    ov_by_cid = {str(o["customer_id"]): dict(o) for o in overrides}
+
+    non_stale_tools = (
+        await db.execute(
+            select(McpServerToolDB.id, McpServerToolDB.enabled_for_agent).where(
+                McpServerToolDB.server_id == rec.id,
+                McpServerToolDB.is_stale.is_(False),
+            )
+        )
+    ).mappings().all()
+    total_tools_count = len(non_stale_tools)
+    globally_enabled_tool_ids = {
+        str(t["id"]) for t in non_stale_tools if bool(t["enabled_for_agent"])
+    }
+
+    enabled_tool_counts: Dict[str, int] = {}
+    if globally_enabled_tool_ids:
+        t_ovs = (
+            await db.execute(
+                select(
+                    McpServerToolTenantOverrideDB.customer_id,
+                    func.count(McpServerToolTenantOverrideDB.id),
+                )
+                .where(
+                    McpServerToolTenantOverrideDB.tool_id.in_(list(globally_enabled_tool_ids)),
+                    McpServerToolTenantOverrideDB.enabled_for_agent.is_(True),
+                )
+                .group_by(McpServerToolTenantOverrideDB.customer_id)
+            )
+        ).all()
+        enabled_tool_counts = {str(cid): int(cnt) for cid, cnt in t_ovs}
+
+    items: List[McpServerTenantAssignmentSummary] = []
+    for c in customers:
+        cid = str(c["id"])
+        ov = ov_by_cid.get(cid)
+        items.append(
+            McpServerTenantAssignmentSummary(
+                customer_id=cid,
+                customer_name=str(c["name"] or cid),
+                customer_domain=c["domain"],
+                is_enabled=bool(ov["is_enabled"]) if ov else False,
+                auth_mode=ov["auth_mode"] if ov else "inherit",
+                has_override_secret=bool(ov["auth_secret_encrypted"]) if ov else False,
+                health_status=(ov["health_status"] if ov else rec.health_status) or "untested",
+                last_error=(ov["last_error"] if ov else rec.last_error),
+                enabled_tools_count=enabled_tool_counts.get(cid, 0),
+                total_tools_count=total_tools_count,
+            )
+        )
+
+    return McpServerTenantAssignmentsResponse(
+        server_id=rec.id,
+        server_name=rec.name,
+        global_enabled=bool(rec.is_enabled),
+        items=items,
+        total=len(items),
+    )
+
+
+async def bulk_assign_mcp_server_tenants(
+    db: AsyncSession,
+    current_user: User,
+    server_id: str,
+    payload: BulkAssignMcpTenantsRequest,
+) -> BulkAssignMcpTenantsResponse:
+    """System Admin: attach/detach a generic MCP server across one or more tenants."""
+    if not _is_sys_admin(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only System Admin can manage tenant assignments for generic MCP servers",
+        )
+    rec = await _get_server_or_404(db, server_id)
+    if rec.scope != "generic":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Tenant assignments apply only to generic MCP servers",
+        )
+
+    enabling_any = any(item.is_enabled for item in payload.assignments)
+    if enabling_any and not (payload.reason and payload.reason.strip()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Audit reason is required when enabling a generic MCP server for tenant(s)",
+        )
+
+    target_cids = list({item.customer_id for item in payload.assignments})
+    valid_cids = set(
+        (
+            await db.execute(select(CustomerDB.id).where(CustomerDB.id.in_(target_cids)))
+        ).scalars().all()
+    )
+    existing_ovs = {
+        str(o.customer_id): o
+        for o in (
+            await db.execute(
+                select(McpServerTenantOverrideDB).where(
+                    McpServerTenantOverrideDB.server_id == rec.id,
+                    McpServerTenantOverrideDB.customer_id.in_(target_cids),
+                )
+            )
+        ).scalars().all()
+    }
+
+    now = _now_iso()
+    updated = 0
+    skipped: List[Dict[str, str]] = []
+
+    for item in payload.assignments:
+        cid = str(item.customer_id)
+        if cid not in valid_cids:
+            skipped.append({"customer_id": cid, "reason": "Tenant not found"})
+            continue
+
+        ov = existing_ovs.get(cid)
+        prev = bool(ov.is_enabled) if ov is not None else False
+        if prev == item.is_enabled:
+            continue
+
+        if item.is_enabled:
+            eff_health = ov.health_status if ov is not None else rec.health_status
+            if eff_health == "error":
+                skipped.append({"customer_id": cid, "reason": "Health status is 'error'"})
+                continue
+            eff_auth_type = (
+                ov.auth_type if (ov and ov.auth_mode == "override" and ov.auth_type) else rec.auth_type
+            )
+            eff_has_secret = (
+                bool(ov.auth_secret_encrypted)
+                if (ov and ov.auth_mode == "override")
+                else bool(rec.auth_secret_encrypted)
+            )
+            if eff_auth_type != "none" and not eff_has_secret:
+                skipped.append({"customer_id": cid, "reason": "Missing auth secret / override"})
+                continue
+
+        if ov is None:
+            ov = McpServerTenantOverrideDB(
+                server_id=rec.id,
+                customer_id=cid,
+                is_enabled=item.is_enabled,
+                auth_mode="inherit",
+                updated_by=str(current_user.id) if current_user.id is not None else None,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(ov)
+            existing_ovs[cid] = ov
+        else:
+            ov.is_enabled = item.is_enabled
+            ov.updated_by = str(current_user.id) if current_user.id is not None else None
+            ov.updated_at = now
+
+        _write_audit(
+            db,
+            server_id=rec.id,
+            server_slug=rec.slug,
+            server_scope=rec.scope,
+            customer_id=cid,
+            actor=current_user,
+            action="server.tenant_toggled",
+            reason=payload.reason,
+            diff={"is_enabled": {"from": prev, "to": item.is_enabled}},
+        )
+        updated += 1
+
+    if updated > 0:
+        await db.commit()
+
+    return BulkAssignMcpTenantsResponse(server_id=rec.id, updated=updated, skipped=skipped)
 
 
 async def upsert_tenant_override(

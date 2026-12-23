@@ -693,26 +693,66 @@ async def decide_pending_action(
             outcome=payload.decision.lower(),
             decision_output=decision_output,
         )
-    elif rec.action_type == "RUNTIME_EXECUTION" and payload.decision == "APPROVED" and rec.tool_id:
-        from app.api.studio.resources_service import execute_v2_tool
+    elif rec.action_type == "RUNTIME_EXECUTION" and payload.decision == "APPROVED":
+        snap = dict(rec.context_snapshot or {})
+        locked_inputs = (
+            dict(snap.get("agent_locked_inputs") or {})
+            if isinstance(snap.get("agent_locked_inputs"), dict)
+            else {}
+        )
+        approved_inputs = dict(
+            rec.modified_payload if rec.modified_payload is not None else (rec.proposed_payload or {})
+        )
+        # Security invariant: Designer-pinned agent_locked_inputs unconditionally override
+        # even approver-modified payloads on HITL resume.
+        if locked_inputs:
+            approved_inputs = {**approved_inputs, **locked_inputs}
 
-        approved_inputs = dict(rec.modified_payload if rec.modified_payload is not None else (rec.proposed_payload or {}))
-        try:
-            exec_res = await execute_v2_tool(
-                db=db,
-                current_user=current_user,
-                tool_id=rec.tool_id,
-                runtime_inputs=approved_inputs,
-                version_number=rec.tool_version_number,
-                requested_customer_id=tenant_id,
-                source="hitl_approved",
-                bypass_hitl=True,
-            )
-            execution_result = exec_res.model_dump()
-        except HTTPException as he:
-            execution_result = {"status": "skipped", "detail": str(he.detail)}
-        except Exception as exc:
-            execution_result = {"status": "failed", "error": str(exc)}
+        if snap.get("target_type") == "MCP_TOOL" and snap.get("mcp_tool_id"):
+            from app.api.studio.mcp_discovery_service import execute_bound_mcp_tool
+
+            try:
+                exec_status, exec_output, exec_obs = await execute_bound_mcp_tool(
+                    db=db,
+                    current_user=current_user,
+                    tenant_id=tenant_id,
+                    mcp_tool_id=str(snap["mcp_tool_id"]),
+                    runtime_inputs=approved_inputs,
+                    locked_inputs=locked_inputs,
+                    origin="hitl_approved",
+                )
+                execution_result = {
+                    "status": "completed" if exec_status == "COMPLETED" else "failed",
+                    "tool_id": str(snap["mcp_tool_id"]),
+                    "tool_slug": rec.tool_slug,
+                    "output": exec_output,
+                    "observation": exec_obs,
+                }
+                if exec_status != "COMPLETED" and isinstance(exec_output, dict):
+                    execution_result["error"] = exec_output.get("error")
+            except HTTPException as he:
+                execution_result = {"status": "skipped", "detail": str(he.detail)}
+            except Exception as exc:
+                execution_result = {"status": "failed", "error": str(exc)}
+        elif rec.tool_id:
+            from app.api.studio.resources_service import execute_v2_tool
+
+            try:
+                exec_res = await execute_v2_tool(
+                    db=db,
+                    current_user=current_user,
+                    tool_id=rec.tool_id,
+                    runtime_inputs=approved_inputs,
+                    version_number=rec.tool_version_number,
+                    requested_customer_id=tenant_id,
+                    source="hitl_approved",
+                    bypass_hitl=True,
+                )
+                execution_result = exec_res.model_dump()
+            except HTTPException as he:
+                execution_result = {"status": "skipped", "detail": str(he.detail)}
+            except Exception as exc:
+                execution_result = {"status": "failed", "error": str(exc)}
 
     summary = _row_to_summary(_rec_to_dict(rec), now, {}, current_user)
     summary.execution_result = execution_result

@@ -1295,6 +1295,7 @@ class McpServerToolDB(Base):
     id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
     server_id = Column(String(36), ForeignKey("mcp_servers.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String(255), nullable=False, index=True)
+    category = Column(String(128), nullable=True, index=True)
     description = Column(Text, nullable=True)
     input_schema = Column(JSON, nullable=True, default=dict)
     schema_hash = Column(String(64), nullable=False)

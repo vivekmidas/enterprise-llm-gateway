@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -27,6 +28,10 @@ from app.api.studio.mcp_http_client import (
     scrub_secret,
 )
 from app.api.studio.mcp_server_schemas import (
+    AvailableMcpToolsResponse,
+    AvailableMcpToolSummary,
+    BulkToggleMcpToolsRequest,
+    BulkToggleMcpToolsResponse,
     DeleteMcpToolResponse,
     McpServerResourceListResponse,
     McpServerResourceSummary,
@@ -285,6 +290,25 @@ async def test_mcp_server_connection(
     )
 
 
+def _extract_mcp_tool_category(item: Dict[str, Any]) -> Optional[str]:
+    """Extract optional category/tag metadata sent by upstream MCP servers without affecting schema_hash."""
+    raw: Any = item.get("category")
+    if not raw and isinstance(item.get("annotations"), dict):
+        raw = item["annotations"].get("category")
+    if not raw and isinstance(item.get("_meta"), dict):
+        raw = item["_meta"].get("category")
+    if not raw and isinstance(item.get("tags"), list) and item["tags"]:
+        raw = item["tags"][0]
+    if not raw and isinstance(item.get("annotations"), dict):
+        ann_tags = item["annotations"].get("tags")
+        if isinstance(ann_tags, list) and ann_tags:
+            raw = ann_tags[0]
+    if not isinstance(raw, str):
+        return None
+    cleaned = sanitize_mcp_text(raw.strip(), max_len=128).strip()
+    return cleaned or None
+
+
 async def _apply_sync_results(
     db: AsyncSession,
     rec: McpServerDB,
@@ -312,6 +336,7 @@ async def _apply_sync_results(
         if len(json.dumps(raw_schema, separators=(",", ":")).encode("utf-8")) > MAX_SCHEMA_BYTES:
             raw_schema = {"type": "object", "_truncated": True}
         new_hash = compute_schema_hash(raw_schema)
+        category = _extract_mcp_tool_category(item)
 
         existing = existing_tools.get(name)
         if existing is None:
@@ -319,6 +344,7 @@ async def _apply_sync_results(
                 McpServerToolDB(
                     server_id=rec.id,
                     name=name,
+                    category=category,
                     description=desc,
                     input_schema=raw_schema,
                     schema_hash=new_hash,
@@ -334,6 +360,7 @@ async def _apply_sync_results(
         else:
             was_stale = existing.is_stale
             hash_changed = existing.schema_hash != new_hash
+            existing.category = category
             existing.description = desc
             existing.input_schema = raw_schema
             existing.is_stale = False
@@ -693,6 +720,7 @@ async def list_mcp_server_tools(
                 id=t.id,
                 server_id=t.server_id,
                 name=t.name,
+                category=t.category,
                 description=t.description,
                 input_schema=dict(t.input_schema or {}),
                 schema_hash=t.schema_hash,
@@ -820,6 +848,7 @@ async def toggle_mcp_server_tool(
         id=tool.id,
         server_id=tool.server_id,
         name=tool.name,
+        category=tool.category,
         description=tool.description,
         input_schema=dict(tool.input_schema or {}),
         schema_hash=tool.schema_hash,
@@ -835,6 +864,110 @@ async def toggle_mcp_server_tool(
         created_at=tool.created_at,
         updated_at=tool.updated_at,
     )
+
+
+async def bulk_toggle_mcp_server_tools(
+    db: AsyncSession,
+    current_user: User,
+    server_id: str,
+    payload: BulkToggleMcpToolsRequest,
+) -> BulkToggleMcpToolsResponse:
+    """Bulk enable/disable MCP tools atomically, respecting stale & generic dual-gate checks."""
+    rec, tenant_id, _ = await _load_server_and_context(db, current_user, server_id, payload.customer_id)
+    if payload.enabled_for_agent is None and payload.exposed_via_gateway is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide enabled_for_agent and/or exposed_via_gateway",
+        )
+
+    target_ids = list(dict.fromkeys(payload.tool_ids))
+    tools = (
+        await db.execute(
+            select(McpServerToolDB).where(
+                McpServerToolDB.server_id == rec.id,
+                McpServerToolDB.id.in_(target_ids),
+            )
+        )
+    ).scalars().all()
+    tools_by_id = {str(t.id): t for t in tools}
+
+    is_tenant_on_generic = rec.scope == "generic" and tenant_id is not None
+    existing_ovs: Dict[str, McpServerToolTenantOverrideDB] = {}
+    if is_tenant_on_generic and tools_by_id:
+        ov_rows = (
+            await db.execute(
+                select(McpServerToolTenantOverrideDB).where(
+                    McpServerToolTenantOverrideDB.tool_id.in_(list(tools_by_id.keys())),
+                    McpServerToolTenantOverrideDB.customer_id == tenant_id,
+                )
+            )
+        ).scalars().all()
+        existing_ovs = {str(o.tool_id): o for o in ov_rows}
+
+    now = _now_iso()
+    updated = 0
+    skipped = 0
+
+    for tid in target_ids:
+        tool = tools_by_id.get(tid)
+        if not tool:
+            skipped += 1
+            continue
+        if tool.is_stale and (payload.enabled_for_agent is True or payload.exposed_via_gateway is True):
+            skipped += 1
+            continue
+
+        if is_tenant_on_generic:
+            assert tenant_id is not None
+            if payload.enabled_for_agent is True and not tool.enabled_for_agent:
+                skipped += 1
+                continue
+            if payload.exposed_via_gateway is True and not tool.exposed_via_gateway:
+                skipped += 1
+                continue
+            t_ov = existing_ovs.get(tid)
+            if t_ov is None:
+                t_ov = McpServerToolTenantOverrideDB(
+                    tool_id=tool.id,
+                    customer_id=tenant_id,
+                    enabled_for_agent=False,
+                    exposed_via_gateway=False,
+                )
+                db.add(t_ov)
+                existing_ovs[tid] = t_ov
+            if payload.enabled_for_agent is not None:
+                t_ov.enabled_for_agent = payload.enabled_for_agent
+            if payload.exposed_via_gateway is not None:
+                t_ov.exposed_via_gateway = payload.exposed_via_gateway
+            t_ov.updated_by = str(current_user.id)
+            t_ov.updated_at = now
+        else:
+            if payload.enabled_for_agent is not None:
+                tool.enabled_for_agent = payload.enabled_for_agent
+            if payload.exposed_via_gateway is not None:
+                tool.exposed_via_gateway = payload.exposed_via_gateway
+            tool.updated_at = now
+        updated += 1
+
+    if updated > 0:
+        _write_audit(
+            db,
+            server_id=rec.id,
+            server_slug=rec.slug,
+            server_scope=rec.scope,
+            customer_id=tenant_id,
+            actor=current_user,
+            action="tools.bulk_toggled",
+            diff={
+                "updated": updated,
+                "skipped": skipped,
+                "enabled_for_agent": payload.enabled_for_agent,
+                "exposed_via_gateway": payload.exposed_via_gateway,
+            },
+        )
+        await db.commit()
+
+    return BulkToggleMcpToolsResponse(server_id=rec.id, updated=updated, skipped=skipped)
 
 
 async def delete_stale_mcp_tool(
@@ -1082,3 +1215,457 @@ async def start_mcp_auto_sync_loop(session_factory, poll_interval_s: int = 300) 
             await run_due_auto_syncs(session_factory)
         except Exception as exc:
             logger.warning("mcp_auto_sync_loop_error err=%s", exc)
+
+
+# ==============================================================================
+# STORY-MCP-004 (Issue #13): Agent MCP Tool Naming, Live Gate, Picker & Exec
+# ==============================================================================
+
+MCP_DESCRIPTION_MAX_CHARS = 1000
+MCP_OBSERVATION_MAX_CHARS = 2000
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_NON_LLM_TOOL_CHAR_RE = re.compile(r"[^a-zA-Z0-9_-]")
+
+
+def build_mcp_llm_tool_name(scope: str, server_slug: str, tool_name: str) -> str:
+    """
+    Build a collision-free LLM function name matching `^[a-zA-Z0-9_-]{1,64}$`.
+    Uses `mcp_g_<server_slug>__<tool_name>` / `mcp_t_<server_slug>__<tool_name>`,
+    appending a deterministic 6-char SHA-256 suffix when normalized or > 64 chars.
+    """
+    prefix = "mcp_g_" if scope == "generic" else "mcp_t_"
+    raw = f"{prefix}{server_slug}__{tool_name}"
+    normalized = _NON_LLM_TOOL_CHAR_RE.sub("_", raw)
+    if normalized == raw and 1 <= len(normalized) <= 64:
+        return normalized
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:6]
+    stem = (normalized or prefix)[:57]
+    return f"{stem}_{digest}"
+
+
+def sanitize_mcp_text(
+    text: Optional[str],
+    *,
+    max_len: int,
+    secret: Optional[str] = None,
+) -> str:
+    """Scrub secrets, strip control characters, and enforce prompt-injection length caps."""
+    if not text:
+        return ""
+    cleaned = scrub_secret(str(text), secret) if secret else str(text)
+    cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
+    if len(cleaned) > max_len:
+        return cleaned[:max_len]
+    return cleaned
+
+
+def sanitize_mcp_value(value: Any, *, secret: Optional[str] = None, _depth: int = 0) -> Any:
+    """Recursively scrub secrets and control chars from MCP JSON payloads."""
+    if _depth > 8 or value is None:
+        return value
+    if isinstance(value, str):
+        cleaned = scrub_secret(value, secret) if secret else value
+        return _CONTROL_CHARS_RE.sub("", cleaned)
+    if isinstance(value, list):
+        return [sanitize_mcp_value(v, secret=secret, _depth=_depth + 1) for v in value]
+    if isinstance(value, dict):
+        return {k: sanitize_mcp_value(v, secret=secret, _depth=_depth + 1) for k, v in value.items()}
+    return value
+
+
+def sanitize_mcp_input_schema(schema: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Return a clean copy of an MCP JSON schema with property descriptions capped/sanitized."""
+    base = dict(schema or {})
+    if not base:
+        return {"type": "object", "properties": {}, "required": []}
+    props = base.get("properties")
+    if isinstance(props, dict):
+        clean_props: Dict[str, Any] = {}
+        for k, v in props.items():
+            if isinstance(v, dict):
+                v_copy = dict(v)
+                if isinstance(v_copy.get("description"), str):
+                    v_copy["description"] = sanitize_mcp_text(v_copy["description"], max_len=500)
+                clean_props[k] = v_copy
+            else:
+                clean_props[k] = v
+        base["properties"] = clean_props
+    return base
+
+
+def _get_field(obj: Any, name: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def check_mcp_tool_availability(
+    *,
+    server: Any,
+    tool: Any,
+    server_override: Any = None,
+    tool_override: Any = None,
+) -> Tuple[bool, Optional[str], str]:
+    """
+    Fail-closed availability check shared by picker API, agent hydration, and live execution.
+    Returns (is_available, refusal_reason, effective_health_status).
+    """
+    if server is None or tool is None:
+        return False, "MCP tool or server not found", "error"
+
+    scope = _get_field(server, "scope", "tenant")
+    server_enabled = bool(_get_field(server, "is_enabled", False))
+    global_health = str(_get_field(server, "health_status", "untested") or "untested")
+
+    if scope == "generic":
+        if server_override is None or not bool(_get_field(server_override, "is_enabled", False)):
+            return False, "Generic MCP server is not enabled for this tenant", global_health
+        if not server_enabled:
+            return False, "Generic MCP server is disabled globally by System Admin", global_health
+        auth_mode = str(_get_field(server_override, "auth_mode", "inherit") or "inherit")
+        ov_health = str(_get_field(server_override, "health_status", "untested") or "untested")
+        eff_health = ov_health if auth_mode == "override" else (
+            "error" if (ov_health == "error" or global_health == "error") else (ov_health if ov_health != "untested" else global_health)
+        )
+        if ov_health == "error":
+            return False, "Tenant MCP server connection is in error state", eff_health
+        if auth_mode != "override" and global_health == "error":
+            return False, "Global MCP server connection is in error state", eff_health
+    else:
+        eff_health = global_health
+        if not server_enabled:
+            return False, "MCP server is disabled", eff_health
+        if global_health == "error":
+            return False, "MCP server connection is in error state", eff_health
+
+    if bool(_get_field(tool, "is_stale", False)):
+        return False, "MCP tool is stale or missing from upstream server", eff_health
+
+    global_tool_on = bool(_get_field(tool, "enabled_for_agent", False))
+    if scope == "generic":
+        tenant_tool_on = bool(_get_field(tool_override, "enabled_for_agent", False)) if tool_override is not None else False
+        if not (global_tool_on and tenant_tool_on):
+            return False, "MCP tool is not enabled for Agents", eff_health
+    else:
+        if not global_tool_on:
+            return False, "MCP tool is not enabled for Agents", eff_health
+
+    return True, None, eff_health
+
+
+async def list_available_mcp_tools(
+    db: AsyncSession,
+    current_user: User,
+    requested_customer_id: Optional[str] = None,
+) -> AvailableMcpToolsResponse:
+    """
+    Picker API: returns only effectively enabled, non-stale, non-errored MCP tools
+    for the target tenant (tenant-owned + opted-in generic servers).
+    """
+    _require_viewer(current_user)
+    tenant_id = _resolve_tenant_id(current_user, requested_customer_id)
+    if tenant_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="customer_id is required for system_admin",
+        )
+
+    srv_rows = (
+        await db.execute(
+            select(
+                McpServerDB.id,
+                McpServerDB.scope,
+                McpServerDB.customer_id,
+                McpServerDB.slug,
+                McpServerDB.name,
+                McpServerDB.is_enabled,
+                McpServerDB.health_status,
+            ).where(
+                McpServerDB.is_enabled.is_(True),
+                or_(
+                    McpServerDB.scope == "generic",
+                    and_(McpServerDB.scope == "tenant", McpServerDB.customer_id == tenant_id),
+                ),
+            )
+        )
+    ).mappings().all()
+
+    if not srv_rows:
+        return AvailableMcpToolsResponse(items=[], total=0)
+
+    generic_ids = [r["id"] for r in srv_rows if r["scope"] == "generic"]
+    srv_ovs: Dict[str, Dict[str, Any]] = {}
+    if generic_ids:
+        ov_rows = (
+            await db.execute(
+                select(
+                    McpServerTenantOverrideDB.server_id,
+                    McpServerTenantOverrideDB.is_enabled,
+                    McpServerTenantOverrideDB.auth_mode,
+                    McpServerTenantOverrideDB.health_status,
+                ).where(
+                    McpServerTenantOverrideDB.server_id.in_(generic_ids),
+                    McpServerTenantOverrideDB.customer_id == tenant_id,
+                    McpServerTenantOverrideDB.is_enabled.is_(True),
+                )
+            )
+        ).mappings().all()
+        srv_ovs = {str(o["server_id"]): dict(o) for o in ov_rows}
+
+    candidate_servers: Dict[str, Dict[str, Any]] = {}
+    for s in srv_rows:
+        if s["scope"] == "generic" and str(s["id"]) not in srv_ovs:
+            continue
+        candidate_servers[str(s["id"])] = dict(s)
+
+    if not candidate_servers:
+        return AvailableMcpToolsResponse(items=[], total=0)
+
+    tool_rows = (
+        await db.execute(
+            select(
+                McpServerToolDB.id,
+                McpServerToolDB.server_id,
+                McpServerToolDB.name,
+                McpServerToolDB.category,
+                McpServerToolDB.description,
+                McpServerToolDB.input_schema,
+                McpServerToolDB.schema_hash,
+                McpServerToolDB.enabled_for_agent,
+                McpServerToolDB.is_stale,
+                McpServerToolDB.updated_at,
+            )
+            .where(
+                McpServerToolDB.server_id.in_(list(candidate_servers.keys())),
+                McpServerToolDB.is_stale.is_(False),
+                McpServerToolDB.enabled_for_agent.is_(True),
+            )
+            .order_by(McpServerToolDB.name.asc())
+        )
+    ).mappings().all()
+
+    if not tool_rows:
+        return AvailableMcpToolsResponse(items=[], total=0)
+
+    generic_tool_ids = [
+        t["id"] for t in tool_rows if candidate_servers[str(t["server_id"])]["scope"] == "generic"
+    ]
+    tool_ovs: Dict[str, Dict[str, Any]] = {}
+    if generic_tool_ids:
+        t_ov_rows = (
+            await db.execute(
+                select(
+                    McpServerToolTenantOverrideDB.tool_id,
+                    McpServerToolTenantOverrideDB.enabled_for_agent,
+                ).where(
+                    McpServerToolTenantOverrideDB.tool_id.in_(generic_tool_ids),
+                    McpServerToolTenantOverrideDB.customer_id == tenant_id,
+                    McpServerToolTenantOverrideDB.enabled_for_agent.is_(True),
+                )
+            )
+        ).mappings().all()
+        tool_ovs = {str(o["tool_id"]): dict(o) for o in t_ov_rows}
+
+    items: List[AvailableMcpToolSummary] = []
+    for t in tool_rows:
+        srv = candidate_servers[str(t["server_id"])]
+        srv_ov = srv_ovs.get(str(srv["id"])) if srv["scope"] == "generic" else None
+        t_ov = tool_ovs.get(str(t["id"])) if srv["scope"] == "generic" else None
+        is_avail, _, eff_health = check_mcp_tool_availability(
+            server=srv, tool=t, server_override=srv_ov, tool_override=t_ov
+        )
+        if not is_avail:
+            continue
+        clean_schema = sanitize_mcp_input_schema(t["input_schema"] if isinstance(t["input_schema"], dict) else {})
+        props = clean_schema.get("properties") if isinstance(clean_schema.get("properties"), dict) else {}
+        clean_desc = sanitize_mcp_text(t["description"], max_len=MCP_DESCRIPTION_MAX_CHARS) or None
+        items.append(
+            AvailableMcpToolSummary(
+                id=str(t["id"]),
+                server_id=str(srv["id"]),
+                server_name=str(srv["name"]),
+                server_slug=str(srv["slug"]),
+                server_scope=srv["scope"],
+                server_health_status=eff_health,
+                name=str(t["name"]),
+                llm_tool_name=build_mcp_llm_tool_name(srv["scope"], srv["slug"], t["name"]),
+                category=t["category"],
+                description=clean_desc,
+                input_schema=clean_schema,
+                exposed_param_names=list(props.keys()),
+                schema_hash=str(t["schema_hash"]),
+                updated_at=t["updated_at"],
+            )
+        )
+
+    return AvailableMcpToolsResponse(items=items, total=len(items))
+
+
+def _format_mcp_content_observation(content: List[Dict[str, Any]]) -> str:
+    parts: List[str] = []
+    for block in content:
+        if isinstance(block, dict):
+            if block.get("type") == "text" and block.get("text") is not None:
+                parts.append(str(block["text"]))
+            else:
+                parts.append(json.dumps(block, default=str))
+        else:
+            parts.append(str(block))
+    return "\n".join(p for p in parts if p).strip()
+
+
+async def execute_bound_mcp_tool(
+    db: AsyncSession,
+    current_user: User,
+    tenant_id: str,
+    mcp_tool_id: str,
+    runtime_inputs: Dict[str, Any],
+    *,
+    locked_inputs: Optional[Dict[str, Any]] = None,
+    origin: str = "agent",
+) -> Tuple[str, Any, str]:
+    """
+    Fail-closed execution of an Agent-bound external MCP tool.
+    Re-checks server enabled, health != error, tool non-stale, and dual-gate
+    enabled_for_agent immediately before calling upstream.
+    Unconditionally re-applies `locked_inputs` over `runtime_inputs`.
+    """
+    if not _is_sys_admin(current_user) and str(current_user.customer_id or "") != str(tenant_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant access denied")
+
+    tool = (
+        await db.execute(select(McpServerToolDB).where(McpServerToolDB.id == mcp_tool_id))
+    ).scalar_one_or_none()
+    if not tool:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="MCP tool not found")
+
+    server = (
+        await db.execute(select(McpServerDB).where(McpServerDB.id == tool.server_id))
+    ).scalar_one_or_none()
+    if not server:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not found")
+
+    if server.scope == "tenant" and str(server.customer_id) != str(tenant_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="MCP tool not found")
+
+    ov: Optional[McpServerTenantOverrideDB] = None
+    tool_ov: Optional[McpServerToolTenantOverrideDB] = None
+    if server.scope == "generic":
+        ov = (
+            await db.execute(
+                select(McpServerTenantOverrideDB).where(
+                    McpServerTenantOverrideDB.server_id == server.id,
+                    McpServerTenantOverrideDB.customer_id == tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        tool_ov = (
+            await db.execute(
+                select(McpServerToolTenantOverrideDB).where(
+                    McpServerToolTenantOverrideDB.tool_id == tool.id,
+                    McpServerToolTenantOverrideDB.customer_id == tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+
+    is_avail, refusal_reason, _ = check_mcp_tool_availability(
+        server=server, tool=tool, server_override=ov, tool_override=tool_ov
+    )
+    if not is_avail:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=refusal_reason or "MCP tool is currently unavailable",
+        )
+
+    auth_type, auth_header, secret, _ = _resolve_effective_auth(server, ov)
+    final_inputs = dict(runtime_inputs or {})
+    if locked_inputs:
+        final_inputs.update(locked_inputs)
+
+    trace_id = str(uuid.uuid4())
+    client = SafeMcpHttpClient(
+        endpoint_url=server.endpoint_url,
+        allowed_hosts=list(server.allowed_hosts or []),
+        auth_type=auth_type,
+        auth_header_name=auth_header,
+        secret=secret,
+        read_timeout_s=TOOL_CALL_TIMEOUT_S,
+        correlation_headers={
+            "X-Correlation-Id": trace_id,
+            "X-Gateway-Hop-Count": "1",
+        },
+    )
+
+    try:
+        res = await client.call_tool(tool.name, final_inputs)
+    except McpClientError as exc:
+        clean_err = sanitize_mcp_text(str(exc), max_len=1000, secret=secret)
+        obs = sanitize_mcp_text(f"MCP tool error: {clean_err}", max_len=MCP_OBSERVATION_MAX_CHARS, secret=secret)
+        return "ERROR", {"error": clean_err, "error_code": exc.code, "trace_id": trace_id}, obs
+
+    clean_content = sanitize_mcp_value(res.content or [], secret=secret)
+    clean_proto_err = (
+        sanitize_mcp_text(res.protocol_error, max_len=1000, secret=secret)
+        if res.protocol_error
+        else None
+    )
+    raw_obs = _format_mcp_content_observation(clean_content)
+    clean_obs = sanitize_mcp_text(raw_obs, max_len=MCP_OBSERVATION_MAX_CHARS, secret=secret)
+
+    input_sha256 = _sha256_json(final_inputs)
+    output_sha256 = _sha256_json(clean_content or clean_proto_err or "")
+    is_err = bool(res.is_error or clean_proto_err)
+    provenance = "external_grounded" if not is_err else "unknown"
+
+    logger.info(
+        "mcp_tool_call_telemetry",
+        extra={
+            "trace_id": trace_id,
+            "correlation_id": trace_id,
+            "parent_span": None,
+            "hop_count": 1,
+            "call_chain": [origin, server.slug, tool.name],
+            "retry_count": 0,
+            "origin": origin,
+            "server_id": server.id,
+            "server_slug": server.slug,
+            "server_scope": server.scope,
+            "tool_name": tool.name,
+            "customer_id": tenant_id,
+            "input_sha256": input_sha256,
+            "output_sha256": output_sha256,
+            "latency_ms": res.latency_ms,
+            "status": "error" if is_err else "ok",
+            "error_code": res.error_code,
+            "provenance": provenance,
+        },
+    )
+
+    if is_err:
+        err_msg = clean_proto_err or clean_obs or "MCP tool returned an error"
+        obs = sanitize_mcp_text(
+            f"MCP tool error: {err_msg}", max_len=MCP_OBSERVATION_MAX_CHARS, secret=secret
+        )
+        return (
+            "ERROR",
+            {
+                "error": err_msg,
+                "content": clean_content,
+                "error_code": res.error_code,
+                "trace_id": trace_id,
+            },
+            obs,
+        )
+
+    return (
+        "COMPLETED",
+        {
+            "content": clean_content,
+            "trace_id": trace_id,
+            "server_slug": server.slug,
+            "tool_name": tool.name,
+        },
+        clean_obs or f"Executed {tool.name} successfully.",
+    )

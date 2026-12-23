@@ -200,6 +200,7 @@ class McpServerToolSummary(BaseModel):
     id: str
     server_id: str
     name: str
+    category: Optional[str] = None
     description: Optional[str] = None
     input_schema: Dict[str, Any] = Field(default_factory=dict)
     schema_hash: str
@@ -233,6 +234,21 @@ class ToggleMcpToolRequest(BaseModel):
     customer_id: Optional[str] = Field(default=None, max_length=36)
     enabled_for_agent: Optional[bool] = None
     exposed_via_gateway: Optional[bool] = None
+
+
+class BulkToggleMcpToolsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tool_ids: List[str] = Field(..., min_length=1, max_length=500)
+    customer_id: Optional[str] = Field(default=None, max_length=36)
+    enabled_for_agent: Optional[bool] = None
+    exposed_via_gateway: Optional[bool] = None
+
+
+class BulkToggleMcpToolsResponse(BaseModel):
+    server_id: str
+    updated: int = 0
+    skipped: int = 0
 
 
 class DeleteMcpToolResponse(BaseModel):
@@ -276,3 +292,74 @@ class TestMcpToolResponse(BaseModel):
     latency_ms: int
     trace_id: str
     truncated: bool = False
+
+
+# ==============================================================================
+# STORY-MCP-004 (Issue #13): Agent-Available External MCP Tools Picker DTOs
+# ==============================================================================
+
+class AvailableMcpToolSummary(BaseModel):
+    id: str
+    server_id: str
+    server_name: str
+    server_slug: str
+    server_scope: McpServerScope
+    server_health_status: str
+    name: str
+    llm_tool_name: str
+    category: Optional[str] = None
+    description: Optional[str] = None
+    input_schema: Dict[str, Any] = Field(default_factory=dict)
+    exposed_param_names: List[str] = Field(default_factory=list)
+    schema_hash: str
+    updated_at: Optional[str] = None
+
+
+class AvailableMcpToolsResponse(BaseModel):
+    items: List[AvailableMcpToolSummary] = Field(default_factory=list)
+    total: int = 0
+
+
+# ==============================================================================
+# Generic MCP Server Tenant Assignment DTOs (Bulk Opt-In / Revoke)
+# ==============================================================================
+
+class McpServerTenantAssignmentSummary(BaseModel):
+    customer_id: str
+    customer_name: str
+    customer_domain: Optional[str] = None
+    is_enabled: bool = False
+    auth_mode: McpAuthMode = "inherit"
+    has_override_secret: bool = False
+    health_status: str = "untested"
+    last_error: Optional[str] = None
+    enabled_tools_count: int = 0
+    total_tools_count: int = 0
+
+
+class McpServerTenantAssignmentsResponse(BaseModel):
+    server_id: str
+    server_name: str
+    global_enabled: bool
+    items: List[McpServerTenantAssignmentSummary] = Field(default_factory=list)
+    total: int = 0
+
+
+class McpTenantAssignmentItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    customer_id: str = Field(..., min_length=1, max_length=36)
+    is_enabled: bool
+
+
+class BulkAssignMcpTenantsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    assignments: List[McpTenantAssignmentItem] = Field(..., min_length=1, max_length=200)
+    reason: Optional[str] = Field(default=None, max_length=500)
+
+
+class BulkAssignMcpTenantsResponse(BaseModel):
+    server_id: str
+    updated: int = 0
+    skipped: List[Dict[str, str]] = Field(default_factory=list)
