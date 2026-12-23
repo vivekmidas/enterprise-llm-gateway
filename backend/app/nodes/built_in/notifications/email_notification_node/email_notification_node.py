@@ -76,18 +76,36 @@ class EmailNotificationNode(BaseNotificationNode):
             return self._fail(inp, "from_address must not contain CR/LF characters.", 400, "header_injection")
 
         if dry_run:
+            self.logger.debug(
+                "notification_email_dry_run",
+                message_id=message_id,
+                recipients=recipients,
+                subject=subject,
+                trace_id=inp.trace_id,
+            )
             return self._ok(inp, message_id, sent_at, self.channel, recipients, subject, priority, sent=False, mode="dry_run")
 
         smtp_host = str(cfg.get("smtp_host") or "").strip()
         if not smtp_host or not from_address:
             return self._fail(inp, "Email delivery requires 'smtp_host' and 'from_address'.", 400, "missing_smtp_config")
 
+        smtp_port = cfg.get("smtp_port") or 587
+        smtp_use_tls = bool(cfg.get("smtp_use_tls", True))
+        self.logger.debug(
+            "notification_email_sending",
+            message_id=message_id,
+            smtp_host=smtp_host,
+            smtp_port=smtp_port,
+            smtp_use_tls=smtp_use_tls,
+            recipients=recipients,
+            trace_id=inp.trace_id,
+        )
         try:
             await asyncio.to_thread(
                 _send_smtp_email,
                 host=smtp_host,
-                port=int(cfg.get("smtp_port") or 587),
-                use_tls=bool(cfg.get("smtp_use_tls", True)),
+                port=int(smtp_port),
+                use_tls=smtp_use_tls,
                 username=str(cfg.get("smtp_username") or ""),
                 password=str(cfg.get("smtp_password") or ""),
                 from_address=from_address,
@@ -99,4 +117,10 @@ class EmailNotificationNode(BaseNotificationNode):
             self.logger.error("notification_email_failed", error=str(exc), trace_id=inp.trace_id)
             return self._fail(inp, f"SMTP delivery failed: {exc}", 502, "smtp_error")
 
+        self.logger.debug(
+            "notification_email_sent",
+            message_id=message_id,
+            recipients=recipients,
+            trace_id=inp.trace_id,
+        )
         return self._ok(inp, message_id, sent_at, self.channel, recipients, subject, priority, sent=True, mode="smtp")

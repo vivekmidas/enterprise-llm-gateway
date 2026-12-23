@@ -97,6 +97,18 @@ class BaseNotificationNode(BaseNode, abc.ABC):
         message_id = str(uuid.uuid4())
         sent_at = datetime.now(timezone.utc).isoformat()
 
+        self.logger.debug(
+            "notification_dispatch",
+            channel=self.channel,
+            message_id=message_id,
+            dry_run=dry_run,
+            recipient_count=len(recipients),
+            priority=priority,
+            subject_len=len(subject),
+            body_len=len(body),
+            trace_id=inp.trace_id,
+        )
+
         return await self.deliver(
             inp=inp,
             cfg=cfg,
@@ -192,8 +204,15 @@ class BaseNotificationNode(BaseNode, abc.ABC):
             metadata={"channel": channel, "mode": mode, "sent": sent, "message_id": message_id},
         )
 
-    @staticmethod
-    def _fail(inp: NodeInput, message: str, code: int, violation: str) -> NodeOutput:
+    def _fail(self, inp: NodeInput, message: str, code: int, violation: str) -> NodeOutput:
+        self.logger.debug(
+            "notification_failed",
+            channel=self.channel,
+            error_code=code,
+            violation=violation,
+            error_message=message,
+            trace_id=inp.trace_id,
+        )
         return NodeOutput(
             trace_id=inp.trace_id,
             data=inp.data,

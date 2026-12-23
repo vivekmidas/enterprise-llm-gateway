@@ -62,6 +62,13 @@ class WebhookNotificationNode(BaseNotificationNode):
             headers[webhook_api_key_header] = webhook_api_key
 
         if dry_run:
+            self.logger.debug(
+                "notification_webhook_dry_run",
+                message_id=message_id,
+                webhook_host=parsed_url.hostname,
+                recipients=recipients,
+                trace_id=inp.trace_id,
+            )
             return self._ok(
                 inp,
                 message_id,
@@ -82,15 +89,34 @@ class WebhookNotificationNode(BaseNotificationNode):
             "recipients": recipients,
             "sent_at": sent_at,
         }
+        self.logger.debug(
+            "notification_webhook_sending",
+            message_id=message_id,
+            webhook_host=parsed_url.hostname,
+            has_api_key=bool(webhook_api_key),
+            trace_id=inp.trace_id,
+        )
         try:
             async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
                 resp = await client.post(webhook_url, json=outbound_body, headers=headers or None)
             if resp.status_code >= 400:
+                self.logger.debug(
+                    "notification_webhook_http_error",
+                    message_id=message_id,
+                    status_code=resp.status_code,
+                    trace_id=inp.trace_id,
+                )
                 return self._fail(inp, f"Webhook returned HTTP {resp.status_code}.", 502, "webhook_http_error")
         except Exception as exc:
             self.logger.error("notification_webhook_failed", error=str(exc), trace_id=inp.trace_id)
             return self._fail(inp, f"Webhook delivery failed: {exc}", 502, "webhook_error")
 
+        self.logger.debug(
+            "notification_webhook_sent",
+            message_id=message_id,
+            status_code=resp.status_code,
+            trace_id=inp.trace_id,
+        )
         return self._ok(
             inp,
             message_id,
