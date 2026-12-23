@@ -1226,7 +1226,13 @@ class McpServerDB(Base):
     # Global toggle for generic servers; local toggle for tenant servers (OFF by default)
     is_enabled = Column(Boolean, default=False, nullable=False, index=True)
     health_status = Column(String(32), default="untested", nullable=False)
+    last_error = Column(Text, nullable=True)
+    last_tested_at = Column(String(100), nullable=True)
     last_synced_at = Column(String(100), nullable=True)
+    # STORY-MCP-003: Optional per-server auto-sync schedule (OFF by default, 24h interval)
+    auto_sync_enabled = Column(Boolean, default=False, nullable=False, index=True)
+    auto_sync_interval_hours = Column(Integer, default=24, nullable=False)
+    next_sync_at = Column(String(100), nullable=True, index=True)
     created_by = Column(String(36), nullable=True, index=True)
     created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
     updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
@@ -1250,6 +1256,8 @@ class McpServerTenantOverrideDB(Base):
     auth_header_name = Column(String(128), nullable=True)
     auth_secret_encrypted = Column(Text, nullable=True)
     health_status = Column(String(32), default="untested", nullable=False)
+    last_error = Column(Text, nullable=True)
+    last_tested_at = Column(String(100), nullable=True)
     last_synced_at = Column(String(100), nullable=True)
     updated_by = Column(String(36), nullable=True)
     created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
@@ -1272,5 +1280,68 @@ class McpServerAuditLogDB(Base):
     reason = Column(Text, nullable=True)
     diff_json = Column(JSON, nullable=True, default=dict)
     created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), index=True)
+
+
+# ===============================================================================
+# EXTERNAL MCP DISCOVERED TOOLS & RESOURCES (EPIC-MCP-001 / STORY-MCP-003 / Issue #12)
+# ===============================================================================
+class McpServerToolDB(Base):
+    """Discovered remote tool from an external HTTP MCP server (default OFF, fail-closed)."""
+    __tablename__ = "mcp_server_tools"
+    __table_args__ = (
+        UniqueConstraint("server_id", "name", name="uq_mcp_server_tool_server_name"),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
+    server_id = Column(String(36), ForeignKey("mcp_servers.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String(255), nullable=False, index=True)
+    description = Column(Text, nullable=True)
+    input_schema = Column(JSON, nullable=True, default=dict)
+    schema_hash = Column(String(64), nullable=False)
+    # Global defaults (for generic servers) or direct toggles (for tenant servers) — OFF by default
+    enabled_for_agent = Column(Boolean, default=False, nullable=False, index=True)
+    exposed_via_gateway = Column(Boolean, default=False, nullable=False, index=True)
+    is_stale = Column(Boolean, default=False, nullable=False, index=True)
+    schema_changed_at = Column(String(100), nullable=True)
+    removed_at = Column(String(100), nullable=True)
+    created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
+    updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
+
+
+class McpServerToolTenantOverrideDB(Base):
+    """Per-tenant tool enablement overrides for generic MCP servers (dual-gate with global allow)."""
+    __tablename__ = "mcp_server_tool_tenant_overrides"
+    __table_args__ = (
+        UniqueConstraint("tool_id", "customer_id", name="uq_mcp_tool_override_tool_customer"),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
+    tool_id = Column(String(36), ForeignKey("mcp_server_tools.id", ondelete="CASCADE"), nullable=False, index=True)
+    customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    enabled_for_agent = Column(Boolean, default=False, nullable=False, index=True)
+    exposed_via_gateway = Column(Boolean, default=False, nullable=False, index=True)
+    updated_by = Column(String(36), nullable=True)
+    created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
+    updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
+
+
+class McpServerResourceDB(Base):
+    """Discovered read-only remote resource from an external HTTP MCP server."""
+    __tablename__ = "mcp_server_resources"
+    __table_args__ = (
+        # Hash URI so MySQL utf8mb4 unique index stays well under 3072-byte key limit
+        UniqueConstraint("server_id", "uri_hash", name="uq_mcp_server_resource_server_uri"),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
+    server_id = Column(String(36), ForeignKey("mcp_servers.id", ondelete="CASCADE"), nullable=False, index=True)
+    uri = Column(String(1024), nullable=False)
+    uri_hash = Column(String(64), nullable=False)
+    name = Column(String(255), nullable=False)
+    mime_type = Column(String(255), nullable=True)
+    description = Column(Text, nullable=True)
+    is_stale = Column(Boolean, default=False, nullable=False, index=True)
+    created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
+    updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
 
 

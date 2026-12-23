@@ -93,8 +93,16 @@ class McpServerSummary(BaseModel):
     opted_in_tenants_count: Optional[int] = None
     health_status: str = "untested"
     tenant_health_status: Optional[str] = None
+    last_error: Optional[str] = None
+    tenant_last_error: Optional[str] = None
+    last_tested_at: Optional[str] = None
+    tenant_last_tested_at: Optional[str] = None
     last_synced_at: Optional[str] = None
     tenant_last_synced_at: Optional[str] = None
+    # STORY-MCP-003: Optional per-server auto-sync schedule (OFF by default, 24h default)
+    auto_sync_enabled: bool = False
+    auto_sync_interval_hours: int = 24
+    next_sync_at: Optional[str] = None
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
 
@@ -126,3 +134,145 @@ class McpAuditLogSummary(BaseModel):
 class McpAuditLogListResponse(BaseModel):
     items: List[McpAuditLogSummary] = Field(default_factory=list)
     total: int = 0
+
+
+# ==============================================================================
+# STORY-MCP-003 (Issue #12): Discovery, Sync, Schedule & In-UI Tool Testing DTOs
+# ==============================================================================
+
+class TestMcpConnectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    customer_id: Optional[str] = Field(default=None, max_length=36)
+
+
+class McpStageResult(BaseModel):
+    stage: str
+    label: str
+    status: Literal["passed", "failed", "skipped", "warning"]
+    latency_ms: int = 0
+    detail: Optional[str] = None
+
+
+class TestMcpConnectionResponse(BaseModel):
+    server_id: str
+    health_status: str
+    latency_ms: int
+    protocol_version: Optional[str] = None
+    capabilities: Dict[str, Any] = Field(default_factory=dict)
+    last_tested_at: str
+    error: Optional[str] = None
+    error_code: Optional[str] = None
+    stages: List[McpStageResult] = Field(default_factory=list)
+
+
+class SyncMcpServerRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    customer_id: Optional[str] = Field(default=None, max_length=36)
+
+
+class SyncMcpServerResponse(BaseModel):
+    server_id: str
+    scope_mode: Literal["global", "tenant", "tenant_connectivity_only"]
+    health_status: str
+    added: int = 0
+    updated: int = 0
+    schema_changed: int = 0
+    marked_stale: int = 0
+    resources_count: int = 0
+    last_synced_at: Optional[str] = None
+    last_tested_at: str
+    warnings: List[str] = Field(default_factory=list)
+    error: Optional[str] = None
+    error_code: Optional[str] = None
+    stages: List[McpStageResult] = Field(default_factory=list)
+
+
+class UpdateMcpScheduleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    auto_sync_enabled: bool
+    auto_sync_interval_hours: int = Field(default=24, ge=1, le=168)
+
+
+class McpServerToolSummary(BaseModel):
+    id: str
+    server_id: str
+    name: str
+    description: Optional[str] = None
+    input_schema: Dict[str, Any] = Field(default_factory=dict)
+    schema_hash: str
+    # Global layer toggle (for generic) or direct toggle (for tenant)
+    global_enabled_for_agent: bool = False
+    global_exposed_via_gateway: bool = False
+    # Tenant override layer (for generic in tenant context)
+    tenant_enabled_for_agent: Optional[bool] = None
+    tenant_exposed_via_gateway: Optional[bool] = None
+    # Effective toggle state after dual-gate enforcement
+    enabled_for_agent: bool = False
+    exposed_via_gateway: bool = False
+    is_stale: bool = False
+    schema_changed_at: Optional[str] = None
+    removed_at: Optional[str] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class McpServerToolListResponse(BaseModel):
+    items: List[McpServerToolSummary] = Field(default_factory=list)
+    total: int = 0
+    context_mode: Literal["global", "tenant"] = "tenant"
+    customer_id: Optional[str] = None
+    customer_name: Optional[str] = None
+
+
+class ToggleMcpToolRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    customer_id: Optional[str] = Field(default=None, max_length=36)
+    enabled_for_agent: Optional[bool] = None
+    exposed_via_gateway: Optional[bool] = None
+
+
+class DeleteMcpToolResponse(BaseModel):
+    id: str
+    deleted: bool = True
+
+
+class McpServerResourceSummary(BaseModel):
+    id: str
+    server_id: str
+    uri: str
+    name: str
+    mime_type: Optional[str] = None
+    description: Optional[str] = None
+    is_stale: bool = False
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class McpServerResourceListResponse(BaseModel):
+    items: List[McpServerResourceSummary] = Field(default_factory=list)
+    total: int = 0
+
+
+class TestMcpToolRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    customer_id: Optional[str] = Field(default=None, max_length=36)
+    arguments: Dict[str, Any] = Field(default_factory=dict)
+    # Required when system_admin tests a tool on a disabled server
+    reason: Optional[str] = Field(default=None, max_length=500)
+
+
+class TestMcpToolResponse(BaseModel):
+    tool_id: str
+    tool_name: str
+    content: List[Dict[str, Any]] = Field(default_factory=list)
+    is_error: bool = False
+    protocol_error: Optional[str] = None
+    error_code: Optional[str] = None
+    latency_ms: int
+    trace_id: str
+    truncated: bool = False

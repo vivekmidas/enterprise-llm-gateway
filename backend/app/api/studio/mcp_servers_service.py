@@ -37,7 +37,9 @@ from app.models.db_models import (
     CustomerDB,
     McpServerAuditLogDB,
     McpServerDB,
+    McpServerResourceDB,
     McpServerTenantOverrideDB,
+    McpServerToolDB,
 )
 
 SLUG_RE = re.compile(r"^[a-z][a-z0-9_-]{1,127}$")
@@ -260,8 +262,15 @@ def _to_summary(
         opted_in_tenants_count=opted_in_count if is_generic else None,
         health_status=row["health_status"],
         tenant_health_status=(override["health_status"] if override else "untested") if is_generic else row["health_status"],
+        last_error=row.get("last_error"),
+        tenant_last_error=(override.get("last_error") if override else None) if is_generic else row.get("last_error"),
+        last_tested_at=row.get("last_tested_at"),
+        tenant_last_tested_at=(override.get("last_tested_at") if override else None) if is_generic else row.get("last_tested_at"),
         last_synced_at=row["last_synced_at"],
         tenant_last_synced_at=(override["last_synced_at"] if override else None) if is_generic else row["last_synced_at"],
+        auto_sync_enabled=bool(row.get("auto_sync_enabled", False)),
+        auto_sync_interval_hours=int(row.get("auto_sync_interval_hours", 24) or 24),
+        next_sync_at=row.get("next_sync_at"),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -305,7 +314,12 @@ async def list_mcp_servers(
         McpServerDB.auth_secret_encrypted,
         McpServerDB.is_enabled,
         McpServerDB.health_status,
+        McpServerDB.last_error,
+        McpServerDB.last_tested_at,
         McpServerDB.last_synced_at,
+        McpServerDB.auto_sync_enabled,
+        McpServerDB.auto_sync_interval_hours,
+        McpServerDB.next_sync_at,
         McpServerDB.created_at,
         McpServerDB.updated_at,
     )
@@ -342,6 +356,8 @@ async def list_mcp_servers(
                         McpServerTenantOverrideDB.auth_header_name,
                         McpServerTenantOverrideDB.auth_secret_encrypted,
                         McpServerTenantOverrideDB.health_status,
+                        McpServerTenantOverrideDB.last_error,
+                        McpServerTenantOverrideDB.last_tested_at,
                         McpServerTenantOverrideDB.last_synced_at,
                     ).where(
                         McpServerTenantOverrideDB.server_id.in_(generic_ids),
@@ -548,11 +564,12 @@ async def update_mcp_server(
     if payload.description is not None:
         rec.description = payload.description
     if payload.allowed_hosts is not None or url_changed:
-        raw_hosts = payload.allowed_hosts if payload.allowed_hosts is not None else (rec.allowed_hosts or [])
-        # When URL changes without explicit new allowed_hosts, re-default to new host if old list misses it
         if url_changed and payload.allowed_hosts is None:
+            # STORY-MCP-003: Always re-scope allowed_hosts to the new host on URL change
             new_host = (urlparse(next_url).hostname or "").lower()
-            raw_hosts = [new_host] if new_host and new_host not in raw_hosts else raw_hosts
+            raw_hosts = [new_host] if new_host else []
+        else:
+            raw_hosts = payload.allowed_hosts if payload.allowed_hosts is not None else (rec.allowed_hosts or [])
         rec.allowed_hosts = _normalize_allowed_hosts(raw_hosts, next_url)
         diff["allowed_hosts"] = rec.allowed_hosts
 
@@ -582,18 +599,58 @@ async def update_mcp_server(
             diff["is_enabled"] = {"from": rec.is_enabled, "to": payload.is_enabled}
         rec.is_enabled = payload.is_enabled
 
-    # P0: Changing a generic server's Endpoint URL pauses all tenant opt-ins until re-confirmed
+    # STORY-MCP-003: URL change resets health/timestamps, pauses auto-sync, marks tools/resources stale
+    if url_changed:
+        now_ts = _now_iso()
+        rec.health_status = "untested"
+        rec.last_error = None
+        rec.last_tested_at = None
+        rec.last_synced_at = None
+        rec.auto_sync_enabled = False
+        rec.next_sync_at = None
+
+        tool_rows = (
+            await db.execute(select(McpServerToolDB).where(McpServerToolDB.server_id == rec.id))
+        ).scalars().all()
+        for t in tool_rows:
+            t.is_stale = True
+            t.enabled_for_agent = False
+            t.exposed_via_gateway = False
+            t.removed_at = now_ts
+            t.updated_at = now_ts
+
+        res_rows = (
+            await db.execute(select(McpServerResourceDB).where(McpServerResourceDB.server_id == rec.id))
+        ).scalars().all()
+        for r_row in res_rows:
+            r_row.is_stale = True
+            r_row.updated_at = now_ts
+        diff["marked_tools_stale"] = len(tool_rows)
+
+    # P0: Changing a generic server's Endpoint URL pauses all tenant opt-ins & resets overrides
     if rec.scope == "generic" and url_changed:
         ov_rows = (
             await db.execute(select(McpServerTenantOverrideDB).where(McpServerTenantOverrideDB.server_id == rec.id))
         ).scalars().all()
         paused = 0
+        reset_creds = 0
         for ov in ov_rows:
             if ov.is_enabled:
                 ov.is_enabled = False
-                ov.updated_at = _now_iso()
                 paused += 1
+            if ov.auth_mode == "override" or ov.auth_secret_encrypted:
+                ov.auth_mode = "inherit"
+                ov.auth_type = None
+                ov.auth_header_name = None
+                ov.auth_secret_encrypted = None
+                reset_creds += 1
+            ov.health_status = "untested"
+            ov.last_error = None
+            ov.last_tested_at = None
+            ov.last_synced_at = None
+            ov.updated_at = _now_iso()
         diff["paused_tenant_opt_ins"] = paused
+        diff["reset_tenant_overrides"] = reset_creds
 
     rec.updated_at = _now_iso()
     _write_audit(
@@ -644,6 +701,11 @@ async def toggle_mcp_server(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Auth secret is required to enable a server with authentication",
             )
+        if payload.is_enabled and rec.health_status == "error":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot enable MCP server while health status is 'error'. Fix the issue and run Test Connection first.",
+            )
         prev = rec.is_enabled
         rec.is_enabled = payload.is_enabled
         rec.updated_at = _now_iso()
@@ -676,6 +738,11 @@ async def toggle_mcp_server(
 
     # Generic server: if system_admin provides no customer_id -> global toggle (preserves tenant opt-ins!)
     if is_sys and (not payload.customer_id or payload.customer_id == "all"):
+        if payload.is_enabled and rec.health_status == "error":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot enable MCP server globally while health status is 'error'. Fix the issue and run Test Connection first.",
+            )
         prev = rec.is_enabled
         rec.is_enabled = payload.is_enabled
         rec.updated_at = _now_iso()
@@ -727,6 +794,12 @@ async def toggle_mcp_server(
 
     # BYOC guard: enabling requires either global secret or tenant override secret when auth != none
     if payload.is_enabled:
+        eff_health = ov.health_status if ov is not None else rec.health_status
+        if eff_health == "error":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot enable MCP server while health status is 'error'. Fix credentials and run Test Connection first.",
+            )
         eff_auth_type = (ov.auth_type if (ov and ov.auth_mode == "override" and ov.auth_type) else rec.auth_type)
         eff_has_secret = bool(ov.auth_secret_encrypted) if (ov and ov.auth_mode == "override") else bool(rec.auth_secret_encrypted)
         if eff_auth_type != "none" and not eff_has_secret:

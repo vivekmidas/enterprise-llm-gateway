@@ -1308,6 +1308,29 @@ def _refresh_pending_actions_table(sync_conn):
         sync_conn.exec_driver_sql("ALTER TABLE pending_actions ADD COLUMN audit_trail JSON")
 
 
+def _refresh_mcp_tables(sync_conn):
+    """STORY-MCP-003: Additive health error, timestamps & optional auto-sync columns."""
+    inspector = inspect(sync_conn)
+    if inspector.has_table("mcp_servers"):
+        cols = {c["name"] for c in inspector.get_columns("mcp_servers")}
+        if "last_error" not in cols:
+            sync_conn.exec_driver_sql("ALTER TABLE mcp_servers ADD COLUMN last_error TEXT")
+        if "last_tested_at" not in cols:
+            sync_conn.exec_driver_sql("ALTER TABLE mcp_servers ADD COLUMN last_tested_at VARCHAR(100)")
+        if "auto_sync_enabled" not in cols:
+            sync_conn.exec_driver_sql("ALTER TABLE mcp_servers ADD COLUMN auto_sync_enabled BOOLEAN NOT NULL DEFAULT 0")
+        if "auto_sync_interval_hours" not in cols:
+            sync_conn.exec_driver_sql("ALTER TABLE mcp_servers ADD COLUMN auto_sync_interval_hours INTEGER NOT NULL DEFAULT 24")
+        if "next_sync_at" not in cols:
+            sync_conn.exec_driver_sql("ALTER TABLE mcp_servers ADD COLUMN next_sync_at VARCHAR(100)")
+    if inspector.has_table("mcp_server_tenant_overrides"):
+        ov_cols = {c["name"] for c in inspector.get_columns("mcp_server_tenant_overrides")}
+        if "last_error" not in ov_cols:
+            sync_conn.exec_driver_sql("ALTER TABLE mcp_server_tenant_overrides ADD COLUMN last_error TEXT")
+        if "last_tested_at" not in ov_cols:
+            sync_conn.exec_driver_sql("ALTER TABLE mcp_server_tenant_overrides ADD COLUMN last_tested_at VARCHAR(100)")
+
+
 def _refresh_knowledge_documents_table(sync_conn):
     inspector = inspect(sync_conn)
     if not inspector.has_table("knowledge_documents"):
@@ -1604,6 +1627,7 @@ async def run_schema_migrations(target_engine: Optional[AsyncEngine] = None) -> 
         await conn.run_sync(_refresh_nodes_table)
         await conn.run_sync(_refresh_workflows_table)
         await conn.run_sync(_refresh_pending_actions_table)
+        await conn.run_sync(_refresh_mcp_tables)
         await conn.run_sync(_refresh_knowledge_documents_table)
         await conn.run_sync(_refresh_knowledge_bases_table)
         await conn.run_sync(_refresh_knowledge_collections_table)

@@ -158,3 +158,50 @@ Prevent silent quality collapse, recursive self-calling loops, and runaway MCP/A
 - **Severity tiers:** `Warning` (notify admins; keep running) and `Critical` (immediate alert + optional auto-pause / circuit breaker on the offending server or tool).
 - **Alert channels:** In-app Studio alert indicator (on `/studio/mcp` health badge & Overview) plus existing notification channels (email/webhook) for `system_admin` and affected `tenant_admin`.
 - **Alert payload:** Tenant, server/tool, detector type (`cycle`, `echo_loop`, `synthetic_ratio`, `error_spike`), sample trace ID, hop count, timestamp, and recommended action (`Pause Server`, `Inspect Trace`).
+
+---
+
+## 8. STORY-MCP-003 Detailed Spec (Issue #12)
+
+**Branch:** `feat/12-mcp-discovery-ui-test`
+**Status:** Spec Approved (2 rounds internal review passed)
+
+### Confirmed Product Decisions
+1. **Generic server catalog scope (Q1):** Single shared global catalog (`server_id`, `name`) + per-tenant toggle overrides. Tenant-override Test/Sync checks connectivity and tenant health **only** (never mutates global catalog or global health).
+2. **Missing/removed tools on re-sync (Q2):** Soft-mark `is_stale = true` + `removed_at`, fail closed (cannot run or toggle ON), show `"Missing from upstream"` badge, plus manual **Remove** button. If a missing tool reappears later, clear `is_stale` and keep it `OFF` until re-enabled.
+3. **Schema drift on re-sync (Q3):** Canonical SHA-256 `schema_hash` change **auto-pauses both toggles to `OFF`** (`enabled_for_agent = false`, `exposed_via_gateway = false`) with `"Schema changed"` badge requiring explicit admin re-enable.
+4. **Generic `exposed_via_gateway` gate (Q4):** Same dual-gate as `enabled_for_agent`: global server ON + tenant server ON + global tool allow ON + tenant tool toggle ON. `tenant_admin` toggles are disabled/blocked if global tool allow is `OFF`.
+5. **SSRF & private networks (Q5):** Always block loopback, private RFC 1918, link-local/cloud metadata (`169.254.0.0/16`), CGNAT (`100.64.0.0/10`), benchmark (`198.18.0.0/15`), IPv6 ULA (`fc00::/7`), unspecified, and normalized `/api/mcp` self-loop across all environments. Optional explicit flag `MCP_ALLOW_PRIVATE_NETWORKS=false` (never tied to `ENVIRONMENT`) strictly for local dev/tests; cloud metadata and self-loop remain blocked even when enabled.
+6. **Per-server optional auto-sync (default OFF, 24h interval):** `auto_sync_enabled = false` by default per MCP server with `auto_sync_interval_hours = 24` (bounds `1–168h`, e.g. `6h / 12h / 24h / 7d`) so admins can opt in for critical servers and leave non-critical ones manual.
+   - `system_admin` controls `auto_sync_*` on generic (global schedule) and any tenant server.
+   - `tenant_admin` controls `auto_sync_*` on own tenant servers only (cannot change global schedule on generic servers).
+   - Runs the same safe Sync pipeline on enabled due servers, pauses on `endpoint_url` change, uses atomic multi-worker claim (`next_sync_at <= now`), and records masked audit entries with `actor_role: "system_scheduler"`.
+
+### Access Matrix
+- `system_admin`: Test, Sync, Test Tool Call (optional `reason` if testing disabled server), schedule auto-sync, toggle global defaults on generic + any tenant overrides, remove stale tools.
+- `tenant_admin`: Test, Sync, Test Tool Call on own tenant servers + generic (blocked when `disabled_globally` or override paused after URL change); schedule auto-sync on own tenant servers only; toggle own tenant servers + own tenant overrides on generic.
+- `workflow_designer`: Read-only **`View Tools`** drawer showing **effectively enabled** non-stale tools only (`403` on Test/Sync/Call/Toggle/Schedule).
+- `tenant_user`: No access (`403`).
+
+### Protocol, Security & Guardrails
+- **MCP HTTP lifecycle:** `initialize` (`Accept: application/json, text/event-stream`) → capture `Mcp-Session-Id` & `MCP-Protocol-Version` → `notifications/initialized` → capability-gated `tools/list` / `resources/list` (max 5 pages / 500 items, duplicate-cursor guard) → best-effort `DELETE` teardown. SSE stops immediately on matching JSON-RPC `id`.
+- **SSRF & transport:** IP-pinned connect (DNS rebinding defense), `ipv4_mapped` unwrap, reject non-canonical IPv4 literals, reject `3xx` redirects on MCP `POST`, normalized `/api/mcp` prefix + own-host self-loop guard, header isolation, decrypted-secret substring scrubbing on errors/bodies/traces.
+- **Timeouts & caps:** Connect `5s`, Read `15s` (Test/Sync) / `30s` (Tool Call), streaming `2 MB` body cap, `64 KB` max `input_schema` and `tools/call` args.
+- **URL change cascade (`#11` follow-up included):** Reset `health_status = "untested"`, clear `last_error`/`last_tested_at`/`last_synced_at`, pause `auto_sync_enabled = false`, mark tools/resources stale. For generic servers, also pause tenant overrides (`is_enabled = false`), reset `auth_mode = "inherit"` with `auth_secret_encrypted = None`, clear tenant health/error timestamps, and re-scope `allowed_hosts` to the new host.
+- **Audit & telemetry:** Masked config/lifecycle/test/toggle/schedule events in `McpServerAuditLogDB`; structured call telemetry (`trace_id`, `correlation_id`, `parent_span`, `hop_count`, `call_chain`, `retry_count`, `origin: "ui_test"`, input/output SHA-256 hashes, `latency_ms`, `provenance`) for `tools/call`.
+
+### UI Placement (`/studio/mcp`)
+- Compact server rows with health pill (tooltip: `last_error` + timestamps), **Test**, **Sync**, and **`Tools`** (or **`View Tools`** for `workflow_designer`).
+- Per-server drawer with explicit context badge (`Global Default` vs. `Tenant: <name>`), auto-sync toggle (`Off` by default, `24h` selector, next run time), **Tools** & **Resources** tabs, `"Pending #15"` tag on `Gateway MCP` toggle, stale **Remove** action, and **Tool Test Runner** (auto-generated form + Raw JSON fallback, safe `text`/`image`/`resource` rendering, `isError` vs protocol error, warning banner + **`Run Live Tool Call`**).
+
+### Acceptance Criteria (Issue #12)
+- [ ] Health status (`healthy` / `degraded` / `error` / `untested`) with `last_error`, `last_tested_at`, `last_synced_at`.
+- [ ] Full MCP handshake + `Mcp-Session-Id` + `DELETE` teardown without running tools.
+- [ ] Capability-gated, paginated, race-safe Sync persisting tools and read-only resources.
+- [ ] New tools default `OFF`; schema drift auto-pauses; missing tools soft-mark `is_stale` with manual Remove.
+- [ ] Optional per-server auto-sync (`OFF` default, `24h` interval) for critical servers; `system_admin` (generic + tenant) and `tenant_admin` (own tenant).
+- [ ] URL change resets health, pauses auto-sync, marks tools/resources stale, resets generic tenant overrides.
+- [ ] In-UI tool tester supports form + Raw JSON, safe rendering, `isError` vs protocol error, latency & `trace_id`.
+- [ ] Per-tool `Agent` vs `Gateway MCP [Pending #15]` toggles persist and enforce dual-gate tenant isolation.
+- [ ] `workflow_designer` sees read-only `View Tools` drawer only (`403` on mutations/tests).
+- [ ] IP-pinned SSRF, 3xx rejection, self-loop guard, streaming `2 MB` cap, secret scrubbing, masked audit & telemetry enforced.
