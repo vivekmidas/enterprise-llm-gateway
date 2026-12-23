@@ -24,6 +24,13 @@ class LogNotificationNode(BaseNotificationNode):
         body: str,
         priority: str,
     ) -> NodeOutput:
+        self.logger.debug(
+            "notification_log_delivering",
+            message_id=message_id,
+            recipient_count=len(recipients),
+            body_len=len(body),
+            trace_id=inp.trace_id,
+        )
         self.logger.info(
             "notification_logged",
             message_id=message_id,

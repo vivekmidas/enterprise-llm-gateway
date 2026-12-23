@@ -3,7 +3,7 @@
     "label": "Log Notification",
     "node_type": "TOOL",
     "description": "Emit sandbox-safe structured notification log entries for testing and audit workflows.",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "category": "notification_channels",
     "group": "Tools",
     "icon": "file-text",
