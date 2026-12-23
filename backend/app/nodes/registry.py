@@ -401,15 +401,34 @@ class NodesRegistry:
 
         # STORY-AGENT-002: Normalize every node category to a valid canonical CategoryDB.id
         node_category = str(getattr(node, "category", "") or "").strip()
-        canonical_category_ids = {"book", "brain", "cloud", "data", "fence", "key", "text", "tools", "voice"}
+        canonical_category_ids = {
+            "approvals",
+            "book",
+            "brain",
+            "cloud",
+            "communication",
+            "data",
+            "fence",
+            "key",
+            "notifications",
+            "text",
+            "tools",
+            "voice",
+        }
         lower_cat = node_category.lower()
         if lower_cat in canonical_category_ids:
             category_id = lower_cat
+        elif lower_cat in {"notification_channels", "notification"}:
+            category_id = "notifications"
+        elif lower_cat in {"approval", "governance"}:
+            category_id = "approvals"
+        elif lower_cat in {"integration", "integrations"}:
+            category_id = "tools"
         elif lower_cat in {"2", "guardrails", "safety guardrails", "guard"}:
             category_id = "fence"
         elif lower_cat in {"3", "external systems", "external", "test", "api"}:
             category_id = "cloud"
-        elif lower_cat in {"4", "data operations", "transform", "nlp", "nlp & analysis"}:
+        elif lower_cat in {"4", "data operations", "transform", "nlp", "nlp & analysis", "logic"}:
             category_id = "brain"
         elif lower_cat in {"5", "databases", "database", "vectordb"}:
             category_id = "data"
@@ -417,7 +436,13 @@ class NodesRegistry:
             category_id = "key"
         else:
             hint = f"{node.name or ''} {getattr(node, 'group', '') or ''} {getattr(node, 'node_type', '') or ''}".lower()
-            if "nlp" in hint or "chunk" in hint or "sentiment" in hint or "transform" in hint:
+            if "approval" in hint:
+                category_id = "approvals"
+            elif "notification" in hint:
+                category_id = "notifications"
+            elif "mail_reader" in hint or "slack_reader" in hint:
+                category_id = "communication"
+            elif "nlp" in hint or "chunk" in hint or "sentiment" in hint or "transform" in hint:
                 category_id = "brain"
             elif "guard" in hint:
                 category_id = "fence"

@@ -2256,14 +2256,17 @@ async def seed_default_customer_and_admin(
 # ==============================================================================
 
 CANONICAL_CATEGORIES_SEED = [
+    {"id": "approvals", "group": "approvals", "label": "Approvals & Governance", "icon": "stamp", "color": "#4f46e5", "description": "Human-in-the-loop approval gates and governance checks"},
     {"id": "book", "group": "book", "label": "Knowledge & RAG", "icon": "book-open", "color": "#8b5cf6", "description": "Knowledge retrieval, vector ingestion, and RAG nodes"},
-    {"id": "brain", "group": "brain", "label": "NLP & Analysis", "icon": "brain", "color": "#6366f1", "description": "NLP analysis, text transformation, and chunking"},
-    {"id": "cloud", "group": "cloud", "label": "External APIs & Cloud", "icon": "cloud", "color": "#0ea5e9", "description": "External REST APIs, webhooks, and cloud connectors"},
+    {"id": "brain", "group": "brain", "label": "NLP & Transform", "icon": "brain", "color": "#6366f1", "description": "NLP analysis, text transformation, chunking, and variables"},
+    {"id": "cloud", "group": "cloud", "label": "External APIs & Storage", "icon": "cloud", "color": "#0ea5e9", "description": "External REST APIs, webhooks, and cloud storage connectors"},
+    {"id": "communication", "group": "communication", "label": "Messaging & Connectors", "icon": "message-circle", "color": "#10b981", "description": "Inbound mail/message readers and bidirectional chat connectors"},
     {"id": "data", "group": "data", "label": "Data & Databases", "icon": "database", "color": "#06b6d4", "description": "SQL databases, vector stores, and structured data queries"},
     {"id": "fence", "group": "fence", "label": "Safety Guardrails", "icon": "shield", "color": "#ef4444", "description": "PII, profanity, output, and custom policy guardrails"},
-    {"id": "key", "group": "key", "label": "Triggers & Auth", "icon": "key", "color": "#f59e0b", "description": "Email triggers, authentication, and event listeners"},
+    {"id": "key", "group": "key", "label": "Triggers & Listeners", "icon": "zap", "color": "#f59e0b", "description": "Email triggers, schedules, webhooks, and event listeners"},
+    {"id": "notifications", "group": "notifications", "label": "Notifications", "icon": "bell", "color": "#f97316", "description": "Outbound notification channels (email, webhook, SMS, log)"},
     {"id": "text", "group": "text", "label": "Text Chat", "icon": "message-square", "color": "#10b981", "description": "Text messaging and conversational processing"},
-    {"id": "tools", "group": "tools", "label": "Tools & Integrations", "icon": "wrench", "color": "#10b981", "description": "Single-purpose configured tools and enterprise integrations"},
+    {"id": "tools", "group": "tools", "label": "Integrations & Tools", "icon": "plug", "color": "#14b8a6", "description": "MCP connectors and custom enterprise integrations"},
     {"id": "voice", "group": "voice", "label": "LLM & Chat Models", "icon": "bot", "color": "#a855f7", "description": "Approved LLM reasoning and generation models"},
 ]
 
@@ -2325,12 +2328,19 @@ async def seed_categories_and_backfill_nodes(db: AsyncSession, force: bool = Fal
         "4": "brain",
         "transform": "brain",
         "nlp": "brain",
+        "logic": "brain",
         "5": "data",
         "database": "data",
         "databases": "data",
         "6": "key",
         "trigger": "key",
         "triggers": "key",
+        "notification_channels": "notifications",
+        "notification": "notifications",
+        "approval": "approvals",
+        "governance": "approvals",
+        "integration": "tools",
+        "integrations": "tools",
     }
     node_rows = (await db.execute(select(NodeDB))).scalars().all()
     for node_obj in node_rows:
@@ -2344,7 +2354,13 @@ async def seed_categories_and_backfill_nodes(db: AsyncSession, force: bool = Fal
             node_obj.category = legacy_map[lower_cat]
         else:
             hint = f"{node_obj.name or ''} {node_obj.group or ''} {node_obj.node_type or ''}".lower()
-            if "nlp" in hint or "chunk" in hint or "sentiment" in hint or "transform" in hint:
+            if "approval" in hint:
+                node_obj.category = "approvals"
+            elif "notification" in hint:
+                node_obj.category = "notifications"
+            elif "mail_reader" in hint or "slack_reader" in hint:
+                node_obj.category = "communication"
+            elif "nlp" in hint or "chunk" in hint or "sentiment" in hint or "transform" in hint:
                 node_obj.category = "brain"
             elif "guard" in hint:
                 node_obj.category = "fence"
