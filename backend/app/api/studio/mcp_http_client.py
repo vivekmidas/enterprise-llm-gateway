@@ -357,10 +357,19 @@ class SafeMcpHttpClient:
                         status_code=resp.status_code,
                     )
 
-                if resp.status_code in (401, 403):
+                if resp.status_code == 401:
                     raise McpClientError(
                         f"Authentication failed (HTTP {resp.status_code})",
                         code="auth_failed",
+                        status_code=resp.status_code,
+                    )
+
+                if resp.status_code == 403:
+                    body, _ = await _read_bounded_bytes(resp, 4096)
+                    err_txt = scrub_secret(body.decode("utf-8", errors="replace")[:300], self.secret)
+                    raise McpClientError(
+                        f"Permission denied (HTTP 403): {err_txt}" if err_txt else "Permission denied (HTTP 403)",
+                        code="permission_denied",
                         status_code=resp.status_code,
                     )
 

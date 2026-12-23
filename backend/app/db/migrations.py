@@ -1323,12 +1323,16 @@ def _refresh_mcp_tables(sync_conn):
             sync_conn.exec_driver_sql("ALTER TABLE mcp_servers ADD COLUMN auto_sync_interval_hours INTEGER NOT NULL DEFAULT 24")
         if "next_sync_at" not in cols:
             sync_conn.exec_driver_sql("ALTER TABLE mcp_servers ADD COLUMN next_sync_at VARCHAR(100)")
+        if "oauth_app_id" not in cols:
+            sync_conn.exec_driver_sql("ALTER TABLE mcp_servers ADD COLUMN oauth_app_id VARCHAR(36)")
     if inspector.has_table("mcp_server_tenant_overrides"):
         ov_cols = {c["name"] for c in inspector.get_columns("mcp_server_tenant_overrides")}
         if "last_error" not in ov_cols:
             sync_conn.exec_driver_sql("ALTER TABLE mcp_server_tenant_overrides ADD COLUMN last_error TEXT")
         if "last_tested_at" not in ov_cols:
             sync_conn.exec_driver_sql("ALTER TABLE mcp_server_tenant_overrides ADD COLUMN last_tested_at VARCHAR(100)")
+        if "oauth_app_id" not in ov_cols:
+            sync_conn.exec_driver_sql("ALTER TABLE mcp_server_tenant_overrides ADD COLUMN oauth_app_id VARCHAR(36)")
     if inspector.has_table("mcp_server_tools"):
         tool_cols = {c["name"] for c in inspector.get_columns("mcp_server_tools")}
         if "category" not in tool_cols:

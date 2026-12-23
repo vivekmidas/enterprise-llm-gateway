@@ -29,7 +29,9 @@ PUBLIC_PATHS:json = {
         "/openapi.json",
         "/redoc",
         "/health",
-        "/metrics"
+        "/metrics",
+        # Authenticated via one-time cryptographic CSRF state nonce + PKCE verifier
+        "/api/studio/mcp-servers/oauth/callback",
         }
 # BLOCK COMMENT: JWT CLAIMS ENRICHMENT (DOMAIN, CUSTOMER_ID, DOMAIN_ID, USER_ID, ROLE, PERMISSIONS)
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:

@@ -956,6 +956,7 @@ async def create_agent(
         is_runnable=True,
         customer_id=tenant_id,
         user_id=str(current_user.id),
+        created_by=str(current_user.id),
         created_at=now,
         updated_at=now,
     )

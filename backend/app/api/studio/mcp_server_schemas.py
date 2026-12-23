@@ -9,8 +9,10 @@ from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 McpServerScope = Literal["generic", "tenant"]
-McpAuthType = Literal["none", "bearer", "api_key_header"]
+McpAuthType = Literal["none", "bearer", "api_key_header", "oauth2"]
 McpAuthMode = Literal["inherit", "override"]
+McpOAuthPreset = Literal["google", "microsoft", "github", "custom"]
+McpOAuthConnectionStatus = Literal["connected", "needs_reauth", "disconnected", "unconfigured"]
 
 
 class CreateMcpServerRequest(BaseModel):
@@ -26,6 +28,7 @@ class CreateMcpServerRequest(BaseModel):
     auth_type: McpAuthType = "none"
     auth_header_name: Optional[str] = Field(default=None, max_length=128)
     auth_secret: Optional[str] = Field(default=None, max_length=4096)
+    oauth_app_id: Optional[str] = Field(default=None, max_length=36)
     is_enabled: bool = False
 
 
@@ -40,6 +43,7 @@ class UpdateMcpServerRequest(BaseModel):
     auth_header_name: Optional[str] = Field(default=None, max_length=128)
     # Replace-only: omitted/blank keeps existing secret; auth_type='none' purges secret
     auth_secret: Optional[str] = Field(default=None, max_length=4096)
+    oauth_app_id: Optional[str] = Field(default=None, max_length=36)
     is_enabled: Optional[bool] = Field(default=None)
     reason: Optional[str] = Field(default=None, max_length=500)
 
@@ -62,6 +66,7 @@ class TenantOverrideRequest(BaseModel):
     auth_type: Optional[McpAuthType] = Field(default=None)
     auth_header_name: Optional[str] = Field(default=None, max_length=128)
     auth_secret: Optional[str] = Field(default=None, max_length=4096)
+    oauth_app_id: Optional[str] = Field(default=None, max_length=36)
     reason: Optional[str] = Field(default=None, max_length=500)
 
 
@@ -79,6 +84,11 @@ class McpServerSummary(BaseModel):
     auth_type: Optional[McpAuthType] = None
     auth_header_name: Optional[str] = None
     has_secret: Optional[bool] = None
+    oauth_app_id: Optional[str] = None
+    oauth_app_name: Optional[str] = None
+    oauth_connection_status: Optional[McpOAuthConnectionStatus] = None
+    oauth_expires_at: Optional[str] = None
+    oauth_has_refresh_token: Optional[bool] = None
     # Global toggle (for generic) or local toggle (for tenant)
     is_enabled: bool
     # Per-tenant opt-in toggle (for generic servers in a tenant context)
@@ -90,6 +100,7 @@ class McpServerSummary(BaseModel):
     override_auth_type: Optional[McpAuthType] = None
     override_auth_header_name: Optional[str] = None
     override_has_secret: Optional[bool] = None
+    override_oauth_app_id: Optional[str] = None
     opted_in_tenants_count: Optional[int] = None
     health_status: str = "untested"
     tenant_health_status: Optional[str] = None

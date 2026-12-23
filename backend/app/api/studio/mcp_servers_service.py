@@ -39,6 +39,8 @@ from app.core.config import get_settings
 from app.core.types.users import User
 from app.models.db_models import (
     CustomerDB,
+    McpOAuthAppDB,
+    McpOAuthConnectionDB,
     McpServerAuditLogDB,
     McpServerDB,
     McpServerResourceDB,
@@ -242,6 +244,8 @@ def _to_summary(
     override: Optional[Dict[str, Any]],
     opted_in_count: Optional[int],
     redact_sensitive: bool,
+    oauth_conn: Optional[Dict[str, Any]] = None,
+    oauth_app_names: Optional[Dict[str, str]] = None,
 ) -> McpServerSummary:
     is_generic = row["scope"] == "generic"
     global_on = bool(row["is_enabled"])
@@ -285,11 +289,27 @@ def _to_summary(
         summary.auth_type = row["auth_type"]
         summary.auth_header_name = row["auth_header_name"]
         summary.has_secret = bool(row["auth_secret_encrypted"])
+        summary.oauth_app_id = row.get("oauth_app_id")
+        eff_app_id = (
+            override.get("oauth_app_id")
+            if (is_generic and override and override.get("auth_mode") == "override")
+            else row.get("oauth_app_id")
+        )
+        if eff_app_id and oauth_app_names:
+            summary.oauth_app_name = oauth_app_names.get(str(eff_app_id))
+        if oauth_conn is not None:
+            summary.oauth_connection_status = oauth_conn.get("status")
+            summary.oauth_expires_at = oauth_conn.get("expires_at")
+            summary.oauth_has_refresh_token = bool(oauth_conn.get("refresh_token_encrypted"))
+        elif (is_generic and override and override.get("auth_mode") == "override" and override.get("auth_type") == "oauth2") or row.get("auth_type") == "oauth2":
+            summary.oauth_connection_status = "disconnected" if eff_app_id else "unconfigured"
+            summary.oauth_has_refresh_token = False
         if is_generic:
             summary.auth_mode = override["auth_mode"] if override else "inherit"
             summary.override_auth_type = override["auth_type"] if override else None
             summary.override_auth_header_name = override["auth_header_name"] if override else None
             summary.override_has_secret = bool(override["auth_secret_encrypted"]) if override else False
+            summary.override_oauth_app_id = override.get("oauth_app_id") if override else None
     return summary
 
 
@@ -317,6 +337,7 @@ async def list_mcp_servers(
         McpServerDB.auth_type,
         McpServerDB.auth_header_name,
         McpServerDB.auth_secret_encrypted,
+        McpServerDB.oauth_app_id,
         McpServerDB.is_enabled,
         McpServerDB.health_status,
         McpServerDB.last_error,
@@ -360,6 +381,7 @@ async def list_mcp_servers(
                         McpServerTenantOverrideDB.auth_type,
                         McpServerTenantOverrideDB.auth_header_name,
                         McpServerTenantOverrideDB.auth_secret_encrypted,
+                        McpServerTenantOverrideDB.oauth_app_id,
                         McpServerTenantOverrideDB.health_status,
                         McpServerTenantOverrideDB.last_error,
                         McpServerTenantOverrideDB.last_tested_at,
@@ -385,10 +407,41 @@ async def list_mcp_servers(
             ).all()
             opted_in_counts = {str(sid): int(cnt) for sid, cnt in cnt_rows}
 
+    # Hydrate OAuth connection status & app names (projected columns only, no secrets)
+    server_ids = [r["id"] for r in rows]
+    oauth_conns_by_key: Dict[tuple, Dict[str, Any]] = {}
+    oauth_app_names: Dict[str, str] = {}
+    if not is_designer and server_ids:
+        conn_stmt = select(
+            McpOAuthConnectionDB.server_id,
+            McpOAuthConnectionDB.customer_id,
+            McpOAuthConnectionDB.oauth_app_id,
+            McpOAuthConnectionDB.status,
+            McpOAuthConnectionDB.expires_at,
+            McpOAuthConnectionDB.refresh_token_encrypted,
+        ).where(McpOAuthConnectionDB.server_id.in_(server_ids))
+        if tenant_id is not None:
+            conn_stmt = conn_stmt.where(McpOAuthConnectionDB.customer_id == tenant_id)
+        for c in (await db.execute(conn_stmt)).mappings().all():
+            oauth_conns_by_key[(str(c["server_id"]), str(c["customer_id"]))] = dict(c)
+
+        app_ids = set()
+        for r in rows:
+            if r.get("oauth_app_id"):
+                app_ids.add(str(r["oauth_app_id"]))
+        for ov in overrides_by_server.values():
+            if ov.get("oauth_app_id"):
+                app_ids.add(str(ov["oauth_app_id"]))
+        if app_ids:
+            for a in (await db.execute(select(McpOAuthAppDB.id, McpOAuthAppDB.name).where(McpOAuthAppDB.id.in_(app_ids)))).mappings().all():
+                oauth_app_names[str(a["id"])] = a["name"]
+
     items: List[McpServerSummary] = []
     for r in rows:
         row_dict = dict(r)
         ov = overrides_by_server.get(row_dict["id"])
+        conn_key = (str(row_dict["id"]), str(tenant_id or row_dict.get("customer_id") or ""))
+        oauth_conn = oauth_conns_by_key.get(conn_key)
         # System admin viewing "all" tenants sees global enabled status
         if is_sys and tenant_id is None and row_dict["scope"] == "generic":
             item = _to_summary(
@@ -397,6 +450,8 @@ async def list_mcp_servers(
                 override=None,
                 opted_in_count=opted_in_counts.get(row_dict["id"], 0),
                 redact_sensitive=False,
+                oauth_conn=oauth_conn,
+                oauth_app_names=oauth_app_names,
             )
             item.tenant_enabled = None
             item.effective_enabled = bool(row_dict["is_enabled"])
@@ -407,6 +462,8 @@ async def list_mcp_servers(
                 override=ov,
                 opted_in_count=opted_in_counts.get(row_dict["id"], 0) if is_sys else None,
                 redact_sensitive=is_designer,
+                oauth_conn=oauth_conn,
+                oauth_app_names=oauth_app_names,
             )
         if is_designer and not item.effective_enabled:
             continue
@@ -476,10 +533,15 @@ async def create_mcp_server(
     url = _validate_endpoint_url(payload.endpoint_url, payload.auth_type)
     allowed_hosts = _normalize_allowed_hosts(payload.allowed_hosts, url)
     header_name = _validate_auth_header(payload.auth_type, payload.auth_header_name)
-    encrypted_secret = None if payload.auth_type == "none" else encrypt_secret(payload.auth_secret)
+    encrypted_secret = None if payload.auth_type in {"none", "oauth2"} else encrypt_secret(payload.auth_secret)
+    oauth_app_id = payload.oauth_app_id if payload.auth_type == "oauth2" else None
+    if payload.auth_type == "oauth2" and oauth_app_id:
+        app_row = (await db.execute(select(McpOAuthAppDB).where(McpOAuthAppDB.id == oauth_app_id))).scalar_one_or_none()
+        if app_row is None or (target_customer_id and str(app_row.customer_id) != str(target_customer_id)):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Selected OAuth app does not belong to this tenant")
 
-    # BYOC guard: tenant servers with auth != none cannot be enabled without a secret
-    if payload.scope == "tenant" and payload.auth_type != "none" and payload.is_enabled and not encrypted_secret:
+    # BYOC guard: tenant servers with static auth cannot be enabled without a secret
+    if payload.scope == "tenant" and payload.auth_type in {"bearer", "api_key_header"} and payload.is_enabled and not encrypted_secret:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Auth secret is required to enable a server with authentication",
@@ -497,6 +559,7 @@ async def create_mcp_server(
         auth_type=payload.auth_type,
         auth_header_name=header_name,
         auth_secret_encrypted=encrypted_secret,
+        oauth_app_id=oauth_app_id,
         is_enabled=payload.is_enabled,
         health_status="untested",
         created_by=str(current_user.id) if current_user.id is not None else None,
@@ -587,7 +650,28 @@ async def update_mcp_server(
             diff["secret_purged"] = True
         rec.auth_secret_encrypted = None
         rec.auth_header_name = None
+        rec.oauth_app_id = None
+    elif next_auth_type == "oauth2":
+        rec.auth_secret_encrypted = None
+        rec.auth_header_name = None
+        if payload.oauth_app_id is not None and payload.oauth_app_id != rec.oauth_app_id:
+            if payload.oauth_app_id:
+                app_row = (await db.execute(select(McpOAuthAppDB).where(McpOAuthAppDB.id == payload.oauth_app_id))).scalar_one_or_none()
+                if app_row is None or (rec.customer_id and str(app_row.customer_id) != str(rec.customer_id)):
+                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Selected OAuth app does not belong to this tenant")
+            rec.oauth_app_id = payload.oauth_app_id or None
+            diff["oauth_app_id"] = rec.oauth_app_id
+            from app.api.studio.mcp_oauth_service import invalidate_connection_for_server_change
+            await invalidate_connection_for_server_change(
+                db, server_id=rec.id, customer_id=rec.customer_id, reason="OAuth app changed — please reconnect"
+            )
     else:
+        if rec.oauth_app_id is not None:
+            from app.api.studio.mcp_oauth_service import invalidate_connection_for_server_change
+            await invalidate_connection_for_server_change(
+                db, server_id=rec.id, customer_id=rec.customer_id, reason="Auth type changed from OAuth 2.0"
+            )
+            rec.oauth_app_id = None
         if payload.auth_header_name is not None or payload.auth_type is not None:
             rec.auth_header_name = _validate_auth_header(next_auth_type, payload.auth_header_name or rec.auth_header_name)
         if payload.auth_secret and payload.auth_secret.strip():
@@ -595,7 +679,7 @@ async def update_mcp_server(
             diff["secret_rotated"] = True
 
     if payload.is_enabled is not None:
-        if rec.scope == "tenant" and next_auth_type != "none" and payload.is_enabled and not rec.auth_secret_encrypted:
+        if rec.scope == "tenant" and next_auth_type in {"bearer", "api_key_header"} and payload.is_enabled and not rec.auth_secret_encrypted:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Auth secret is required to enable a server with authentication",
@@ -701,7 +785,7 @@ async def toggle_mcp_server(
     if rec.scope == "tenant":
         if not is_sys and str(rec.customer_id) != str(current_user.customer_id):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant access denied")
-        if payload.is_enabled and rec.auth_type != "none" and not rec.auth_secret_encrypted:
+        if payload.is_enabled and rec.auth_type in {"bearer", "api_key_header"} and not rec.auth_secret_encrypted:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Auth secret is required to enable a server with authentication",
@@ -807,7 +891,7 @@ async def toggle_mcp_server(
             )
         eff_auth_type = (ov.auth_type if (ov and ov.auth_mode == "override" and ov.auth_type) else rec.auth_type)
         eff_has_secret = bool(ov.auth_secret_encrypted) if (ov and ov.auth_mode == "override") else bool(rec.auth_secret_encrypted)
-        if eff_auth_type != "none" and not eff_has_secret:
+        if eff_auth_type in {"bearer", "api_key_header"} and not eff_has_secret:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Configure a tenant credential override before enabling this server",
@@ -1124,10 +1208,16 @@ async def upsert_tenant_override(
     if payload.auth_mode == "inherit":
         if ov.auth_secret_encrypted:
             diff["override_secret_purged"] = True
+        if ov.oauth_app_id:
+            from app.api.studio.mcp_oauth_service import invalidate_connection_for_server_change
+            await invalidate_connection_for_server_change(
+                db, server_id=rec.id, customer_id=tenant_id, reason="Tenant override reset to inherit"
+            )
         ov.auth_mode = "inherit"
         ov.auth_type = None
         ov.auth_header_name = None
         ov.auth_secret_encrypted = None
+        ov.oauth_app_id = None
     else:
         if not payload.auth_type:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="auth_type is required when auth_mode is 'override'")
@@ -1143,7 +1233,21 @@ async def upsert_tenant_override(
         ov.auth_header_name = _validate_auth_header(payload.auth_type, payload.auth_header_name or ov.auth_header_name)
         if payload.auth_type == "none":
             ov.auth_secret_encrypted = None
+            ov.oauth_app_id = None
+        elif payload.auth_type == "oauth2":
+            ov.auth_secret_encrypted = None
+            if payload.oauth_app_id is not None and payload.oauth_app_id != ov.oauth_app_id:
+                if payload.oauth_app_id:
+                    app_row = (await db.execute(select(McpOAuthAppDB).where(McpOAuthAppDB.id == payload.oauth_app_id))).scalar_one_or_none()
+                    if app_row is None or str(app_row.customer_id) != str(tenant_id):
+                        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Selected OAuth app does not belong to this tenant")
+                ov.oauth_app_id = payload.oauth_app_id or None
+                from app.api.studio.mcp_oauth_service import invalidate_connection_for_server_change
+                await invalidate_connection_for_server_change(
+                    db, server_id=rec.id, customer_id=tenant_id, reason="OAuth app changed — please reconnect"
+                )
         elif payload.auth_secret and payload.auth_secret.strip():
+            ov.oauth_app_id = None
             ov.auth_secret_encrypted = encrypt_secret(payload.auth_secret)
             diff["override_secret_rotated"] = True
         diff["override_auth_type"] = payload.auth_type
@@ -1152,7 +1256,7 @@ async def upsert_tenant_override(
     if next_enabled:
         eff_auth_type = ov.auth_type if ov.auth_mode == "override" and ov.auth_type else rec.auth_type
         eff_has_secret = bool(ov.auth_secret_encrypted) if ov.auth_mode == "override" else bool(rec.auth_secret_encrypted)
-        if eff_auth_type != "none" and not eff_has_secret:
+        if eff_auth_type in {"bearer", "api_key_header"} and not eff_has_secret:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Auth secret is required to enable this server",
