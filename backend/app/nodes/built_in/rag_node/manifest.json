@@ -3,7 +3,7 @@
     "label": "RAG Node",
     "node_type": "NODE",
     "description": "Retrieve context from knowledge bases and generate a response using an LLM.",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "category": "book",
     "group": "LLM",
     "icon": "book-open",
@@ -40,20 +40,6 @@
             "label": "User Prompt Template",
             "default": "Context:\n{context}\n\nQuery: {user_query}",
             "description": "User prompt template with {context} and {user_query} placeholders."
-        },
-        {
-            "key": "ip",
-            "type": "string",
-            "label": "LLM IP Override",
-            "default": "",
-            "description": "Override default LLM IP address."
-        },
-        {
-            "key": "port",
-            "type": "string",
-            "label": "LLM Port Override",
-            "default": "",
-            "description": "Override default LLM Port."
         },
         {
             "key": "top_k",
@@ -98,20 +84,6 @@
             "label": "LLM Path",
             "default": "/v1/chat/completions",
             "description": "OpenAI-compatible completions path."
-        },
-        {
-            "key": "top_k",
-            "type": "number",
-            "label": "Default Top K",
-            "default": 5,
-            "description": "Default number of chunks to retrieve."
-        },
-        {
-            "key": "score_threshold",
-            "type": "number",
-            "label": "Default Score Threshold",
-            "default": 0.0,
-            "description": "Default minimum similarity score."
         }
     ],
     "input_contract": {

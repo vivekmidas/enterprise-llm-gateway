@@ -186,6 +186,7 @@ class ToolPropertyField(BaseModel):
     multiple: bool = False
     is_secret: bool = False
     is_editable: bool = True
+    scope: Literal["system", "user"] = "user"
 
 
 class ToolParameterBinding(BaseModel):

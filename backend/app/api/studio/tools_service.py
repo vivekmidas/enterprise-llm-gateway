@@ -18,7 +18,7 @@ import re
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import structlog
 from fastapi import HTTPException, status
@@ -590,11 +590,14 @@ def _build_property_fields_for_user(
 
     fields: List[ToolPropertyField] = []
     seen_keys: set[str] = set()
-    # Include both system_properties (e.g. host, port, database) and user_properties (e.g. username, password)
-    combined_entries = list(_parse_prop_entries(system_properties_raw)) + list(
-        _parse_prop_entries(user_properties_raw)
-    )
-    for entry in combined_entries:
+    # Include both system_properties (admin-owned) and user_properties (designer-owned),
+    # tagged with their source scope so Tier-1 Resource drawers only claim system_properties.
+    combined_entries: List[Tuple[Literal["system", "user"], Dict[str, Any]]] = [
+        ("system", entry) for entry in _parse_prop_entries(system_properties_raw)
+    ] + [
+        ("user", entry) for entry in _parse_prop_entries(user_properties_raw)
+    ]
+    for scope, entry in combined_entries:
         key = str(entry.get("key") or "").strip()
         if not key or key in seen_keys or key in INTERNAL_SKIP_PROP_KEYS or key in hidden_non_admin_keys:
             continue
@@ -632,6 +635,7 @@ def _build_property_fields_for_user(
                 multiple=bool(entry.get("multiple", False)),
                 is_secret=is_sec,
                 is_editable=can_edit_prop,
+                scope=scope,
             )
         )
     return fields
