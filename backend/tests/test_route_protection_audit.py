@@ -25,6 +25,8 @@ AUTHZ_GUARDS = {
     "require_permission",
     "require_admin_or_system_admin",
     "require_system_admin",
+    "require_mcp_access",
+    "require_studio_access",
 }
 
 # Explicitly allowlisted (relative_path, route_path) pairs intentionally public.
@@ -37,6 +39,10 @@ PUBLIC_ALLOWLIST: set[tuple[str, str]] = {
     ("auth/router.py", "/register"),
     ("auth/router.py", "/refresh"),
     ("auth/router.py", "/logout"),
+    # OAuth callbacks authenticated via one-time CSRF state nonce
+    ("admin/oauth.py", "/callback/{provider}"),
+    ("admin/oauth.py", "/callback/success"),
+    ("studio/router.py", "/mcp-servers/oauth/callback"),
 }
 
 
@@ -84,8 +90,12 @@ def find_route_issues() -> tuple[list[str], list[str]]:
                     route_path = dec.args[0].value
                 if (rel, route_path) in PUBLIC_ALLOWLIST:
                     continue
+                dec_guards: set[str] = set()
+                for kw in dec.keywords:
+                    if kw.arg == "dependencies":
+                        dec_guards |= _names_in_node(kw.value) & (AUTHN_GUARDS | AUTHZ_GUARDS)
                 sig_guards = _names_in_node(node.args) & (AUTHN_GUARDS | AUTHZ_GUARDS)
-                effective = r_guards | sig_guards
+                effective = r_guards | dec_guards | sig_guards
                 label = f"{rel}:{node.lineno} {dec.func.attr.upper()} {route_path} ({node.name})"
                 if not effective:
                     unguarded.append(label)
