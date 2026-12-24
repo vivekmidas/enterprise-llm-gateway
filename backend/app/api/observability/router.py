@@ -283,3 +283,91 @@ async def get_knowledge_metrics(
         "total_chunks": total_chunks,
         "total_bytes": int(total_bytes)
     }
+
+
+@router.get(
+    "/metrics-kpi",
+    response_model=__import__("app.api.observability.metrics_schemas", fromlist=["MetricsKpiResponse"]).MetricsKpiResponse,
+)
+async def get_metrics_kpi(
+    range_preset: str = Query(default="24h", alias="range", pattern="^(30m|1h|6h|12h|18h|24h)$"),
+    customer_id: Optional[str] = Query(default=None),
+    workflow_id: Optional[str] = Query(default=None),
+    agent_id: Optional[str] = Query(default=None),
+    tools: Optional[List[str]] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+    environment: Optional[str] = Query(default=None),
+    dimension: str = Query(default="tool", pattern="^(tool|agent)$"),
+    percentile: str = Query(default="p95", pattern="^(p50|p95)$"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Role-scoped Metrics / KPI timeseries aggregation backed by MySQL telemetry tables
+    (EPIC-DASHBOARD-001 / DASH-P1-02 / #44).
+    """
+    import structlog
+    from fastapi import HTTPException
+    from app.api.observability.metrics_service import check_rate_limit, query_metrics_kpi
+
+    is_sys = _is_sysadmin(current_user)
+    is_tadmin = _is_tenant_admin(current_user)
+    if not is_sys and not is_tadmin:
+        raise HTTPException(status_code=403, detail="Forbidden: Admin role required for Metrics / KPI")
+
+    # Sliding-window read rate limit to protect MySQL during auto-refresh polling (DASH-012)
+    caller_key = f"metrics_kpi:{current_user.id}"
+    retry_after = check_rate_limit(caller_key)
+    if retry_after is not None:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many Metrics / KPI requests. Please retry shortly.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    normalized_customer = None if customer_id in (None, "", "all", "null", "undefined") else str(customer_id)
+    if is_sys:
+        target_customer_id = normalized_customer
+        if target_customer_id is not None:
+            # Cross-tenant system_admin drill-down audit log (DASH-011)
+            structlog.get_logger("enterprise_llm_gateway.audit").info(
+                "system_admin_cross_tenant_metrics_view",
+                actor_user_id=str(current_user.id),
+                target_customer_id=target_customer_id,
+                range_preset=range_preset,
+            )
+    else:
+        own_customer = str(current_user.customer_id) if current_user.customer_id is not None else None
+        if normalized_customer is not None and normalized_customer != own_customer:
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden: Tenant admins cannot access another tenant's metrics",
+            )
+        target_customer_id = own_customer
+
+    try:
+        return await query_metrics_kpi(
+            db,
+            range_preset=range_preset,  # type: ignore[arg-type]
+            target_customer_id=target_customer_id,
+            include_fleet=is_sys,
+            workflow_id=workflow_id,
+            agent_id=agent_id,
+            tools=tools,
+            status=status,
+            environment=environment,
+            dimension=dimension,  # type: ignore[arg-type]
+            latency_percentile=percentile,  # type: ignore[arg-type]
+            redis_client=getattr(trace_store, "client", None),
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        structlog.get_logger("enterprise_llm_gateway.metrics_kpi").error(
+            "metrics_kpi_query_failed",
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Telemetry storage temporarily unavailable. Please retry.",
+        )
