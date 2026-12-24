@@ -523,12 +523,14 @@ async def sync_mcp_server(
             read_timeout_s=SYNC_READ_TIMEOUT_S,
         )
         stages: List[Dict[str, Any]] = []
+        sync_truncated = False
         try:
             res = await client.discover()
             health = "degraded" if res.degraded else "healthy"
             err_msg = None
             err_code = None
             warnings = res.warnings
+            sync_truncated = bool(res.truncated)
             tools_payload = res.tools
             resources_payload = res.resources
             stages = list(res.stages or [])
@@ -598,6 +600,7 @@ async def sync_mcp_server(
             "schema_changed": schema_changed,
             "marked_stale": marked_stale,
             "resources_count": resources_count,
+            "sync_truncated": sync_truncated,
             "error_code": err_code,
         }
         if is_scheduler:
@@ -628,6 +631,7 @@ async def sync_mcp_server(
             last_synced_at=last_synced_out,
             last_tested_at=now_ts,
             warnings=warnings,
+            sync_truncated=sync_truncated,
             error=err_msg,
             error_code=err_code,
             stages=stages,  # type: ignore[arg-type]
