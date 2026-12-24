@@ -46,6 +46,8 @@ class UpdateMcpServerRequest(BaseModel):
     oauth_app_id: Optional[str] = Field(default=None, max_length=36)
     is_enabled: Optional[bool] = Field(default=None)
     reason: Optional[str] = Field(default=None, max_length=500)
+    # P1-6: Optional optimistic concurrency (CAS) guard
+    expected_updated_at: Optional[str] = Field(default=None, max_length=64)
 
 
 class ToggleMcpServerRequest(BaseModel):
@@ -55,6 +57,8 @@ class ToggleMcpServerRequest(BaseModel):
     customer_id: Optional[str] = Field(default=None, max_length=36)
     # Required when system_admin force-enables a generic server on behalf of a tenant
     reason: Optional[str] = Field(default=None, max_length=500)
+    # P1-6: Optional optimistic concurrency (CAS) guard
+    expected_updated_at: Optional[str] = Field(default=None, max_length=64)
 
 
 class TenantOverrideRequest(BaseModel):
