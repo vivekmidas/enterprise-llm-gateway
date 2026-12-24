@@ -71,7 +71,6 @@ TABLES_TO_EXPORT = [
     "customer_nodes",
     "provider_presets",
     "llm_profiles",
-    "llm_models",
     "workflow_nodes",
     "workflow_runs",
     "categories",
