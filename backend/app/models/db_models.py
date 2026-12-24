@@ -1,7 +1,7 @@
 import uuid
 import os
 import time
-from sqlalchemy import Column, String, JSON, Integer, Boolean, Float, ForeignKey, Text, DateTime, Enum, UniqueConstraint
+from sqlalchemy import Column, String, JSON, Integer, Boolean, Float, ForeignKey, Text, DateTime, Enum, UniqueConstraint, Index
 from app.core.database import Base
 from datetime import datetime
 from sqlalchemy.sql import func
@@ -1403,5 +1403,77 @@ class McpOAuthConnectionDB(Base):
     connected_by = Column(String(36), nullable=True)
     connected_at = Column(String(100), nullable=True)
     updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
+
+
+# ===============================================================================
+# EXECUTION & TOOL TELEMETRY TABLES (EPIC-DASHBOARD-001 / DASH-P1-01 / #43)
+# ===============================================================================
+# Structured, indexed summary rows kept separate from large raw prompt/output
+# JSON payloads. Partition-ready on `started_at` (time-range partitioning in
+# production MySQL before considering read replicas or sharding).
+class ExecutionTelemetryDB(Base):
+    """Structured workflow/agent/LLM execution summary row for Metrics / KPI queries."""
+    __tablename__ = "execution_telemetry"
+    __table_args__ = (
+        Index("ix_exec_tel_cust_started", "customer_id", "started_at"),
+        Index("ix_exec_tel_cust_status_started", "customer_id", "status", "started_at"),
+        Index("ix_exec_tel_started", "started_at"),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid7)
+    trace_id = Column(String(64), nullable=False, index=True)
+    span_id = Column(String(64), nullable=False, unique=True)
+    span_type = Column(String(32), nullable=False, default="workflow")  # workflow | agent | llm_call
+    customer_id = Column(String(36), nullable=True, index=True)
+    user_id = Column(String(36), nullable=True, index=True)
+    workflow_id = Column(String(128), nullable=True, index=True)
+    agent_id = Column(String(128), nullable=True, index=True)
+    entity_name = Column(String(255), nullable=True)
+    environment = Column(String(32), nullable=False, default="production")  # production | sandbox
+    status = Column(String(32), nullable=False, default="completed")  # running | completed | failed | stopped | paused_hitl | cancelled | skipped
+    error_code = Column(String(64), nullable=True)  # timeout | rate_limit_429 | auth_error | validation_error | tool_error | provider_error | unknown
+    error_message = Column(String(512), nullable=True)
+    latency_ms = Column(Float, nullable=False, default=0.0)
+    prompt_tokens = Column(Integer, nullable=False, default=0)
+    completion_tokens = Column(Integer, nullable=False, default=0)
+    total_tokens = Column(Integer, nullable=False, default=0)
+    estimated_cost_usd = Column(Float, nullable=False, default=0.0)
+    model_name = Column(String(128), nullable=True)
+    provider_name = Column(String(128), nullable=True)
+    guardrail_triggered = Column(Boolean, nullable=False, default=False)
+    guardrail_type = Column(String(64), nullable=True)
+    hitl_pending = Column(Boolean, nullable=False, default=False)
+    source = Column(String(64), nullable=True)
+    started_at = Column(DateTime, nullable=False)
+    completed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+class ToolInvocationTelemetryDB(Base):
+    """Structured tool/MCP/resource/node invocation row for Metrics / KPI stacked bars & latency."""
+    __tablename__ = "tool_invocation_telemetry"
+    __table_args__ = (
+        Index("ix_tool_tel_cust_started", "customer_id", "started_at"),
+        Index("ix_tool_tel_cust_tool_started", "customer_id", "tool_name", "started_at"),
+        Index("ix_tool_tel_cust_agent_started", "customer_id", "agent_id", "started_at"),
+        Index("ix_tool_tel_started", "started_at"),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid7)
+    trace_id = Column(String(64), nullable=False, index=True)
+    span_id = Column(String(64), nullable=False, unique=True)
+    parent_span_id = Column(String(64), nullable=True)
+    customer_id = Column(String(36), nullable=True, index=True)
+    workflow_id = Column(String(128), nullable=True, index=True)
+    agent_id = Column(String(128), nullable=True, index=True)
+    tool_name = Column(String(255), nullable=False)
+    tool_type = Column(String(32), nullable=False, default="tool")  # tool | mcp | resource | node | workflow_node
+    environment = Column(String(32), nullable=False, default="production")
+    status = Column(String(32), nullable=False, default="completed")
+    error_code = Column(String(64), nullable=True)
+    latency_ms = Column(Float, nullable=False, default=0.0)
+    started_at = Column(DateTime, nullable=False)
+    completed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
 
