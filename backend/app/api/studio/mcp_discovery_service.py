@@ -1266,7 +1266,8 @@ _NON_LLM_TOOL_CHAR_RE = re.compile(r"[^a-zA-Z0-9_-]")
 
 def build_mcp_llm_tool_name(scope: str, server_slug: str, tool_name: str) -> str:
     """
-    Build a collision-free LLM function name matching `^[a-zA-Z0-9_-]{1,64}$`.
+    Canonical collision-free MCP tool name helper shared by Agents (#13) and
+    Gateway MCP federation (#15). Matches `^[a-zA-Z0-9_-]{1,64}$`.
     Uses `mcp_g_<server_slug>__<tool_name>` / `mcp_t_<server_slug>__<tool_name>`,
     appending a deterministic 6-char SHA-256 suffix when normalized or > 64 chars.
     """
@@ -1278,6 +1279,10 @@ def build_mcp_llm_tool_name(scope: str, server_slug: str, tool_name: str) -> str
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:6]
     stem = (normalized or prefix)[:57]
     return f"{stem}_{digest}"
+
+
+# P1-10: Shared alias for future Gateway MCP federation (#15).
+build_canonical_mcp_tool_name = build_mcp_llm_tool_name
 
 
 def sanitize_mcp_text(
