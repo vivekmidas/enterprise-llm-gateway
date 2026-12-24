@@ -1,0 +1,103 @@
+# Machine-readable E2E acceptance-criteria coverage matrix.
+# Policy:
+#   - 100% of `critical` criteria must map to at least one automated test (`test_ids` non-empty).
+#   - >= 80% of all `critical` + `important` criteria must map to automated tests.
+#   - Do NOT confuse this with backend Python code coverage (`--cov-fail-under=80`).
+#
+# Run check: python3 scripts/check_coverage_matrix.py
+
+version: 1
+thresholds:
+  critical_min_pct: 100
+  critical_plus_important_min_pct: 80
+
+criteria:
+  - id: AUTH-001
+    domain: auth
+    persona: system_admin
+    criticality: critical
+    polarity: positive
+    summary: Valid credentials authenticate and redirect to role landing page
+    runner: cucumber
+    test_ids: ["@journey @feature:auth"]
+
+  - id: AUTH-002
+    domain: auth
+    persona: all
+    criticality: critical
+    polarity: negative
+    summary: Invalid credentials show error and do not establish session
+    runner: playwright
+    test_ids: ["e2e/specs/auth/login-validation.spec.ts"]
+
+  - id: AUTH-003
+    domain: auth
+    persona: tenant_user
+    criticality: critical
+    polarity: negative
+    summary: Non-admin blocked from admin routes and redirected/denied
+    runner: cucumber
+    test_ids: ["@journey @rbac @feature:rbac"]
+
+  - id: AUTH-004
+    domain: auth
+    persona: all
+    criticality: critical
+    polarity: positive
+    summary: Logout clears session and blocks back-navigation to protected views
+    runner: cucumber
+    test_ids: ["@journey @feature:auth"]
+
+  - id: ADMIN-001
+    domain: admin
+    persona: system_admin
+    criticality: critical
+    polarity: positive
+    summary: Tenant, user, role, and API-key CRUD persists across reload
+    runner: cucumber
+    test_ids: ["@journey @admin @feature:admin-users"]
+
+  - id: ADMIN-002
+    domain: admin
+    persona: tenant_admin
+    criticality: critical
+    polarity: negative
+    summary: Tenant admin cannot view or mutate another tenant's resources
+    runner: cucumber
+    test_ids: ["@journey @tenant-admin @feature:tenant-admin"]
+
+  - id: STUDIO-001
+    domain: studio
+    persona: workflow_designer
+    criticality: critical
+    polarity: positive
+    summary: Create agent with valid payload and run with valid input
+    runner: cucumber
+    test_ids: ["@journey @feature:studio"]
+
+  - id: STUDIO-002
+    domain: studio
+    persona: workflow_designer
+    criticality: important
+    polarity: negative
+    summary: Agent creation and run handle invalid/missing input gracefully
+    runner: playwright
+    test_ids: ["e2e/specs/studio/studio-interactions.spec.ts"]
+
+  - id: WF-001
+    domain: workflow-builder
+    persona: workflow_designer
+    criticality: critical
+    polarity: positive
+    summary: Open canvas, edit node properties, save/run, inspect RunVisualizerModal
+    runner: cucumber
+    test_ids: ["@journey @workflow-designer @feature:workflow-builder"]
+
+  - id: KB-001
+    domain: knowledge
+    persona: tenant_user
+    criticality: important
+    polarity: positive
+    summary: Navigate knowledge base, inspect collection/doc, execute query
+    runner: cucumber
+    test_ids: ["TODO"]

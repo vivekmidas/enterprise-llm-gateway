@@ -38,12 +38,6 @@ Before adding any package to `backend/pyproject.toml`, pass all five checks:
 | Structured Logging | `structlog` + `opentelemetry-*` | Raw `print()` or untyped string interpolation for secrets |
 | Testing | `pytest`, `pytest-asyncio`, `httpx`, `fakeredis` (optional) | Unisolated tests writing to dev DB |
 
-## 3. Current `backend/pyproject.toml` Cleanup Backlog
+## 3. Tracked Codebase Findings
 
-Audited findings in `backend/pyproject.toml` to resolve during dependency maintenance:
-- **Redundant JWT package:** Remove `jose` (unused; `pyjwt` is used in `app/core/security/jwt.py`).
-- **Redundant password hashing packages:** Remove `passlib[bcrypt]` and `bcrypt` once any legacy bcrypt hashes are migrated/confirmed unused (keep `argon2-cffi`; remove unused `CryptContext` import in `backend/app/api/auth/router.py`).
-- **Overlapping MySQL drivers:** Audit whether `mysql-connector-python` and `pymysql` are still needed alongside `aiomysql` (move connector-node-only drivers to optional extras if only used by a specific node plugin).
-- **Invalid PEP 621 key & typo:** Lines 52–62 define `dev = [...]` directly under `[project]` with typo `"pytest-syncio"` instead of `"pytest-asyncio"`; consolidate dev tools (`ruff`, `pytest`, `pytest-asyncio`, `pytest-cov`, `mypy`, `pip-audit`) under `[dependency-groups] dev`.
-- **Heavy NLP package in core deps:** `spacy>=3.7.0` is listed in both core `dependencies` (line 50) and `[project.optional-dependencies] plugins` (line 68); keep it only in `plugins` if optional.
-- **Unpinned core dependencies:** Add minimum version bounds for `fastapi`, `sqlalchemy`, `pyjwt`, `argon2-cffi`, `httpx`, `uvicorn[standard]`, and regenerate `backend/uv.lock`.
+Open `backend/pyproject.toml` cleanup items are tracked separately in [2026-12-24-backend-audit-backlog.md](../../../../docs/audits/2026-12-24-backend-audit-backlog.md).

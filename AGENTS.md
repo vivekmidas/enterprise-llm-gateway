@@ -2,9 +2,9 @@
 
 ## 1. Core Coding Invariants (Always On)
 
-- **Think Before Coding**: State assumptions explicitly. Surface tradeoffs or multiple interpretations instead of picking silently. Push back when a simpler approach exists. If requirements are ambiguous, stop and ask.
+- **Think Before Coding (Precedence Rule)**: **Stop and ask** when requirements, auth/tenant boundaries, destructive impact, or user-visible behavior are ambiguous. For low-risk internal implementation details (naming, local structure, test fixture shape), proceed and state assumptions explicitly. Surface tradeoffs or simpler alternatives instead of picking silently.
 - **Simplicity & Comments**: Write minimum code that solves the exact request. Zero speculative features, abstractions for single-use code, or unrequested configurability. Keep logic readable for newcomers and add clear code comments explaining non-obvious reasoning.
-- **Surgical Changes**: Touch only lines tracing directly to the user's request. Match existing file style. Remove only imports/variables orphaned by your own edits; mention pre-existing dead code instead of deleting it.
+- **Surgical Changes**: Touch only lines tracing directly to the user's request — **except** minimal adjacent edits required to preserve compilation, lint, type safety, or security invariants (note them clearly). Match existing file style. Remove only imports/variables orphaned by your own edits; mention pre-existing dead code instead of deleting it.
 - **Goal-Driven Verification**: Define concrete verification checks before editing and run the matching verification tier below before reporting completion. Never claim a check passed unless executed.
 
 ---
@@ -31,13 +31,16 @@ Match verification effort to blast radius (or run `./scripts/verify-changed.sh`)
 - **Tier 2 — Feature flow, form/query state, node/workflow UX, or endpoint contract change**:
   - Targeted unit/UI test **plus** affected journey tag (`pnpm --dir e2e test:cucumber --tags "@journey and @<domain>"`).
 - **Tier 3 — Auth/RBAC, shared layout/Providers, cross-cutting API, or pre-PR**:
-  - Affected backend `pytest` suite + `pnpm --dir frontend exec tsc --noEmit` + full `pnpm --dir e2e test:journeys` (`./scripts/verify-changed.sh --full`).
+  - Affected backend `pytest` suite (`--cov-fail-under=80` Python code coverage) + `pnpm --dir frontend exec tsc --noEmit` + `./scripts/check-policies.sh` + `python3 scripts/check_coverage_matrix.py` + `pnpm --dir e2e test:journeys` (`./scripts/verify-changed.sh --full`).
+
+### Waiver / Exception Policy (No Silent Bypasses)
+If any binding rule must be temporarily deferred, record a waiver in the PR description / issue with: (1) exact rule bypassed, (2) owner/approver, (3) justification + compensating control, and (4) expiry date (max 30 days). Never disable a gate silently.
 
 ---
 
 ## 4. General Communication: Caveman Output
 
-Use terse, ultra-compressed language for general communication. Do not repeat what you are planning to do, currently doing, or already reasoned through unless required by a safety lock or planning gate.
+Use terse, ultra-compressed language for routine status replies. **Suspend caveman mode completely** for security findings, reliability/incident discussions, destructive actions, PRDs, epics, and clarifying questions/assumptions.
 
 ### Strict Boundaries (Safety Lock)
 

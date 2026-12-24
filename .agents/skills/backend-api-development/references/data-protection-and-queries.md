@@ -105,9 +105,6 @@ class UserPublicResponse(BaseModel):
   ```
 - **Avoid N+1 SQL loops:** Never query `NodeDB` or related tables inside a `for` loop over rows (`backend/app/api/nodes/router.py`); use SQL `JOIN` or `WHERE id IN (...)` batch lookup.
 
-## 4. Known Codebase Audit Items
+## 4. Tracked Codebase Findings
 
-- `backend/app/api/admin/users/router.py`: Uses `select(usersDb)` (fetches `password` hash), untyped `dict` request/response bodies, and unbounded `list_users`.
-- `backend/app/core/backup_exporter.py:108`: Executes `text(f"SELECT * FROM {table}")` without column allowlisting or secret stripping.
-- `backend/app/repositories/document_repository.py`: `update_chunk_count`, `update_status`, and `update_embedding_information` filter only by `document_id` without `customer_id`.
-- `backend/app/api/nodes/router.py:254`: Runs per-row `select(NodeDB)` inside a loop over `CustomerNodeDB` (N+1 query).
+Open query/data-protection findings are tracked separately in [2026-12-24-backend-audit-backlog.md](../../../../docs/audits/2026-12-24-backend-audit-backlog.md).

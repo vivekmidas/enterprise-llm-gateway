@@ -2,7 +2,7 @@
 
 ## 1. Mandatory Coverage & Positive/Negative Test Matrix
 
-- **Strict ≥80% Coverage Gate:** Every API module/router under `backend/app/api/` must maintain **at least 80% line/statement coverage** (`--cov-fail-under=80`).
+- **Strict ≥80% Backend Code Coverage Gate:** Every API module/router under `backend/app/api/` must maintain **at least 80% Python line/statement coverage** (`--cov-fail-under=80`). Do not conflate this with E2E journey coverage (see `qa/coverage-matrix.yaml`).
 - **Categorize by Functionality:** Organize test files, `class Test<Functionality>` blocks, and pytest markers (`@pytest.mark.<domain>`) by functional domain (`auth`, `admin`, `studio`, `workflows`, `knowledge`, etc.).
 
 Every new or modified endpoint under `backend/app/api/` must have pytest tests covering all applicable rows below:
@@ -21,8 +21,8 @@ Every new or modified endpoint under `backend/app/api/` must have pytest tests c
 
 ## 2. Test Architecture & Isolation Rules
 
-- **Never mutate the shared dev/production database:** Use an isolated SQLite async test engine (`sqlite+aiosqlite:///:memory:` or per-session test DB) or wrap each test in a transaction that rolls back after the test, injected via `app.dependency_overrides[get_db]`.
-- **Take a database checkpoint** Take a checkppint of the database beore every test and rollback after the test.
+- **Never mutate the shared dev/production database:** Wrap each test in a transaction checkpoint rolled back after the test, injected via `app.dependency_overrides[get_db]`. Use `sqlite+aiosqlite:///:memory:` **only** for narrow unit tests — run integration tests touching SQL dialect behavior, JSON queries, locking, enums, or migrations against the real target DB engine.
+- **Checkpoint & rollback:** Take a database transaction checkpoint before every test and roll back after the test completes.
 - **Clean up `app.dependency_overrides`** in fixture teardown (`try ... finally: app.dependency_overrides.clear()`).
 - **Reset global caches between tests:** Clear `workflow_cache`, `_CACHED_ROUTE_RULES`, or mock Redis (`fakeredis` / stub) so tests never leak state across files.
 - **Test through the real ASGI stack:** Use `httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test")` so middleware, CORS headers, FastAPI dependencies, validation, and response serialization are all exercised together.

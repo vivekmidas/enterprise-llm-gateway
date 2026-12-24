@@ -99,16 +99,11 @@ Encapsulate repeated screen locators and user-level actions inside Page Object c
 - **Playwright Test (`playwright.config.ts`):** Configure `trace: 'on-first-retry'`, `screenshot: 'only-on-failure'`, `video: 'retain-on-failure'`, and fail/log on uncaught `pageerror` events.
 - **Cucumber (`e2e/support/hooks.ts`):** Start `await this.context.tracing.start({ screenshots: true, snapshots: true })` in `Before`; on failure in `After`, save trace zip (`tracing.stop({ path })`) and attach screenshot (`await this.page.screenshot()`) to the Cucumber report; on pass, call `tracing.stop()` without saving to disk.
 
-## 9. Persona Full-Journey Coverage, Functional Categorization & Bug Workflow
+## 9. Risk-Scoped Coverage, Functional Categorization & Bug Handling
 
-- **Categorize by functionality:** Place specs under `e2e/specs/<domain>/` (e.g., `auth/`, `studio/`, `workflow-designer/`, `system-admin/`, `tenant-admin/`) and group `test.describe('<Functionality>', ...)` blocks by user capability.
-- **Full persona journeys (mandatory for all new features):** Exercise the entire end-to-end journey per relevant persona (`system_admin`, `tenant_admin`, `workflow_designer`, plus `tenant_user` access guards). Include both positive and negative inputs at every critical step (e.g., for Agent Studio: valid & invalid login -> landing page verification -> create agent -> run existing agent with proper input and improper input).
-- **Bug remediation workflow:** When a test reveals a defect:
-  1. Raise a ticket (persona, repro steps, expected vs. actual, trace/screenshot).
-  2. Create a dedicated branch.
-  3. Fix the issue.
-  4. Test it (re-run failing journey + impacted tests).
-  5. Merge once green.
+- **Categorize by functionality:** Place specs under `e2e/specs/<domain>/` (`auth/`, `studio/`, `workflow-designer/`, `system-admin/`, `tenant-admin/`) and group `test.describe('<Functionality>', ...)` blocks by user capability.
+- **Avoid duplicate journeys:** Cover business-critical cross-page flows in **Cucumber** (`@journey`); cover focused screen validation matrices, RBAC guards, negative inputs, and mocked network failures in **Playwright Test** (`e2e/specs/<domain>/`). Map affected personas only (plus `tenant_user` negative guards where RBAC applies) in `qa/coverage-matrix.yaml`.
+- **Defect handling:** Document persona, repro steps, expected vs. actual, and trace/screenshot in an issue; fix on a dedicated branch; re-run failing spec + impacted tags before merging.
 
 ## Review Questions
 

@@ -100,9 +100,8 @@ Used for non-serializable Python objects (compiled LangGraph graphs, compiled re
 ## 5. Failure Mode Policy
 
 - **Performance caches** (RBAC context, compiled graphs, schema metadata): Catch `redis.RedisError`, log structured warning with key prefix, fall back to DB.
-- **Security caches** (JWT `jti` revocation blocklist): Fail closed or keep access token TTL very short (`<= 15m`) with circuit-breaker alerts.
+- **Security caches** (JWT `jti` revocation blocklist): Fail closed (access token default TTL is `<= 15m`) with circuit-breaker alerts.
 
-## 6. Known Codebase Audit Items
+## 6. Tracked Codebase Findings
 
-- `backend/app/api/auth/dependencies.py`: `get_current_user` executes 5–6 DB queries per request and writes `last_used_at` on every M2M call; `_CACHED_ROUTE_RULES` has no cross-worker Redis invalidation.
-- `backend/app/core/cache.py`: `WorkflowCache._local_compiled_cache` is an unbounded `dict` and omits `customer_id` from keys; `TraceStore.get_traces_in_range` performs N+1 `GET` calls; `TraceStore.save_trace` sends sequential commands instead of a pipeline.
+Open caching findings are tracked separately in [2026-12-24-backend-audit-backlog.md](../../../../docs/audits/2026-12-24-backend-audit-backlog.md).

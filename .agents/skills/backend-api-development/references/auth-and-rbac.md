@@ -18,7 +18,7 @@ Request
 - **Keep JWTs lean:** Do not stuff large mutable permission arrays or UI module lists into long-lived tokens; resolve permissions from short-TTL Redis cache keyed by `(role_id, customer_id)` so revocations take effect within seconds.
 - **Explicit `type` validation:** `decode_access_token()` must assert `decoded.get("type") == "access"` so a refresh token can never authenticate API endpoints.
 - **Respect `expires_delta` & keep TTL short:**
-  - Access token: `15–30` minutes.
+  - Access token: **15 minutes default** (hard cap 30 minutes only with approved waiver).
   - Refresh token: `7` days, rotated on use, with `jti` stored/revoked in Redis (`revoked:jti:{jti}`).
 - **Cookie security flags:**
   ```python
@@ -42,7 +42,8 @@ Request
 ```python
 from argon2 import PasswordHasher
 
-# OWASP recommended baseline (~19 MiB - 64 MiB)
+# Policy hierarchy: OWASP minimum is memory_cost=19456 KiB, time_cost=2, parallelism=1.
+# Repo default: 64 MiB (65536 KiB), time_cost=2, parallelism=4.
 argon2_ph = PasswordHasher(
     time_cost=2,
     memory_cost=65536,  # 64 MiB (in KiB)
@@ -66,17 +67,13 @@ argon2_ph = PasswordHasher(
 
 ## 5. RBAC, Fail-Closed Guards & Privilege Escalation Prevention
 
-- **Fail closed:** Unmatched routes in `dynamic_api_guard` should either require an explicit `require_permission(...)` dependency or default-deny rather than silently allowing access.
+- **Fail closed formula:** Every non-public route requires **AuthN** (`get_current_user` or combined guard) **+** **AuthZ** (`dynamic_api_guard`, `require_permission(...)`, `require_admin_or_system_admin`, or `require_system_admin`) unless explicitly allowlisted as authenticated-unscoped (e.g., `GET /auth/me`). Proof artifact: `backend/tests/test_route_protection_audit.py`.
 - **Role assignment guard:** When a `tenant_admin` creates or updates a user:
   - Reject assigning `system_admin` or any role with `is_system_preset` system-admin privileges (`403`).
   - Reject assigning a `role_id` belonging to another tenant (`403`).
   - Reject modifying `customer_id` unless caller is `system_admin`.
 - **CORS:** Never use `allow_origin_regex=r"https?://.*"` with `allow_credentials=True`, and never echo arbitrary `request.headers["origin"]` in custom error responses (`cors_json_response`). Restrict origins to an explicit configured allowlist (`settings.CORS_ALLOWED_ORIGINS`).
 
-## 6. Known Codebase Audit Items to Fix When Touching Auth Files
+## 6. Tracked Codebase Findings
 
-- `backend/app/core/security/jwt.py`: `create_refresh_token` references undefined `data`; `create_access_token` ignores `expires_delta`; `cors_json_response` reflects any `Origin` with credentials; missing `type == "access"` & `jti` revocation check.
-- `backend/app/core/config.py`: `ACCESS_TOKEN_EXPIRE_MINUTES` defaults to `3600` (60h) and `SECRET_KEY` has an insecure default.
-- `backend/app/core/security/hash.py`: `memory_cost=1024` is 1 MiB (needs `>= 19456` KiB); duplicate hasher & unused `passlib` import in `backend/app/api/auth/router.py`.
-- `backend/app/api/auth/dependencies.py`: Stray `@staticmethod` on module-level `get_current_admin`; `dynamic_api_guard` is fail-open on unmapped paths.
-- `backend/app/main.py`: `CORSMiddleware` allows `allow_origin_regex=r"https?://.*"` with `allow_credentials=True`.
+Open auth findings are tracked separately in [2026-12-24-backend-audit-backlog.md](../../../../docs/audits/2026-12-24-backend-audit-backlog.md) so this reference stays timeless policy.
