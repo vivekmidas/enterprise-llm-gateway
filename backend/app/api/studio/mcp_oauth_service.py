@@ -301,6 +301,25 @@ def _purge_expired_local_states(now: float) -> None:
         _LOCAL_STATE_STORE.pop(k, None)
 
 
+def _studio_postmessage_origin() -> str:
+    """
+    P0-2: Return the exact configured Studio origin for `window.opener.postMessage`
+    targetOrigin (never `*`).
+    """
+    settings = get_settings()
+    raw = (
+        getattr(settings, "FRONTEND_URL", None)
+        or getattr(settings, "MCP_OAUTH_CALLBACK_BASE_URL", None)
+        or getattr(settings, "GATEWAY_PUBLIC_URL", None)
+        or ""
+    ).strip()
+    if raw:
+        parsed = urlparse(raw)
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}"
+    return ""
+
+
 async def _store_oauth_state(data: Dict[str, Any]) -> str:
     nonce = secrets.token_urlsafe(32)
     payload = {**data, "expires_at": time.time() + OAUTH_STATE_TTL_SECONDS}
@@ -955,6 +974,9 @@ def _render_callback_html(*, ok: bool, message: str, server_id: str, customer_id
     safe_customer_id = json.dumps(customer_id)
     safe_status = json.dumps("connected" if ok else "error")
     safe_msg_js = json.dumps(message)
+    # P0-2: Lock postMessage strictly to the configured Studio origin (never `*`).
+    target_origin = _studio_postmessage_origin()
+    safe_target_origin_js = json.dumps(target_origin)
     color = "#15803d" if ok else "#b91c1c"
     return f"""<!DOCTYPE html>
 <html>
@@ -963,14 +985,19 @@ def _render_callback_html(*, ok: bool, message: str, server_id: str, customer_id
     <p>{message}</p>
     <p style="font-size: 13px; color: #4b5563;">You can close this window and return to Studio MCP.</p>
     <script>
-      if (window.opener) {{
-        window.opener.postMessage({{
-          type: 'MCP_OAUTH_CONNECTED',
-          serverId: {safe_server_id},
-          customerId: {safe_customer_id},
-          status: {safe_status},
-          message: {safe_msg_js}
-        }}, window.location.origin);
+      try {{
+        var targetOrigin = {safe_target_origin_js} || window.location.origin;
+        if (window.opener && targetOrigin) {{
+          window.opener.postMessage({{
+            type: 'MCP_OAUTH_CONNECTED',
+            serverId: {safe_server_id},
+            customerId: {safe_customer_id},
+            status: {safe_status},
+            message: {safe_msg_js}
+          }}, targetOrigin);
+        }}
+      }} catch (_err) {{
+        // Cross-origin opener blocked — leave manual close page visible.
       }}
       setTimeout(function() {{ window.close(); }}, 400);
     </script>
