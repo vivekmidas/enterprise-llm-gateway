@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import json
 import random
 import time
@@ -17,16 +18,29 @@ class WorkflowCache:
     def client(self) -> redis.Redis:
         return get_redis_client()
 
-    def __init__(self):
+    def __init__(self, max_local_entries: int = 256):
         self.ttl = settings.REDIS_CACHE_TTL
-        self._local_compiled_cache: Dict[str, Any] = {}
+        self._max_local_entries = max(1, max_local_entries)
+        # Bounded LRU L1 cache (prevents unbounded in-process memory growth)
+        self._local_compiled_cache: OrderedDict[str, Any] = OrderedDict()
+
+    def _local_put(self, key: str, value: Any) -> None:
+        self._local_compiled_cache[key] = value
+        self._local_compiled_cache.move_to_end(key)
+        while len(self._local_compiled_cache) > self._max_local_entries:
+            self._local_compiled_cache.popitem(last=False)
+
+    def _local_get(self, key: str) -> Any:
+        value = self._local_compiled_cache[key]
+        self._local_compiled_cache.move_to_end(key)
+        return value
 
     async def set_compiled_graph(self, agent_id: str, version: str, compiled_graph: Any) -> bool:
         """Cache compiled LangGraph object locally and store a validity token in Redis."""
         key = f"compiled_graph:{agent_id}:v{version or 'latest'}"
         try:
-            # 1. Store the actual object in local memory
-            self._local_compiled_cache[key] = compiled_graph
+            # 1. Store the actual object in bounded local LRU memory
+            self._local_put(key, compiled_graph)
             
             # 2. Store a lightweight token in Redis for cross-worker invalidation
             await self.client.setex(key, self.ttl, "valid")
@@ -46,7 +60,7 @@ class WorkflowCache:
                 # 2. Check if the token still exists in Redis (hasn't been invalidated)
                 if await self.client.exists(key):
                     logger.info(f"Hybrid cache hit for {key}")
-                    return self._local_compiled_cache[key]
+                    return self._local_get(key)
                 else:
                     # Token gone? Invalidate local entry
                     logger.info(f"Cache token expired or invalidated for {key}")
@@ -61,7 +75,7 @@ class WorkflowCache:
         """Cache compiled workflow data bundle locally and store a validity token in Redis."""
         key = f"compiled_workflow_data:{agent_id}:v{version or 'latest'}"
         try:
-            self._local_compiled_cache[key] = data
+            self._local_put(key, data)
             await self.client.setex(key, self.ttl, "valid")
             logger.info(f"Cached compiled workflow data locally + Redis token: {key}")
             return True
@@ -76,7 +90,7 @@ class WorkflowCache:
             if key in self._local_compiled_cache:
                 if await self.client.exists(key):
                     logger.info(f"Hybrid cache hit for {key}")
-                    return self._local_compiled_cache[key]
+                    return self._local_get(key)
                 else:
                     logger.info(f"Cache token expired or invalidated for {key}")
                     del self._local_compiled_cache[key]
