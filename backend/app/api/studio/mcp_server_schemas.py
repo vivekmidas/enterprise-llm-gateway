@@ -195,6 +195,7 @@ class SyncMcpServerResponse(BaseModel):
     last_synced_at: Optional[str] = None
     last_tested_at: str
     warnings: List[str] = Field(default_factory=list)
+    sync_truncated: bool = False
     error: Optional[str] = None
     error_code: Optional[str] = None
     stages: List[McpStageResult] = Field(default_factory=list)

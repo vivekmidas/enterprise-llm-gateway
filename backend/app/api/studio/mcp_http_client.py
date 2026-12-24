@@ -76,6 +76,7 @@ class McpDiscoveryResult:
     resources: List[Dict[str, Any]] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     degraded: bool = False
+    truncated: bool = False
     latency_ms: int = 0
     stages: List[Dict[str, Any]] = field(default_factory=list)
 
@@ -619,6 +620,7 @@ class SafeMcpHttpClient:
 
         warnings: List[str] = []
         degraded = False
+        truncated = False
         tools: List[Dict[str, Any]] = []
         resources: List[Dict[str, Any]] = []
 
@@ -633,6 +635,8 @@ class SafeMcpHttpClient:
                         tools, w_t, deg_t = await self._list_paginated(client, "tools/list", "tools")
                         warnings.extend(w_t)
                         degraded = degraded or deg_t
+                        if any(("capped at" in w or "max " in w) for w in w_t):
+                            truncated = True
                         stages.append({
                             "stage": "tools_list",
                             "label": "Fetching Tools (tools/list)",
@@ -660,6 +664,8 @@ class SafeMcpHttpClient:
                         resources, w_r, deg_r = await self._list_paginated(client, "resources/list", "resources")
                         warnings.extend(w_r)
                         degraded = degraded or deg_r
+                        if any(("capped at" in w or "max " in w) for w in w_r):
+                            truncated = True
                         stages.append({
                             "stage": "resources_list",
                             "label": "Fetching Resources (resources/list)",
@@ -688,6 +694,7 @@ class SafeMcpHttpClient:
                     resources=resources,
                     warnings=warnings,
                     degraded=degraded,
+                    truncated=truncated,
                     latency_ms=int((time.monotonic() - t0) * 1000),
                     stages=stages,
                 )
