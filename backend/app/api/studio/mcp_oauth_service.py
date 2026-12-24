@@ -310,7 +310,17 @@ async def _store_oauth_state(data: Dict[str, Any]) -> str:
             await redis.set(f"mcp:oauth:state:{nonce}", json.dumps(payload), ex=OAUTH_STATE_TTL_SECONDS)
             return nonce
         except Exception:
-            pass
+            if not _is_dev_mode():
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="OAuth state storage (Redis) is temporarily unavailable. Please try again.",
+                )
+    elif not _is_dev_mode():
+        # P0-1: Fail closed in non-dev environments — never rely on process-local RAM for CSRF state.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="OAuth state storage (Redis) is required in this environment.",
+        )
     _purge_expired_local_states(time.time())
     _LOCAL_STATE_STORE[nonce] = payload
     return nonce
@@ -330,8 +340,21 @@ async def _consume_oauth_state(nonce: str) -> Dict[str, Any]:
                     await redis.delete(key)
             if raw is not None:
                 return json.loads(raw)
+            if not _is_dev_mode():
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or expired OAuth state")
+        except HTTPException:
+            raise
         except Exception:
-            pass
+            if not _is_dev_mode():
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="OAuth state storage (Redis) is temporarily unavailable.",
+                )
+    elif not _is_dev_mode():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="OAuth state storage (Redis) is required in this environment.",
+        )
     _purge_expired_local_states(time.time())
     record = _LOCAL_STATE_STORE.pop(nonce, None)
     if not record:
