@@ -1,6 +1,6 @@
 {
     "name": "stocks_api_request_node",
-    "label": "Stocks API Request NODE",
+    "label": "Stocks API Request Node",
     "node_type": "NODE",
     "description": "Call STOCKS API to get latest stock quotes",
     "version": "1.0.0",
