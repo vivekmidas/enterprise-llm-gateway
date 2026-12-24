@@ -625,6 +625,12 @@ async def update_mcp_server(
     if rec.scope == "tenant" and not is_sys and str(rec.customer_id) != str(current_user.customer_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant access denied")
 
+    if payload.expected_updated_at and rec.updated_at and payload.expected_updated_at != rec.updated_at:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="MCP server was modified by another request. Refresh and retry.",
+        )
+
     diff: Dict[str, Any] = {}
     url_changed = False
     next_auth_type = payload.auth_type if payload.auth_type is not None else rec.auth_type
@@ -793,6 +799,12 @@ async def toggle_mcp_server(
     _require_admin(current_user)
     is_sys = _is_sys_admin(current_user)
     rec = await _get_server_or_404(db, server_id)
+
+    if payload.expected_updated_at and rec.updated_at and payload.expected_updated_at != rec.updated_at:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="MCP server was modified by another request. Refresh and retry.",
+        )
 
     if rec.scope == "tenant":
         if not is_sys and str(rec.customer_id) != str(current_user.customer_id):
