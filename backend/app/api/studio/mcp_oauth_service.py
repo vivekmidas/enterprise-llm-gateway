@@ -233,12 +233,67 @@ def _validate_oauth_url(raw_url: str, label: str) -> str:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"{label} must be a valid http(s) URL",
         )
+    if "*" in url or parsed.username or parsed.password or parsed.fragment:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{label} must not contain wildcards, embedded credentials, or URL fragments",
+        )
     if scheme != "https" and not _is_dev_mode():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"{label} must use HTTPS",
         )
     return url
+
+
+def _validate_oauth_endpoint_tuple(
+    *,
+    auth_url: str,
+    token_url: str,
+    revocation_url: Optional[str],
+    provider_preset: str,
+) -> None:
+    """
+    P0-4: Guard against OAuth mix-up by checking that auth/token/revocation
+    endpoints belong to a consistent provider/issuer host tuple.
+    """
+    if _is_dev_mode():
+        return
+    auth_host = (urlparse(auth_url).hostname or "").lower()
+    token_host = (urlparse(token_url).hostname or "").lower()
+    rev_host = (urlparse(revocation_url).hostname or "").lower() if revocation_url else None
+
+    preset_allowed: Dict[str, set[str]] = {
+        "google": {"accounts.google.com", "oauth2.googleapis.com"},
+        "microsoft": {"login.microsoftonline.com"},
+        "github": {"github.com"},
+    }
+    if provider_preset in preset_allowed:
+        allowed = preset_allowed[provider_preset]
+        for lbl, h in [("Authorization URL", auth_host), ("Token URL", token_host), ("Revocation URL", rev_host)]:
+            if h and h not in allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"{lbl} host '{h}' does not match preset '{provider_preset}'",
+                )
+        return
+
+    # Custom provider: require exact same registrable host (last 2 labels) across endpoints
+    def _base_domain(h: str) -> str:
+        parts = h.split(".")
+        return ".".join(parts[-2:]) if len(parts) >= 2 else h
+
+    auth_base = _base_domain(auth_host)
+    if _base_domain(token_host) != auth_base:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Token URL host '{token_host}' must share the same domain as Authorization URL host '{auth_host}'",
+        )
+    if rev_host and _base_domain(rev_host) != auth_base:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Revocation URL host '{rev_host}' must share the same domain as Authorization URL host '{auth_host}'",
+        )
 
 
 async def _validate_backend_oauth_target(url: str, label: str) -> None:
@@ -524,6 +579,12 @@ async def create_oauth_app(
     auth_url = _validate_oauth_url(payload.auth_url, "Authorization URL")
     token_url = _validate_oauth_url(payload.token_url, "Token URL")
     rev_url = _validate_oauth_url(payload.revocation_url, "Revocation URL") if (payload.revocation_url or "").strip() else None
+    _validate_oauth_endpoint_tuple(
+        auth_url=auth_url,
+        token_url=token_url,
+        revocation_url=rev_url,
+        provider_preset=payload.provider_preset,
+    )
 
     client_id_plain = payload.client_id.strip()
     rec = McpOAuthAppDB(
@@ -768,6 +829,7 @@ async def start_oauth_authorize(
             "customer_id": tenant_id,
             "oauth_app_id": app.id,
             "client_id_fingerprint": app.client_id_fingerprint,
+            "expected_token_host": (urlparse(app.token_url).hostname or "").lower(),
             "user_id": str(current_user.id) if current_user.id is not None else None,
             "actor_role": _actor_role(current_user),
             "code_verifier": code_verifier,
@@ -828,6 +890,15 @@ async def handle_oauth_callback(
     srv = (await db.execute(select(McpServerDB).where(McpServerDB.id == server_id))).scalar_one_or_none()
     if app is None or srv is None or str(app.customer_id) != customer_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="OAuth app or MCP server not found")
+
+    # P0-4: Verify expected issuer/token host matches what was stored when auth started.
+    expected_token_host = str(state_data.get("expected_token_host") or "").lower()
+    actual_token_host = (urlparse(app.token_url).hostname or "").lower()
+    if expected_token_host and actual_token_host != expected_token_host:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="OAuth token endpoint changed during authorization; please retry.",
+        )
 
     client_id = decrypt_secret(app.client_id_encrypted)
     client_secret = decrypt_secret(app.client_secret_encrypted)
