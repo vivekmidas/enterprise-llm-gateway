@@ -480,9 +480,11 @@ async def sync_mcp_server(
     is_scheduler: bool = False,
 ) -> SyncMcpServerResponse:
     if is_scheduler:
+        # P1-13: Auto-sync may run metadata-only for disabled servers when opted in,
+        # never auto-enabling the server or its tools. Skip servers needing re-auth.
         rec = (await db.execute(select(McpServerDB).where(McpServerDB.id == server_id))).scalar_one_or_none()
-        if not rec or not rec.is_enabled:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not available")
+        if not rec or not rec.auto_sync_enabled or rec.health_status == "needs_reauth":
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not available for auto-sync")
         tenant_id = rec.customer_id
         ov = None
     else:
@@ -1207,7 +1209,11 @@ async def test_mcp_server_tool(
 
 
 async def run_due_auto_syncs(session_factory) -> int:
-    """Atomically claim and sync enabled MCP servers whose next_sync_at <= now."""
+    """
+    Atomically claim and sync MCP servers with `auto_sync_enabled=True` whose
+    next_sync_at <= now (P1-13: runs metadata-only even if server is disabled;
+    never auto-enables servers or tools).
+    """
     now_iso = _now_iso()
     due_ids: List[str] = []
     async with session_factory() as db:
@@ -1215,7 +1221,7 @@ async def run_due_auto_syncs(session_factory) -> int:
             await db.execute(
                 select(McpServerDB.id, McpServerDB.auto_sync_interval_hours).where(
                     McpServerDB.auto_sync_enabled.is_(True),
-                    McpServerDB.is_enabled.is_(True),
+                    McpServerDB.health_status != "needs_reauth",
                     or_(McpServerDB.next_sync_at.is_(None), McpServerDB.next_sync_at <= now_iso),
                 )
             )
@@ -1223,7 +1229,7 @@ async def run_due_auto_syncs(session_factory) -> int:
         for srv_id, interval_h in rows:
             # Advance next_sync_at first so sibling workers don't pick up the same server
             srv = (await db.execute(select(McpServerDB).where(McpServerDB.id == srv_id))).scalar_one_or_none()
-            if srv and srv.auto_sync_enabled and srv.is_enabled:
+            if srv and srv.auto_sync_enabled and srv.health_status != "needs_reauth":
                 srv.next_sync_at = _next_run_iso(int(interval_h or 24))
                 due_ids.append(str(srv.id))
         if due_ids:
