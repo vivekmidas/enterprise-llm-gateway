@@ -1,11 +1,14 @@
 import json
 import base64
+import hashlib
+import hmac
 import structlog
 from typing import Dict, Any
 from pydantic import BaseModel, Field
 from typing import Optional
 from fastapi import APIRouter, Depends, Request, HTTPException, status, Path
 from app.api.auth.dependencies import dynamic_api_guard
+from app.core.config import get_settings
 from app.core.types.users import User
 from  app.workflows.store import update_node_tokens_in_db
 from app.nodes.registry import NodesRegistry
@@ -14,13 +17,46 @@ from app.nodes.built_in.mails.gmail.pull_mail_trigger_node import ImapEmailPullT
 router = APIRouter(prefix="/webhooks/email", tags=["Email Webhooks"])
 logger = structlog.get_logger(__name__)
 
+def verify_webhook_signature(
+    raw_body: bytes,
+    signature_header: Optional[str],
+    secret: Optional[str],
+    environment: str,
+) -> None:
+    """Verify HMAC-SHA256 webhook signature using constant-time compare.
+
+    Fails closed (401) if a secret is configured and the signature is missing/invalid,
+    or if no secret is configured outside development/test environments.
+    """
+    if not secret:
+        if environment.lower() not in {"development", "dev", "test"}:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Webhook secret not configured.",
+            )
+        return
+    if not signature_header:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing X-Webhook-Signature header.",
+        )
+    provided = signature_header.removeprefix("sha256=").strip()
+    expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid webhook signature.",
+        )
+
+
 @router.post("/{agent_node_id}")
 async def receive_email_webhook(agent_node_id: str = Path(..., description="The ID of the agent node"), request: Request = None):
     """
     Receives email notifications from providers (e.g., Gmail Pub/Sub, Microsoft Graph).
     Dispatches the notification to the appropriate ImapEmailTriggerNode instance.
     """
-    logger.info("email_webhook_received", agent_node_id=agent_node_id, headers=request.headers)
+    # Avoid logging raw request headers (may contain auth/signature secrets).
+    logger.info("email_webhook_received", agent_node_id=agent_node_id)
 
     # Get the generic email trigger node instance from the registry
     # Assuming 'email_trigger' is the name of the node (as updated in the diff above)
@@ -49,13 +85,21 @@ async def receive_email_webhook(agent_node_id: str = Path(..., description="The 
     try:
         # Read the raw body to handle different webhook formats
         raw_body = await request.body()
-        notification_payload = json.loads(raw_body.decode('utf-8'))
-        
-        # Microsoft Graph validation: respond to validation tokens
+
+        # Microsoft Graph validation: respond to validation tokens before signature verification
         if auth_method == "Outlook OAuth2" and "validationToken" in request.query_params:
             validation_token = request.query_params["validationToken"]
             logger.info("outlook_webhook_validation_request", agent_node_id=agent_node_id)
-            return validation_token # Respond with the token to validate the webhook
+            return validation_token
+
+        verify_webhook_signature(
+            raw_body=raw_body,
+            signature_header=request.headers.get("X-Webhook-Signature"),
+            secret=config.get("webhook_secret"),
+            environment=get_settings().ENVIRONMENT,
+        )
+
+        notification_payload = json.loads(raw_body.decode('utf-8'))
 
         await node_instance._handle_api_notification(agent_node_id, notification_payload)
         return {"status": "success", "message": "Notification processed."}
