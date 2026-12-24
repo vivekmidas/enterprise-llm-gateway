@@ -93,11 +93,20 @@ criteria:
     runner: cucumber
     test_ids: ["@journey @workflow-designer @feature:workflow-builder"]
 
-  - id: KB-001
-    domain: knowledge
-    persona: tenant_user
+  - id: LANDING-001
+    domain: landing
+    persona: all
     criticality: important
     polarity: positive
-    summary: Navigate knowledge base, inspect collection/doc, execute query
+    summary: Public landing site loads cleanly with hero content and primary CTAs
     runner: cucumber
-    test_ids: ["TODO"]
+    test_ids: ["@journey @feature:landing"]
+
+  - id: KB-001
+    domain: knowledge
+    persona: tenant_admin
+    criticality: important
+    polarity: positive
+    summary: Navigate Studio Resources catalog and filter by search without errors
+    runner: cucumber
+    test_ids: ["@journey @knowledge @feature:knowledge"]

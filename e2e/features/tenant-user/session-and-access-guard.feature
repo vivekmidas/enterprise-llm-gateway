@@ -1,4 +1,4 @@
-@journey @smoke @tenant-user @rbac @feature:rbac
+@journey @smoke @sanity @regression @tenant-user @role:tenant-user @rbac @feature:rbac
 Feature: Standard Tenant User Access Guard and Session
   As a Standard Tenant User
   I want to sign in safely and be prevented from accessing administrative screens
@@ -10,7 +10,7 @@ Feature: Standard Tenant User Access Guard and Session
     When I open the "/admin/users" page
     Then I should be redirected away from "/admin"
 
-  @negative
+  @negative @feature:auth
   Scenario: Invalid login credentials show a clear error message
     Given I am on the login page
     When I sign in with email "user@gateway.com" and password "wrong-password-123"

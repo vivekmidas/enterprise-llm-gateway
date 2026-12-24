@@ -26,6 +26,16 @@ module.exports = {
     paths: ['features/**/*.feature'],
     tags: '@smoke and not @wip',
   },
+  sanity: {
+    ...common,
+    paths: ['features/**/*.feature'],
+    tags: '@sanity and not @wip',
+  },
+  regression: {
+    ...common,
+    paths: ['features/**/*.feature'],
+    tags: '@regression and not @wip',
+  },
   'system-admin': {
     ...common,
     paths: ['features/system-admin/**/*.feature'],
@@ -44,6 +54,16 @@ module.exports = {
   'tenant-user': {
     ...common,
     paths: ['features/tenant-user/**/*.feature'],
+    tags: 'not @wip',
+  },
+  studio: {
+    ...common,
+    paths: ['features/studio/**/*.feature'],
+    tags: 'not @wip',
+  },
+  knowledge: {
+    ...common,
+    paths: ['features/knowledge/**/*.feature'],
     tags: 'not @wip',
   },
 };
