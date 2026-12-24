@@ -12,8 +12,10 @@ import os
 import json
 from datetime import datetime
 from typing import Tuple, Dict, Any, List
-from sqlalchemy import text
+from sqlalchemy import inspect as sa_inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession
+
+EXCLUDED_BACKUP_COLUMNS = {"password", "password_hash", "key_hash", "client_secret", "access_token", "refresh_token"}
 
 
 def generate_backup_filename(now: datetime = None) -> str:
@@ -105,13 +107,23 @@ async def export_sql_backup(session: AsyncSession, output_dir: str = None) -> Tu
 
     for table in TABLES_TO_EXPORT:
         try:
-            res = await session.execute(text(f"SELECT * FROM {table}"))
+            conn = await session.connection()
+            table_cols = await conn.run_sync(
+                lambda sync_conn, tbl=table: [
+                    col["name"] for col in sa_inspect(sync_conn).get_columns(tbl)
+                ]
+            )
+            export_cols = [c for c in table_cols if c not in EXCLUDED_BACKUP_COLUMNS]
+            if not export_cols:
+                continue
+            select_cols = ", ".join(f"`{c}`" for c in export_cols)
+            res = await session.execute(text(f"SELECT {select_cols} FROM `{table}`"))
             rows = res.mappings().all()
             if not rows:
                 continue
 
             sql_lines.append(f"-- Table: {table} ({len(rows)} records)")
-            columns = list(rows[0].keys())
+            columns = export_cols
             cols_str = ", ".join([f"`{c}`" for c in columns])
 
             for row in rows:

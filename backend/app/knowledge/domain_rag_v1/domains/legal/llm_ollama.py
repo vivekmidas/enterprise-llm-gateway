@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-import requests
+import httpx
 
 class OllamaJsonLLM:
     """
@@ -20,7 +20,7 @@ class OllamaJsonLLM:
         self.timeout = timeout
 
     def generate_json(self, *, system: str, user: str, schema: dict) -> dict:
-        response = requests.post(
+        response = httpx.post(
             self.url,
             json={
                 "model": self.model,
