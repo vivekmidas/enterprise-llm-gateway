@@ -24,6 +24,7 @@ Read this index first when running the `product-manager` skill. Open **only** th
 | Observability & Commits | [epic_workflow_observability_control.md](./epic_workflow_observability_control.md) | Production workflow observability (Part 1) + two-level draft/publish version commits & sandbox routing (Part 2) |
 | Observability PRD (Part 1) | [prd_workflow_observability.md](./prd_workflow_observability.md) | Real-time node status, payload/latency audit (`RunVisualizerModal.tsx`), stop/interrupt & replay, Redis `TraceStore` |
 | Scoped Logging | [epic_tenant_scoped_logging.md](./epic_tenant_scoped_logging.md) | Tenant- and owner-scoped trace indexing & authorized log retrieval via Redis + `/metrics` |
+| `EPIC-DASHBOARD-001` | [epic_admin_execution_dashboard.md](./epic_admin_execution_dashboard.md) | System & Tenant Admin Dashboard (`30m`–`24h` timeseries, stacked tool bar, error/latency/tool charts, Phase 2 retention + quality/drift specs & tickets) |
 
 ## 3. Auth, RBAC, Multi-Tenancy & Architecture
 

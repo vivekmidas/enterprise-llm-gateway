@@ -62,6 +62,10 @@ async def startup_event():
     
     # Initialize the database schema and execute all idempotent seed data
     await init_db()
+
+    # Register non-blocking MySQL sink for structured Metrics / KPI telemetry (#43)
+    from app.core.telemetry_mysql_sink import install_mysql_telemetry_sink
+    install_mysql_telemetry_sink()
     
     # Scan the project for node definitions and register them in memory
     await NodesRegistry.node_auto_discover()
