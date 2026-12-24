@@ -442,12 +442,15 @@ class SafeMcpHttpClient:
         if not self.session_id or not self._pinned_url:
             return
         try:
-            await client.delete(
+            # P0-7: follow_redirects=False guarantees DELETE never follows 3xx into internal IPs.
+            resp = await client.delete(
                 self._pinned_url,
                 headers=self._base_headers(),
                 extensions=self._extensions(),
                 timeout=3.0,
             )
+            if 300 <= resp.status_code < 400:
+                return
         except Exception:
             pass
 
@@ -520,6 +523,8 @@ class SafeMcpHttpClient:
             write=self.read_timeout_s,
             pool=CONNECT_TIMEOUT_S,
         )
+        # P0-7: Backend MCP HTTP clients never follow 3xx redirects on any method (GET/POST/DELETE).
+        # Browser-followed redirects are strictly limited to front-channel OAuth consent URLs.
         return httpx.AsyncClient(timeout=timeout, follow_redirects=False)
 
     async def _run_init_stages(
