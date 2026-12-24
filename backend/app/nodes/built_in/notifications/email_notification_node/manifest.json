@@ -69,6 +69,14 @@
             "default": "normal",
             "required": false,
             "description": "Default email priority (sets X-Priority, Importance, and X-MSMail-Priority headers)."
+        },
+        {
+            "key": "is_html",
+            "type": "boolean",
+            "label": "Send as HTML",
+            "default": false,
+            "required": false,
+            "description": "When enabled, sends 'body' with text/html MIME type; otherwise sends text/plain."
         }
     ],
     "system_properties": [
@@ -147,15 +155,14 @@
     "input_contract": {
         "version": "1.0",
         "rules": [
-            {"field_name": "to", "field_type": "array", "required": false, "description": "Primary recipient email address(es)."},
+            {"field_name": "to", "field_type": "array", "required": true, "description": "Primary recipient email address(es)."},
             {"field_name": "cc", "field_type": "array", "required": false, "description": "CC recipient email address(es)."},
             {"field_name": "bcc", "field_type": "array", "required": false, "description": "BCC recipient email address(es)."},
             {"field_name": "reply_to", "field_type": "string", "required": false, "description": "Reply-To email address."},
             {"field_name": "from_name", "field_type": "string", "required": false, "description": "Optional sender display name override."},
             {"field_name": "subject", "field_type": "string", "required": false, "description": "Email subject."},
-            {"field_name": "body", "field_type": "string", "required": false, "description": "Plain-text message body (or fallback body)."},
-            {"field_name": "body_text", "field_type": "string", "required": false, "description": "Explicit plain-text message body."},
-            {"field_name": "body_html", "field_type": "string", "required": false, "description": "HTML message body (sent as multipart/alternative when paired with text body)."},
+            {"field_name": "body", "field_type": "string", "required": false, "description": "Email body content (plain text by default, or HTML when is_html is true)."},
+            {"field_name": "is_html", "field_type": "boolean", "required": false, "description": "When true, send 'body' as text/html; otherwise send as text/plain."},
             {"field_name": "attachments", "field_type": "array", "required": false, "description": "Inline attachments: list of {filename, content_base64 | content, content_type?}."},
             {"field_name": "priority", "field_type": "string", "required": false, "allowed_values": ["low", "normal", "high", "critical"]}
         ],

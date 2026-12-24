@@ -54,6 +54,14 @@ def _resolve_tls_mode(cfg: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]
     return ("starttls" if bool(cfg.get("smtp_use_tls", True)) else "none"), None
 
 
+def _parse_bool(value: Any, default: bool = False) -> bool:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"true", "1", "yes", "on"}
+
+
 def _resolve_timeout(cfg: Dict[str, Any]) -> float:
     raw = cfg.get("smtp_timeout_seconds")
     if raw is None or raw == "":
@@ -169,8 +177,8 @@ def _send_smtp_email(
     bcc: List[str],
     reply_to: str,
     subject: str,
-    body_text: str,
-    body_html: str,
+    body: str,
+    is_html: bool,
     priority: str,
     attachments: List[Dict[str, Any]],
 ) -> None:
@@ -188,13 +196,10 @@ def _send_smtp_email(
     msg["Importance"] = importance
     msg["X-MSMail-Priority"] = ms_priority
 
-    if body_text and body_html:
-        msg.set_content(body_text)
-        msg.add_alternative(body_html, subtype="html")
-    elif body_html:
-        msg.set_content(body_html, subtype="html")
+    if is_html:
+        msg.set_content(body, subtype="html")
     else:
-        msg.set_content(body_text)
+        msg.set_content(body)
 
     for att in attachments:
         msg.add_attachment(
@@ -288,19 +293,11 @@ class EmailNotificationNode(BaseNotificationNode):
         if reply_to and has_crlf(reply_to):
             return self._fail(inp, "reply_to must not contain CR/LF characters.", 400, "header_injection")
 
-        has_explicit_text = payload.get("body_text") is not None or payload.get("body") is not None or payload.get("message") is not None
-        body_html = str(payload.get("body_html")) if payload.get("body_html") is not None else ""
-        if body_html and len(body_html.encode("utf-8")) > MAX_BODY_LEN:
-            return self._fail(inp, f"HTML body exceeds {MAX_BODY_LEN} bytes.", 400, "body_too_large")
-
-        if payload.get("body_text") is not None:
-            body_text = str(payload.get("body_text"))
-        elif has_explicit_text:
-            body_text = body
-        elif body_html:
-            body_text = ""
-        else:
-            body_text = body
+        is_html = (
+            _parse_bool(payload.get("is_html"))
+            if payload.get("is_html") is not None
+            else _parse_bool(cfg.get("is_html", False))
+        )
 
         attachments, att_err = _parse_attachments(payload.get("attachments"))
         if att_err is not None:
@@ -323,7 +320,7 @@ class EmailNotificationNode(BaseNotificationNode):
                 "bcc": bcc,
                 "subject": subject,
                 "priority": priority,
-                "has_html": bool(body_html),
+                "has_html": is_html,
                 "attachment_count": len(attachments),
                 "tls_mode": tls_mode,
                 "message_id": message_id,
@@ -343,7 +340,7 @@ class EmailNotificationNode(BaseNotificationNode):
                 recipients=recipients,
                 cc=cc,
                 bcc_count=len(bcc),
-                has_html=bool(body_html),
+                has_html=is_html,
                 attachment_count=len(attachments),
                 tls_mode=tls_mode,
                 subject=subject,
@@ -365,7 +362,7 @@ class EmailNotificationNode(BaseNotificationNode):
             recipients=recipients,
             cc=cc,
             bcc_count=len(bcc),
-            has_html=bool(body_html),
+            has_html=is_html,
             attachment_count=len(attachments),
             trace_id=inp.trace_id,
         )
@@ -385,8 +382,8 @@ class EmailNotificationNode(BaseNotificationNode):
                 bcc=bcc,
                 reply_to=reply_to,
                 subject=subject,
-                body_text=body_text,
-                body_html=body_html,
+                body=body,
+                is_html=is_html,
                 priority=priority,
                 attachments=attachments,
             )

@@ -415,8 +415,8 @@ async def test_email_positive_full_smtp_multipart_attachments_and_headers():
                     "bcc": ["audit@gateway.com"],
                     "reply_to": "support@gateway.com",
                     "subject": "Monthly Report",
-                    "body_text": "Plain text summary.",
-                    "body_html": "<h1>Monthly Report</h1><p>HTML summary.</p>",
+                    "body": "<h1>Monthly Report</h1><p>HTML summary.</p>",
+                    "is_html": True,
                     "priority": "high",
                     "attachments": [
                         {"filename": "report.pdf", "content_base64": b64_pdf, "content_type": "application/pdf"},
@@ -459,9 +459,8 @@ async def test_email_positive_full_smtp_multipart_attachments_and_headers():
     assert attachments[1].get_content_type() == "text/plain"
     assert attachments[1].get_payload(decode=True) == b"Attached notes."
 
-    body_part = sent_msg.get_body(preferencelist=("plain",))
     html_part = sent_msg.get_body(preferencelist=("html",))
-    assert "Plain text summary." in body_part.get_content()
+    assert html_part is not None
     assert "<h1>Monthly Report</h1>" in html_part.get_content()
 
 
@@ -480,7 +479,8 @@ async def test_email_positive_ssl_mode_and_html_only():
                 {
                     "to": ["ops@gateway.com"],
                     "subject": "HTML Only",
-                    "body_html": "<p>Hello HTML</p>",
+                    "body": "<p>Hello HTML</p>",
+                    "is_html": True,
                     "priority": "critical",
                 },
                 cfg,
@@ -666,6 +666,63 @@ async def test_email_negative_smtp_stage_reported_on_disconnect():
     assert "smtp_error" in out.violations
     assert "during starttls:" in (out.error_message or "")
     assert "Connection unexpectedly closed" in (out.error_message or "")
+
+
+@pytest.mark.asyncio
+async def test_email_is_html_switches_mime_type():
+    node = _init_node(EmailNotificationNode, "email_notification", "SMTP email")
+
+    # Default (is_html omitted / false) sends text/plain
+    smtp_cm, smtp_server = _mock_smtp()
+    with patch(
+        "app.nodes.built_in.notifications.email_notification_node.email_notification_node.smtplib.SMTP",
+        return_value=smtp_cm,
+    ):
+        out = await node.execute(
+            _inp(
+                {"to": ["ops@gateway.com"], "subject": "Text", "body": "Plain text"},
+                EMAIL_SMTP_CFG,
+            )
+        )
+    assert out.status == "success"
+    msg = smtp_server.send_message.call_args.args[0]
+    assert msg.get_content_type() == "text/plain"
+    assert json.loads(out.data)["has_html"] is False
+
+    # is_html=True (or string "true") sends text/html
+    smtp_cm, smtp_server = _mock_smtp()
+    with patch(
+        "app.nodes.built_in.notifications.email_notification_node.email_notification_node.smtplib.SMTP",
+        return_value=smtp_cm,
+    ):
+        out = await node.execute(
+            _inp(
+                {"to": ["ops@gateway.com"], "subject": "HTML", "body": "<p>Hi</p>", "is_html": "true"},
+                EMAIL_SMTP_CFG,
+            )
+        )
+    assert out.status == "success"
+    msg = smtp_server.send_message.call_args.args[0]
+    assert msg.get_content_type() == "text/html"
+    assert "<p>Hi</p>" in msg.get_content()
+    assert json.loads(out.data)["has_html"] is True
+
+    # Config default is_html=True applies when runtime input omits it
+    smtp_cm, smtp_server = _mock_smtp()
+    with patch(
+        "app.nodes.built_in.notifications.email_notification_node.email_notification_node.smtplib.SMTP",
+        return_value=smtp_cm,
+    ):
+        out = await node.execute(
+            _inp(
+                {"to": ["ops@gateway.com"], "subject": "HTML", "body": "<b>Cfg HTML</b>"},
+                {**EMAIL_SMTP_CFG, "is_html": True},
+            )
+        )
+    assert out.status == "success"
+    msg = smtp_server.send_message.call_args.args[0]
+    assert msg.get_content_type() == "text/html"
+    assert json.loads(out.data)["has_html"] is True
 
     out_too_many = await node.execute(
         _inp(

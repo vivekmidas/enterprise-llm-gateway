@@ -72,19 +72,16 @@ class BaseNotificationNode(BaseNode, abc.ABC):
         if len(subject) > MAX_SUBJECT_LEN:
             return self._fail(inp, f"Subject exceeds {MAX_SUBJECT_LEN} characters.", 400, "subject_too_long")
 
-        # Derive body from explicit body/body_text/message/body_html or pretty JSON fallback for workflow chaining.
-        raw_body = (
-            payload.get("body")
-            if payload.get("body") is not None
-            else payload.get("body_text")
-            if payload.get("body_text") is not None
-            else payload.get("message")
-            if payload.get("message") is not None
-            else payload.get("body_html")
+        # Derive body by picking the first non-empty field: body > message.
+        # Fall back to pretty JSON only when neither key is provided.
+        body_keys = ("body", "message")
+        raw_body = next(
+            (payload[k] for k in body_keys if payload.get(k) is not None and str(payload[k]).strip()),
+            None,
         )
-        if raw_body is None:
+        if raw_body is None and not any(k in payload for k in body_keys):
             raw_body = json.dumps(payload, indent=2) if payload else ""
-        body = str(raw_body)
+        body = "" if raw_body is None else str(raw_body)
         if not body.strip():
             return self._fail(inp, "Notification body cannot be empty.", 400, "missing_body")
         if len(body.encode("utf-8")) > MAX_BODY_LEN:
