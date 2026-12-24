@@ -5,6 +5,7 @@ import json
 import mimetypes
 import os
 import smtplib
+import ssl
 from email.message import EmailMessage
 from email.utils import formataddr
 from typing import Any, Dict, List, Optional, Tuple
@@ -35,6 +36,14 @@ _PRIORITY_HEADERS: Dict[str, Tuple[str, str, str]] = {
     "low": ("5", "Low", "Low"),
 }
 
+test="""{
+  "to": [
+    "vivek.jain@midasminds.in"
+  ],
+  "body": "body",
+  "subject": "subject",
+  "priority": "normal"
+}"""
 
 def _resolve_tls_mode(cfg: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
     raw_mode = str(cfg.get("smtp_tls_mode") or "").strip().lower()
@@ -136,6 +145,15 @@ def _parse_attachments(raw_attachments: Any) -> Tuple[List[Dict[str, Any]], Opti
     return decoded, None
 
 
+class _SmtpStageError(Exception):
+    """Wraps an SMTP exception with the failing protocol stage for diagnostics."""
+
+    def __init__(self, stage: str, cause: Exception) -> None:
+        super().__init__(str(cause))
+        self.stage = stage
+        self.cause = cause
+
+
 def _send_smtp_email(
     *,
     host: str,
@@ -189,15 +207,27 @@ def _send_smtp_email(
     # Keep BCC out of message headers while delivering to all envelope recipients.
     all_recipients = recipients + cc + bcc
     smtp_cls = smtplib.SMTP_SSL if tls_mode == "ssl" else smtplib.SMTP
-    with smtp_cls(host, port, timeout=timeout) as server:
-        if tls_mode == "starttls":
-            server.starttls()
-        if username:
-            server.login(username, password)
-        if cc or bcc:
-            server.send_message(msg, to_addrs=all_recipients)
-        else:
-            server.send_message(msg)
+    stage = "connect"
+    try:
+        with smtp_cls(host, port, timeout=timeout) as server:
+            if tls_mode == "starttls":
+                # Explicit EHLO before and after STARTTLS matches RFC 3207 and avoids servers dropping stale capabilities.
+                stage = "ehlo"
+                server.ehlo()
+                stage = "starttls"
+                server.starttls(context=ssl.create_default_context())
+                stage = "ehlo_post_tls"
+                server.ehlo()
+            if username:
+                stage = "login"
+                server.login(username, password)
+            stage = "send_message"
+            if cc or bcc:
+                server.send_message(msg, to_addrs=all_recipients)
+            else:
+                server.send_message(msg)
+    except Exception as exc:
+        raise _SmtpStageError(stage, exc) from exc
 
 
 class EmailNotificationNode(BaseNotificationNode):
@@ -346,8 +376,8 @@ class EmailNotificationNode(BaseNotificationNode):
                 port=int(smtp_port),
                 tls_mode=tls_mode,
                 timeout=timeout_seconds,
-                username=str(cfg.get("smtp_username") or ""),
-                password=str(cfg.get("smtp_password") or ""),
+                username=str(cfg.get("smtp_username") or "").strip(),
+                password=str(cfg.get("smtp_password") or "").strip(),
                 from_address=from_address,
                 from_name=from_name,
                 recipients=recipients,
@@ -359,6 +389,22 @@ class EmailNotificationNode(BaseNotificationNode):
                 body_html=body_html,
                 priority=priority,
                 attachments=attachments,
+            )
+        except _SmtpStageError as exc:
+            self.logger.error(
+                "notification_email_failed",
+                stage=exc.stage,
+                error=str(exc.cause),
+                smtp_host=smtp_host,
+                smtp_port=smtp_port,
+                tls_mode=tls_mode,
+                trace_id=inp.trace_id,
+            )
+            return self._fail(
+                inp,
+                f"SMTP delivery failed during {exc.stage}: {exc.cause}",
+                502,
+                "smtp_error",
             )
         except Exception as exc:
             self.logger.error("notification_email_failed", error=str(exc), trace_id=inp.trace_id)

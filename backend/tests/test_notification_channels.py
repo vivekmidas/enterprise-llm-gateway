@@ -619,6 +619,54 @@ async def test_email_negative_invalid_attachments():
     assert out_missing_content.status == "failure"
     assert "invalid_attachment" in out_missing_content.violations
 
+
+@pytest.mark.asyncio
+async def test_email_positive_starttls_ehlo_and_strips_credentials():
+    node = _init_node(EmailNotificationNode, "email_notification", "SMTP email")
+    smtp_cm, smtp_server = _mock_smtp()
+    cfg = {
+        **EMAIL_SMTP_CFG,
+        "smtp_username": "  notifier@gateway.com  ",
+        "smtp_password": "  app-secret-pass  ",
+    }
+
+    with patch(
+        "app.nodes.built_in.notifications.email_notification_node.email_notification_node.smtplib.SMTP",
+        return_value=smtp_cm,
+    ):
+        out = await node.execute(
+            _inp({"to": ["ops@gateway.com"], "subject": "Hi", "body": "Test"}, cfg)
+        )
+
+    assert out.status == "success"
+    assert smtp_server.ehlo.call_count == 2
+    smtp_server.starttls.assert_called_once()
+    assert "context" in smtp_server.starttls.call_args.kwargs
+    smtp_server.login.assert_called_once_with("notifier@gateway.com", "app-secret-pass")
+
+
+@pytest.mark.asyncio
+async def test_email_negative_smtp_stage_reported_on_disconnect():
+    import smtplib
+
+    node = _init_node(EmailNotificationNode, "email_notification", "SMTP email")
+    smtp_cm, smtp_server = _mock_smtp()
+    smtp_server.starttls.side_effect = smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
+
+    with patch(
+        "app.nodes.built_in.notifications.email_notification_node.email_notification_node.smtplib.SMTP",
+        return_value=smtp_cm,
+    ):
+        out = await node.execute(
+            _inp({"to": ["ops@gateway.com"], "subject": "Hi", "body": "Test"}, EMAIL_SMTP_CFG)
+        )
+
+    assert out.status == "failure"
+    assert out.error_code == 502
+    assert "smtp_error" in out.violations
+    assert "during starttls:" in (out.error_message or "")
+    assert "Connection unexpectedly closed" in (out.error_message or "")
+
     out_too_many = await node.execute(
         _inp(
             {

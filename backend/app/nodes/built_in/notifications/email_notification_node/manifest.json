@@ -91,14 +91,14 @@
             "type": "string",
             "label": "SMTP Username",
             "default": "",
-            "description": "Optional SMTP authentication username."
+            "description": "Optional SMTP authentication username. For Gmail, use your full email address (normal account password alone will not work — pair with an App Password)."
         },
         {
             "key": "smtp_password",
             "type": "string",
             "label": "SMTP Password",
             "default": "",
-            "description": "Optional SMTP authentication password."
+            "description": "Optional SMTP authentication password. For Gmail, your regular password will not work — enable 2-Step Verification and generate a 16-character App Password at https://myaccount.google.com/apppasswords"
         },
         {
             "key": "smtp_use_tls",
