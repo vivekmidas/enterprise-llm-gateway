@@ -2,8 +2,8 @@
     "name": "email_notification",
     "label": "Email Notification",
     "node_type": "TOOL",
-    "description": "Send outbound SMTP email notifications with recipient domain allowlist and dry-run support.",
-    "version": "1.0.1",
+    "description": "Generic SMTP email node supporting TLS/SSL/STARTTLS, sender display name, TO/CC/BCC, reply-to, plain-text & HTML bodies, inline/base64 attachments, priority headers, domain allowlist, and dry-run mode.",
+    "version": "1.1.0",
     "category": "notifications",
     "group": "Notifications",
     "icon": "mail",
@@ -35,7 +35,40 @@
             "label": "Default Recipients (comma-separated)",
             "default": "",
             "required": false,
-            "description": "Default recipient email addresses."
+            "description": "Default TO recipient email addresses."
+        },
+        {
+            "key": "cc",
+            "type": "string",
+            "label": "Default CC (comma-separated)",
+            "default": "",
+            "required": false,
+            "description": "Default CC recipient email addresses."
+        },
+        {
+            "key": "bcc",
+            "type": "string",
+            "label": "Default BCC (comma-separated)",
+            "default": "",
+            "required": false,
+            "description": "Default BCC recipient email addresses (omitted from headers)."
+        },
+        {
+            "key": "reply_to",
+            "type": "string",
+            "label": "Default Reply-To",
+            "default": "",
+            "required": false,
+            "description": "Default Reply-To email address."
+        },
+        {
+            "key": "priority",
+            "type": "choice",
+            "label": "Default Priority",
+            "options": ["low", "normal", "high", "critical"],
+            "default": "normal",
+            "required": false,
+            "description": "Default email priority (sets X-Priority, Importance, and X-MSMail-Priority headers)."
         }
     ],
     "system_properties": [
@@ -51,7 +84,7 @@
             "type": "number",
             "label": "SMTP Port",
             "default": 587,
-            "description": "SMTP server port (default 587 for STARTTLS)."
+            "description": "SMTP server port (587 for STARTTLS, 465 for SSL, 25 for plain)."
         },
         {
             "key": "smtp_username",
@@ -72,7 +105,22 @@
             "type": "boolean",
             "label": "SMTP Use STARTTLS",
             "default": true,
-            "description": "Upgrade SMTP connection using STARTTLS."
+            "description": "Legacy STARTTLS toggle used when smtp_tls_mode is not set."
+        },
+        {
+            "key": "smtp_tls_mode",
+            "type": "choice",
+            "label": "SMTP TLS Mode",
+            "options": ["", "starttls", "ssl", "none"],
+            "default": "",
+            "description": "Connection security mode: 'starttls' (port 587), 'ssl' (implicit TLS / port 465), or 'none'. Falls back to smtp_use_tls when blank."
+        },
+        {
+            "key": "smtp_timeout_seconds",
+            "type": "number",
+            "label": "SMTP Timeout (seconds)",
+            "default": 10,
+            "description": "Connection and send timeout in seconds (clamped 1-60)."
         },
         {
             "key": "from_address",
@@ -82,19 +130,33 @@
             "description": "Sender email address for SMTP delivery."
         },
         {
+            "key": "from_name",
+            "type": "string",
+            "label": "From Display Name",
+            "default": "",
+            "description": "Optional sender display name (e.g. 'Acme Support')."
+        },
+        {
             "key": "allowed_recipient_domains",
             "type": "string",
             "label": "Allowed Recipient Domains (comma-separated)",
             "default": "",
-            "description": "Optional domain allowlist for email recipients (e.g. 'gateway.com,acme.com')."
+            "description": "Optional domain allowlist applied to TO, CC, and BCC recipients (e.g. 'gateway.com,acme.com')."
         }
     ],
     "input_contract": {
         "version": "1.0",
         "rules": [
-            {"field_name": "to", "field_type": "array", "required": false, "description": "Recipient email address(es)."},
+            {"field_name": "to", "field_type": "array", "required": false, "description": "Primary recipient email address(es)."},
+            {"field_name": "cc", "field_type": "array", "required": false, "description": "CC recipient email address(es)."},
+            {"field_name": "bcc", "field_type": "array", "required": false, "description": "BCC recipient email address(es)."},
+            {"field_name": "reply_to", "field_type": "string", "required": false, "description": "Reply-To email address."},
+            {"field_name": "from_name", "field_type": "string", "required": false, "description": "Optional sender display name override."},
             {"field_name": "subject", "field_type": "string", "required": false, "description": "Email subject."},
-            {"field_name": "body", "field_type": "string", "required": false, "description": "Message body text."},
+            {"field_name": "body", "field_type": "string", "required": false, "description": "Plain-text message body (or fallback body)."},
+            {"field_name": "body_text", "field_type": "string", "required": false, "description": "Explicit plain-text message body."},
+            {"field_name": "body_html", "field_type": "string", "required": false, "description": "HTML message body (sent as multipart/alternative when paired with text body)."},
+            {"field_name": "attachments", "field_type": "array", "required": false, "description": "Inline attachments: list of {filename, content_base64 | content, content_type?}."},
             {"field_name": "priority", "field_type": "string", "required": false, "allowed_values": ["low", "normal", "high", "critical"]}
         ],
         "additional_fields": true
@@ -108,7 +170,12 @@
             {"field_name": "recipients", "field_type": "array", "required": true},
             {"field_name": "subject", "field_type": "string", "required": true},
             {"field_name": "message_id", "field_type": "string", "required": true},
-            {"field_name": "sent_at", "field_type": "string", "required": true}
+            {"field_name": "sent_at", "field_type": "string", "required": true},
+            {"field_name": "cc", "field_type": "array", "required": false},
+            {"field_name": "bcc", "field_type": "array", "required": false},
+            {"field_name": "has_html", "field_type": "boolean", "required": false},
+            {"field_name": "attachment_count", "field_type": "integer", "required": false},
+            {"field_name": "tls_mode", "field_type": "string", "required": false}
         ],
         "additional_fields": true
     }

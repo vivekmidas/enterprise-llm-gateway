@@ -4,6 +4,7 @@ One test function per test case (positive and negative). All actions are logged
 at DEBUG level for easy troubleshooting with ``pytest -o log_cli=true --log-cli-level=DEBUG``.
 """
 
+import base64
 import json
 import logging
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -388,6 +389,249 @@ async def test_email_negative_smtp_exception():
     assert out.status == "failure"
     assert out.error_code == 502
     assert "smtp_error" in out.violations
+
+
+# ---------------------------------------------------------------------------
+# Email Notification Node - Extended Generic SMTP Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_email_positive_full_smtp_multipart_attachments_and_headers():
+    node = _init_node(EmailNotificationNode, "email_notification", "SMTP email")
+    smtp_cm, smtp_server = _mock_smtp()
+    pdf_bytes = b"%PDF-1.4 sample"
+    b64_pdf = base64.b64encode(pdf_bytes).decode("ascii")
+
+    with patch(
+        "app.nodes.built_in.notifications.email_notification_node.email_notification_node.smtplib.SMTP",
+        return_value=smtp_cm,
+    ) as smtp_cls:
+        out = await node.execute(
+            _inp(
+                {
+                    "to": ["ops@gateway.com"],
+                    "cc": ["lead@acme.com"],
+                    "bcc": ["audit@gateway.com"],
+                    "reply_to": "support@gateway.com",
+                    "subject": "Monthly Report",
+                    "body_text": "Plain text summary.",
+                    "body_html": "<h1>Monthly Report</h1><p>HTML summary.</p>",
+                    "priority": "high",
+                    "attachments": [
+                        {"filename": "report.pdf", "content_base64": b64_pdf, "content_type": "application/pdf"},
+                        {"filename": "notes.txt", "content": "Attached notes."},
+                    ],
+                },
+                {**EMAIL_SMTP_CFG, "from_name": "Acme Bot", "smtp_timeout_seconds": 25},
+            )
+        )
+
+    assert out.status == "success"
+    parsed = json.loads(out.data)
+    assert parsed["sent"] is True
+    assert parsed["cc"] == ["lead@acme.com"]
+    assert parsed["bcc"] == ["audit@gateway.com"]
+    assert parsed["has_html"] is True
+    assert parsed["attachment_count"] == 2
+    assert parsed["tls_mode"] == "starttls"
+
+    smtp_cls.assert_called_once_with("smtp.gateway.local", 587, timeout=25.0)
+    smtp_server.starttls.assert_called_once()
+    call_args = smtp_server.send_message.call_args
+    sent_msg = call_args.args[0]
+    assert call_args.kwargs["to_addrs"] == ["ops@gateway.com", "lead@acme.com", "audit@gateway.com"]
+    assert sent_msg["From"] == "Acme Bot <noreply@gateway.com>"
+    assert sent_msg["Cc"] == "lead@acme.com"
+    assert sent_msg["Bcc"] is None
+    assert sent_msg["Reply-To"] == "support@gateway.com"
+    assert sent_msg["X-Priority"] == "2"
+    assert sent_msg["Importance"] == "High"
+    assert sent_msg["X-MSMail-Priority"] == "High"
+
+    assert sent_msg.is_multipart()
+    attachments = list(sent_msg.iter_attachments())
+    assert len(attachments) == 2
+    assert attachments[0].get_filename() == "report.pdf"
+    assert attachments[0].get_content_type() == "application/pdf"
+    assert attachments[0].get_payload(decode=True) == pdf_bytes
+    assert attachments[1].get_filename() == "notes.txt"
+    assert attachments[1].get_content_type() == "text/plain"
+    assert attachments[1].get_payload(decode=True) == b"Attached notes."
+
+    body_part = sent_msg.get_body(preferencelist=("plain",))
+    html_part = sent_msg.get_body(preferencelist=("html",))
+    assert "Plain text summary." in body_part.get_content()
+    assert "<h1>Monthly Report</h1>" in html_part.get_content()
+
+
+@pytest.mark.asyncio
+async def test_email_positive_ssl_mode_and_html_only():
+    node = _init_node(EmailNotificationNode, "email_notification", "SMTP email")
+    smtp_cm, smtp_server = _mock_smtp()
+    cfg = {**EMAIL_SMTP_CFG, "smtp_port": 465, "smtp_tls_mode": "ssl"}
+
+    with patch(
+        "app.nodes.built_in.notifications.email_notification_node.email_notification_node.smtplib.SMTP_SSL",
+        return_value=smtp_cm,
+    ) as ssl_cls:
+        out = await node.execute(
+            _inp(
+                {
+                    "to": ["ops@gateway.com"],
+                    "subject": "HTML Only",
+                    "body_html": "<p>Hello HTML</p>",
+                    "priority": "critical",
+                },
+                cfg,
+            )
+        )
+
+    assert out.status == "success"
+    parsed = json.loads(out.data)
+    assert parsed["tls_mode"] == "ssl"
+    assert parsed["has_html"] is True
+    ssl_cls.assert_called_once_with("smtp.gateway.local", 465, timeout=10.0)
+    smtp_server.starttls.assert_not_called()
+    sent_msg = smtp_server.send_message.call_args.args[0]
+    assert sent_msg.get_content_type() == "text/html"
+    assert sent_msg["X-Priority"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_email_positive_plain_mode_no_tls():
+    node = _init_node(EmailNotificationNode, "email_notification", "SMTP email")
+    smtp_cm, smtp_server = _mock_smtp()
+    cfg = {**EMAIL_SMTP_CFG, "smtp_port": 25, "smtp_tls_mode": "none", "smtp_username": ""}
+
+    with patch(
+        "app.nodes.built_in.notifications.email_notification_node.email_notification_node.smtplib.SMTP",
+        return_value=smtp_cm,
+    ) as smtp_cls:
+        out = await node.execute(
+            _inp({"to": ["ops@gateway.com"], "subject": "Plain", "body": "Hi", "priority": "low"}, cfg)
+        )
+
+    assert out.status == "success"
+    smtp_cls.assert_called_once_with("smtp.gateway.local", 25, timeout=10.0)
+    smtp_server.starttls.assert_not_called()
+    smtp_server.login.assert_not_called()
+    assert smtp_server.send_message.call_args.args[0]["X-Priority"] == "5"
+
+
+@pytest.mark.asyncio
+async def test_email_negative_invalid_tls_mode():
+    node = _init_node(EmailNotificationNode, "email_notification", "SMTP email")
+    out = await node.execute(
+        _inp(
+            {"to": ["ops@gateway.com"], "subject": "Hi", "body": "Test"},
+            {**EMAIL_SMTP_CFG, "smtp_tls_mode": "bogus"},
+        )
+    )
+    assert out.status == "failure"
+    assert out.error_code == 400
+    assert "invalid_tls_mode" in out.violations
+
+
+@pytest.mark.asyncio
+async def test_email_negative_bcc_domain_blocked():
+    node = _init_node(EmailNotificationNode, "email_notification", "SMTP email")
+    out = await node.execute(
+        _inp(
+            {"to": ["ops@gateway.com"], "bcc": ["leak@evil.org"], "subject": "Hi", "body": "Test"},
+            EMAIL_SMTP_CFG,
+        )
+    )
+    assert out.status == "failure"
+    assert out.error_code == 403
+    assert "recipient_domain_blocked" in out.violations
+
+
+@pytest.mark.asyncio
+async def test_email_negative_total_recipient_limit_across_to_cc_bcc():
+    node = _init_node(EmailNotificationNode, "email_notification", "SMTP email")
+    out = await node.execute(
+        _inp(
+            {
+                "to": [f"t{i}@gateway.com" for i in range(15)],
+                "cc": [f"c{i}@gateway.com" for i in range(11)],
+                "subject": "Blast",
+                "body": "Too many",
+            },
+            EMAIL_SMTP_CFG,
+        )
+    )
+    assert out.status == "failure"
+    assert out.error_code == 400
+    assert "recipient_limit_exceeded" in out.violations
+
+
+@pytest.mark.asyncio
+async def test_email_negative_from_name_and_reply_to_crlf():
+    node = _init_node(EmailNotificationNode, "email_notification", "SMTP email")
+    out_from = await node.execute(
+        _inp(
+            {"to": ["ops@gateway.com"], "subject": "Hi", "body": "Test"},
+            {**EMAIL_SMTP_CFG, "from_name": "Bad\r\nName"},
+        )
+    )
+    assert out_from.status == "failure"
+    assert "header_injection" in out_from.violations
+
+    out_reply = await node.execute(
+        _inp(
+            {"to": ["ops@gateway.com"], "reply_to": "a@gateway.com\nBcc: e@x.com", "subject": "Hi", "body": "Test"},
+            EMAIL_SMTP_CFG,
+        )
+    )
+    assert out_reply.status == "failure"
+    assert "header_injection" in out_reply.violations
+
+
+@pytest.mark.asyncio
+async def test_email_negative_invalid_attachments():
+    node = _init_node(EmailNotificationNode, "email_notification", "SMTP email")
+    out_bad_b64 = await node.execute(
+        _inp(
+            {
+                "to": ["ops@gateway.com"],
+                "subject": "Hi",
+                "body": "Test",
+                "attachments": [{"filename": "a.bin", "content_base64": "!!!not-base64!!!"}],
+            },
+            EMAIL_SMTP_CFG,
+        )
+    )
+    assert out_bad_b64.status == "failure"
+    assert "invalid_attachment" in out_bad_b64.violations
+
+    out_missing_content = await node.execute(
+        _inp(
+            {
+                "to": ["ops@gateway.com"],
+                "subject": "Hi",
+                "body": "Test",
+                "attachments": [{"filename": "a.txt"}],
+            },
+            EMAIL_SMTP_CFG,
+        )
+    )
+    assert out_missing_content.status == "failure"
+    assert "invalid_attachment" in out_missing_content.violations
+
+    out_too_many = await node.execute(
+        _inp(
+            {
+                "to": ["ops@gateway.com"],
+                "subject": "Hi",
+                "body": "Test",
+                "attachments": [{"filename": f"f{i}.txt", "content": "x"} for i in range(11)],
+            },
+            EMAIL_SMTP_CFG,
+        )
+    )
+    assert out_too_many.status == "failure"
+    assert "attachment_limit_exceeded" in out_too_many.violations
 
 
 # ---------------------------------------------------------------------------

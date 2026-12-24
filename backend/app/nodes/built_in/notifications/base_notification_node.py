@@ -72,8 +72,16 @@ class BaseNotificationNode(BaseNode, abc.ABC):
         if len(subject) > MAX_SUBJECT_LEN:
             return self._fail(inp, f"Subject exceeds {MAX_SUBJECT_LEN} characters.", 400, "subject_too_long")
 
-        # Derive body from explicit body/message or pretty JSON fallback for workflow chaining.
-        raw_body = payload.get("body") if payload.get("body") is not None else payload.get("message")
+        # Derive body from explicit body/body_text/message/body_html or pretty JSON fallback for workflow chaining.
+        raw_body = (
+            payload.get("body")
+            if payload.get("body") is not None
+            else payload.get("body_text")
+            if payload.get("body_text") is not None
+            else payload.get("message")
+            if payload.get("message") is not None
+            else payload.get("body_html")
+        )
         if raw_body is None:
             raw_body = json.dumps(payload, indent=2) if payload else ""
         body = str(raw_body)
@@ -149,8 +157,10 @@ class BaseNotificationNode(BaseNode, abc.ABC):
         for key, value in payload.items():
             if value is None:
                 continue
-            if key == "to" and isinstance(value, list):
+            if key in {"to", "cc", "bcc"} and isinstance(value, list):
                 normalized[key] = [str(v) for v in value if v is not None]
+            elif key == "attachments" and isinstance(value, list):
+                normalized[key] = value
             elif isinstance(value, str):
                 normalized[key] = value
             elif isinstance(value, (dict, list)):

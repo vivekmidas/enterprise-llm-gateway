@@ -39,10 +39,17 @@ def test_email_notification_separates_system_and_user():
     by_key = {f.key: f.scope for f in fields}
     assert by_key["smtp_host"] == "system"
     assert by_key["smtp_password"] == "system"
+    assert by_key["smtp_tls_mode"] == "system"
+    assert by_key["smtp_timeout_seconds"] == "system"
     assert by_key["from_address"] == "system"
+    assert by_key["from_name"] == "system"
     assert by_key["dry_run"] == "user"
     assert by_key["subject"] == "user"
     assert by_key["to"] == "user"
+    assert by_key["cc"] == "user"
+    assert by_key["bcc"] == "user"
+    assert by_key["reply_to"] == "user"
+    assert by_key["priority"] == "user"
 
 
 def test_mysql_credentials_in_system_scope():
