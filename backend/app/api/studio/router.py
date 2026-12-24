@@ -957,11 +957,12 @@ async def execute_studio_v2_tool(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    return await resources_service.execute_v2_tool(
+    # Studio Test Window path: direct execution with caller-supplied concrete manifest inputs.
+    return await resources_service.execute_v2_tool_direct(
         db=db,
         current_user=current_user,
         tool_id=tool_id,
-        runtime_inputs=body.runtime_inputs,
+        manifest_inputs=body.runtime_inputs,
         version_number=body.version_number,
         requested_customer_id=customer_id,
         source="studio_api",

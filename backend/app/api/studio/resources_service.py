@@ -61,7 +61,11 @@ logger = structlog.get_logger(__name__)
 
 MASKED_SECRET = "••••••••"
 SLUG_PATTERN = re.compile(r"^[a-z][a-z0-9_]{1,127}$")
-PLACEHOLDER_PATTERN = re.compile(r"(?::([a-zA-Z_][a-zA-Z0-9_]*))|(?:\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\})")
+# Match `{{param}}` anywhere, and `:param` only at start-of-string or after SQL/expression delimiters
+# so literals like `mailto:ops`, `urn:foo`, `key:val`, or Postgres casts `col::text` are ignored.
+PLACEHOLDER_PATTERN = re.compile(
+    r"(?<![^\s=(,<>\[\]{}!]):([a-zA-Z_][a-zA-Z0-9_]*)(?![a-zA-Z0-9_:])|\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}"
+)
 SECRET_KEY_FRAGMENTS = ("password", "secret", "token", "api_key", "apikey", "private_key", "credential")
 
 
@@ -135,15 +139,24 @@ def _merge_preserving_masked_secrets(
 # Parameter-to-Manifest Runtime Bridge Helpers
 # ==============================================================================
 
+def _collect_template_params(val: Any, found: Set[str]) -> None:
+    if isinstance(val, str):
+        for match in PLACEHOLDER_PATTERN.finditer(val):
+            name = match.group(1) or match.group(2)
+            if name:
+                found.add(name)
+    elif isinstance(val, list):
+        for item in val:
+            _collect_template_params(item, found)
+    elif isinstance(val, dict):
+        for v in val.values():
+            _collect_template_params(v, found)
+
+
 def extract_template_params(locked_config: Dict[str, Any]) -> Set[str]:
-    """Extracts `:param` and `{{param}}` placeholders from all string values in locked_functional_config."""
+    """Extracts `:param` and `{{param}}` placeholders recursively from locked_functional_config."""
     found: Set[str] = set()
-    for val in (locked_config or {}).values():
-        if isinstance(val, str):
-            for match in PLACEHOLDER_PATTERN.finditer(val):
-                name = match.group(1) or match.group(2)
-                if name:
-                    found.add(name)
+    _collect_template_params(locked_config or {}, found)
     return found
 
 
@@ -290,9 +303,31 @@ def _render_template_string(template: str, runtime_inputs: Dict[str, Any]) -> st
         key = match.group(1) or match.group(2)
         if key in runtime_inputs and runtime_inputs[key] is not None:
             return str(runtime_inputs[key])
-        return match.group(0)
+        # Unprovided placeholder resolves to empty string instead of leaking raw `:param`.
+        return ""
 
     return PLACEHOLDER_PATTERN.sub(_replace, template)
+
+
+def _render_template_value(value: Any, runtime_inputs: Dict[str, Any]) -> Any:
+    if isinstance(value, str):
+        return _render_template_string(value, runtime_inputs)
+    if isinstance(value, list):
+        rendered_items: List[Any] = []
+        for item in value:
+            if isinstance(item, str):
+                match = PLACEHOLDER_PATTERN.fullmatch(item.strip())
+                if match:
+                    key = match.group(1) or match.group(2)
+                    raw = runtime_inputs.get(key)
+                    if isinstance(raw, list):
+                        rendered_items.extend(raw)
+                        continue
+            rendered_items.append(_render_template_value(item, runtime_inputs))
+        return rendered_items
+    if isinstance(value, dict):
+        return {k: _render_template_value(v, runtime_inputs) for k, v in value.items()}
+    return value
 
 
 def _build_mcp_tool_spec(
@@ -1237,24 +1272,21 @@ async def delete_v2_tool(
     return DeleteV2ToolResponse(id=tool_id, deleted=True)
 
 
-async def resolve_tool_runtime_payload(
+async def _load_tool_execution_context(
     db: AsyncSession,
     current_user: User,
     tool_id: str,
-    runtime_inputs: Dict[str, Any],
     version_number: Optional[int] = None,
     requested_customer_id: Optional[str] = None,
-) -> ResolveToolRuntimeResponse:
-    """
-    Parameter-to-Manifest Runtime Bridge + Kill-Switch Cascade.
-    Resolves live parent resource + tool version + runtime inputs into the Base Node's
-    sacrosanct manifest `input_contract` payload (without leaking parent secrets).
-    """
+) -> Dict[str, Any]:
+    """Load tool, live parent resource, entitlement kill-switch, tool version, and manifest fields once."""
     tenant_id = _resolve_tenant_id(current_user, requested_customer_id)
     tool = (
         await db.execute(
             select(
                 TenantToolDB.id,
+                TenantToolDB.slug,
+                TenantToolDB.name,
                 TenantToolDB.parent_resource_id,
                 TenantToolDB.active_version_number,
                 TenantToolDB.hitl_policy,
@@ -1277,6 +1309,8 @@ async def resolve_tool_runtime_payload(
                 TenantNodeConfigDB.id,
                 TenantNodeConfigDB.base_node_name,
                 TenantNodeConfigDB.is_enabled,
+                TenantNodeConfigDB.default_properties,
+                TenantNodeConfigDB.system_properties,
             ).where(
                 TenantNodeConfigDB.id == tool["parent_resource_id"],
                 TenantNodeConfigDB.customer_id == tenant_id,
@@ -1321,6 +1355,22 @@ async def resolve_tool_runtime_payload(
     ).mappings().first()
     manifest_fields = _manifest_input_field_names(node_row["input_contract"] if node_row else None)
 
+    return {
+        "tenant_id": tenant_id,
+        "tool": tool,
+        "parent": parent,
+        "ver": ver,
+        "manifest_fields": manifest_fields,
+    }
+
+
+def _resolve_manifest_inputs_from_context(
+    ctx: Dict[str, Any],
+    runtime_inputs: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Resolve `locked_functional_config` templates and unbound inputs into concrete manifest fields."""
+    ver = ctx["ver"]
+    manifest_fields: Set[str] = ctx["manifest_fields"]
     locked_cfg: Dict[str, Any] = dict(ver["locked_functional_config"] or {})
     exposed_schema: Dict[str, Any] = dict(ver["exposed_input_schema"] or {})
     required_params = exposed_schema.get("required") or []
@@ -1334,10 +1384,10 @@ async def resolve_tool_runtime_payload(
     template_params = extract_template_params(locked_cfg)
     has_manifest_params_obj = "params" in manifest_fields
 
-    # 1. Apply locked functional fields (render templates if Base Node does NOT have a `params` dict)
+    # 1. Apply locked functional fields (render templates recursively if Base Node does NOT have a `params` dict)
     for k, v in locked_cfg.items():
-        if isinstance(v, str) and not has_manifest_params_obj:
-            resolved[k] = _render_template_string(v, runtime_inputs)
+        if not has_manifest_params_obj:
+            resolved[k] = _render_template_value(v, runtime_inputs)
         else:
             resolved[k] = v
 
@@ -1349,11 +1399,40 @@ async def resolve_tool_runtime_payload(
                 packed_params[p] = runtime_inputs[p]
         resolved["params"] = packed_params
 
-    # 3. Direct manifest field exposure: copy unbound manifest inputs 1-to-1
+    # 3. Direct manifest field exposure: copy unbound manifest inputs 1-to-1.
+    #    Empty/null entries in locked_cfg (e.g. blank auto-populated form fields) do not lock the key;
+    #    non-empty pinned values remain strictly un-overridable.
     for k, v in runtime_inputs.items():
-        if k in manifest_fields and k not in locked_cfg:
+        if k in manifest_fields and (k not in locked_cfg or locked_cfg.get(k) in (None, "")):
             resolved[k] = v
 
+    return resolved
+
+
+async def resolve_tool_runtime_payload(
+    db: AsyncSession,
+    current_user: User,
+    tool_id: str,
+    runtime_inputs: Dict[str, Any],
+    version_number: Optional[int] = None,
+    requested_customer_id: Optional[str] = None,
+) -> ResolveToolRuntimeResponse:
+    """
+    Parameter-to-Manifest Runtime Bridge + Kill-Switch Cascade.
+    Resolves live parent resource + tool version + runtime inputs into the Base Node's
+    sacrosanct manifest `input_contract` payload (without leaking parent secrets).
+    """
+    ctx = await _load_tool_execution_context(
+        db=db,
+        current_user=current_user,
+        tool_id=tool_id,
+        version_number=version_number,
+        requested_customer_id=requested_customer_id,
+    )
+    resolved = _resolve_manifest_inputs_from_context(ctx, runtime_inputs)
+    tool = ctx["tool"]
+    parent = ctx["parent"]
+    ver = ctx["ver"]
     return ResolveToolRuntimeResponse(
         tool_id=tool_id,
         version_number=int(ver["version_number"]),
@@ -1376,75 +1455,72 @@ def _resolve_executable_base_node(base_node_name: str):
     return None
 
 
-async def execute_v2_tool(
+async def execute_v2_tool_direct(
     db: AsyncSession,
     current_user: User,
     tool_id: str,
-    runtime_inputs: Dict[str, Any],
+    manifest_inputs: Dict[str, Any],
     version_number: Optional[int] = None,
     requested_customer_id: Optional[str] = None,
-    source: str = "studio_v2",
+    source: str = "studio_api",
     bypass_hitl: bool = False,
+    *,
+    ctx: Optional[Dict[str, Any]] = None,
+    raw_input_payload: Optional[Dict[str, Any]] = None,
 ) -> ExecuteV2ToolResponse:
     """
-    Executes a Tier-2 Versioned Tool end-to-end against its live parent TenantResource
-    and Base Node via the Parameter-to-Manifest Runtime Bridge.
+    Method 1 (direct execution): executes a Tier-2 Versioned Tool with concrete manifest input
+    values. Performs NO `:param` / `{{param}}` template substitution or `params` packing.
+    Called directly by the Studio Test Window and delegated to by `execute_v2_tool`.
     Never leaks parent `system_properties` to the caller.
     """
-    tenant_id = _resolve_tenant_id(current_user, requested_customer_id)
-    resolved = await resolve_tool_runtime_payload(
-        db=db,
-        current_user=current_user,
-        tool_id=tool_id,
-        runtime_inputs=runtime_inputs,
-        version_number=version_number,
-        requested_customer_id=tenant_id,
-    )
-
-    tool_meta = (
-        await db.execute(
-            select(
-                TenantToolDB.slug,
-                TenantToolDB.name,
-                TenantToolDB.parent_resource_id,
-                TenantToolDB.default_sla_seconds,
-            ).where(
-                TenantToolDB.id == tool_id,
-                TenantToolDB.customer_id == tenant_id,
-            )
+    if ctx is None:
+        ctx = await _load_tool_execution_context(
+            db=db,
+            current_user=current_user,
+            tool_id=tool_id,
+            version_number=version_number,
+            requested_customer_id=requested_customer_id,
         )
-    ).mappings().first()
-    if not tool_meta:
-        raise HTTPException(status_code=404, detail="Tool not found")
+
+    tenant_id: str = ctx["tenant_id"]
+    tool = ctx["tool"]
+    parent = ctx["parent"]
+    ver = ctx["ver"]
+    ver_number = int(ver["version_number"])
+    base_node_name: str = parent["base_node_name"]
+    effective_hitl_required = tool["hitl_policy"] == "ADMIN_REQUIRED"
+    effective_sla_seconds = tool["default_sla_seconds"]
+    logged_input = manifest_inputs if raw_input_payload is None else raw_input_payload
 
     from app.core.telemetry import telemetry_span
 
     auth_method = "api_key" if getattr(current_user, "api_key_id", None) else "jwt"
     async with telemetry_span(
-        f"tool.execute:{tool_meta['slug']}",
+        f"tool.execute:{tool['slug']}",
         span_type="tool",
         customer_id=tenant_id,
         user_id=current_user.id,
         auth_method=auth_method,
         entity_type="tool",
         entity_id=tool_id,
-        entity_slug=tool_meta["slug"],
-        entity_name=tool_meta["name"],
-        entity_version=resolved.version_number,
-        base_node_name=resolved.base_node_name,
+        entity_slug=tool["slug"],
+        entity_name=tool["name"],
+        entity_version=ver_number,
+        base_node_name=base_node_name,
         source=source,
-        input_payload=runtime_inputs or {},
+        input_payload=logged_input or {},
         metadata={
-            "parent_resource_id": tool_meta["parent_resource_id"],
-            "resolved_manifest_inputs": resolved.resolved_manifest_inputs,
+            "parent_resource_id": tool["parent_resource_id"],
+            "resolved_manifest_inputs": manifest_inputs,
             "bypass_hitl": bypass_hitl,
         },
     ) as tool_sp:
-        if resolved.effective_hitl_required and not bypass_hitl:
+        if effective_hitl_required and not bypass_hitl:
             from app.api.studio.approvals_schemas import CreatePendingActionRequest
             from app.api.studio.approvals_service import create_pending_action
 
-            sla_seconds = resolved.effective_sla_seconds or 1800
+            sla_seconds = effective_sla_seconds or 1800
             created_pa = await create_pending_action(
                 db,
                 current_user,
@@ -1454,17 +1530,17 @@ async def execute_v2_tool(
                     workflow_name=f"Direct ({source})",
                     run_id=tool_sp.trace_id,
                     tool_id=tool_id,
-                    tool_slug=tool_meta["slug"],
-                    tool_version_number=resolved.version_number,
-                    summary=f"{tool_meta['name']} ({tool_meta['slug']}) invoked via {source} requires Human Approval",
-                    proposed_payload=dict(runtime_inputs or {}),
+                    tool_slug=tool["slug"],
+                    tool_version_number=ver_number,
+                    summary=f"{tool['name']} ({tool['slug']}) invoked via {source} requires Human Approval",
+                    proposed_payload=dict(logged_input or {}),
                     sla_seconds=sla_seconds,
                     customer_id=tenant_id,
                 ),
             )
             hitl_out = {
                 "status": "PAUSED_HITL",
-                "message": f"Action '{tool_meta['name']}' requires human approval before execution.",
+                "message": f"Action '{tool['name']}' requires human approval before execution.",
                 "pending_action_id": created_pa.id,
                 "short_code": created_pa.short_code,
                 "sla_seconds": sla_seconds,
@@ -1474,9 +1550,9 @@ async def execute_v2_tool(
             tool_sp.set_output(hitl_out)
             return ExecuteV2ToolResponse(
                 tool_id=tool_id,
-                tool_slug=tool_meta["slug"],
-                version_number=resolved.version_number,
-                base_node_name=resolved.base_node_name,
+                tool_slug=tool["slug"],
+                version_number=ver_number,
+                base_node_name=base_node_name,
                 status="paused_hitl",
                 output=hitl_out,
                 pending_action_id=created_pa.id,
@@ -1484,44 +1560,31 @@ async def execute_v2_tool(
                 sla_seconds=sla_seconds,
             )
 
-        parent_props = (
-            await db.execute(
-                select(
-                    TenantNodeConfigDB.default_properties,
-                    TenantNodeConfigDB.system_properties,
-                ).where(
-                    TenantNodeConfigDB.id == tool_meta["parent_resource_id"],
-                    TenantNodeConfigDB.customer_id == tenant_id,
-                )
-            )
-        ).mappings().first()
-
         # Merge parent defaults < locked system_properties (one-way narrowing; never returned)
         node_config: Dict[str, Any] = {}
-        if parent_props:
-            if isinstance(parent_props["default_properties"], dict):
-                node_config.update(parent_props["default_properties"])
-            if isinstance(parent_props["system_properties"], dict):
-                node_config.update(parent_props["system_properties"])
+        if isinstance(parent["default_properties"], dict):
+            node_config.update(parent["default_properties"])
+        if isinstance(parent["system_properties"], dict):
+            node_config.update(parent["system_properties"])
 
-        base_node = _resolve_executable_base_node(resolved.base_node_name)
+        base_node = _resolve_executable_base_node(base_node_name)
         if base_node is None:
             raise HTTPException(
                 status_code=404,
-                detail=f"Executable Base Node '{resolved.base_node_name}' is not loaded in NodesRegistry",
+                detail=f"Executable Base Node '{base_node_name}' is not loaded in NodesRegistry",
             )
 
         node_inp = NodeInput(
             trace_id=tool_sp.trace_id,
-            data=json.dumps(resolved.resolved_manifest_inputs, default=str),
+            data=json.dumps(manifest_inputs, default=str),
             config=node_config,
             context={
                 "customer_id": tenant_id,
                 "user_id": str(current_user.id),
                 "source": source,
                 "tool_id": tool_id,
-                "tool_slug": tool_meta["slug"],
-                "tool_version": resolved.version_number,
+                "tool_slug": tool["slug"],
+                "tool_version": ver_number,
             },
         )
 
@@ -1531,12 +1594,12 @@ async def execute_v2_tool(
         except Exception as exc:
             elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
             tool_sp.set_error(str(exc), error_type=type(exc).__name__)
-            logger.error("v2_tool_execution_exception", tool_slug=tool_meta["slug"], error=str(exc))
+            logger.error("v2_tool_execution_exception", tool_slug=tool["slug"], error=str(exc))
             return ExecuteV2ToolResponse(
                 tool_id=tool_id,
-                tool_slug=tool_meta["slug"],
-                version_number=resolved.version_number,
-                base_node_name=resolved.base_node_name,
+                tool_slug=tool["slug"],
+                version_number=ver_number,
+                base_node_name=base_node_name,
                 status="failed",
                 error=str(exc),
                 latency_ms=elapsed,
@@ -1562,14 +1625,51 @@ async def execute_v2_tool(
 
         return ExecuteV2ToolResponse(
             tool_id=tool_id,
-            tool_slug=tool_meta["slug"],
-            version_number=resolved.version_number,
-            base_node_name=resolved.base_node_name,
+            tool_slug=tool["slug"],
+            version_number=ver_number,
+            base_node_name=base_node_name,
             status="completed" if ok else "failed",
             output=out_val,
             error=err_msg,
             latency_ms=elapsed,
         )
+
+
+async def execute_v2_tool(
+    db: AsyncSession,
+    current_user: User,
+    tool_id: str,
+    runtime_inputs: Dict[str, Any],
+    version_number: Optional[int] = None,
+    requested_customer_id: Optional[str] = None,
+    source: str = "studio_v2",
+    bypass_hitl: bool = False,
+) -> ExecuteV2ToolResponse:
+    """
+    Method 2 (manifest-resolved execution): resolves `:param` / `{{param}}` templates and
+    `exposed_input_schema` bindings against `locked_functional_config`, then delegates to
+    `execute_v2_tool_direct` (Method 1). Used by agent, MCP, and HITL-approved runs.
+    """
+    ctx = await _load_tool_execution_context(
+        db=db,
+        current_user=current_user,
+        tool_id=tool_id,
+        version_number=version_number,
+        requested_customer_id=requested_customer_id,
+    )
+    resolved_inputs = _resolve_manifest_inputs_from_context(ctx, runtime_inputs)
+    return await execute_v2_tool_direct(
+        db=db,
+        current_user=current_user,
+        tool_id=tool_id,
+        manifest_inputs=resolved_inputs,
+        version_number=version_number,
+        requested_customer_id=requested_customer_id,
+        source=source,
+        bypass_hitl=bypass_hitl,
+        ctx=ctx,
+        raw_input_payload=runtime_inputs,
+    )
 
 
 async def execute_runnable_resource(
