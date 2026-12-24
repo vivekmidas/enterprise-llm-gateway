@@ -373,9 +373,15 @@ class SafeMcpHttpClient:
                         status_code=resp.status_code,
                     )
 
-                # Capture session id if server provides one
+                # Capture session id if server provides one; P0-5: fail closed if it changes mid-session
                 sid = resp.headers.get("mcp-session-id")
                 if sid:
+                    if self.session_id and sid != self.session_id:
+                        raise McpClientError(
+                            "MCP server changed Mcp-Session-Id mid-session",
+                            code="session_mismatch",
+                            status_code=resp.status_code,
+                        )
                     self.session_id = sid
 
                 if is_notification:
@@ -455,11 +461,13 @@ class SafeMcpHttpClient:
             },
         )
         assert result is not None
-        srv_ver = str(result.get("protocolVersion") or PREFERRED_PROTOCOL_VERSION)
-        if srv_ver not in SUPPORTED_PROTOCOL_VERSIONS:
-            # Accept newer minor strings gracefully only if YYYY-MM-DD format; otherwise reject clearly
-            if not re.match(r"^\d{4}-\d{2}-\d{2}$", srv_ver):
-                raise McpClientError(f"Unsupported MCP protocol version: {srv_ver}", code="protocol_error")
+        srv_ver = str(result.get("protocolVersion") or "").strip()
+        if not srv_ver or srv_ver not in SUPPORTED_PROTOCOL_VERSIONS:
+            # P0-5: Fail closed on missing or unsupported MCP protocol version
+            raise McpClientError(
+                f"Unsupported MCP protocol version: {srv_ver or 'missing'}",
+                code="protocol_error",
+            )
         self.protocol_version = srv_ver
         capabilities = result.get("capabilities") if isinstance(result.get("capabilities"), dict) else {}
         # Strict MCP servers require notifications/initialized before subsequent calls
@@ -544,9 +552,9 @@ class SafeMcpHttpClient:
 
         hs_ms = int((time.monotonic() - t_hs) * 1000)
         assert result is not None
-        srv_ver = str(result.get("protocolVersion") or PREFERRED_PROTOCOL_VERSION)
-        if srv_ver not in SUPPORTED_PROTOCOL_VERSIONS and not re.match(r"^\d{4}-\d{2}-\d{2}$", srv_ver):
-            msg = f"Unsupported MCP protocol version: {srv_ver}"
+        srv_ver = str(result.get("protocolVersion") or "").strip()
+        if not srv_ver or srv_ver not in SUPPORTED_PROTOCOL_VERSIONS:
+            msg = f"Unsupported MCP protocol version: {srv_ver or 'missing'}"
             stages.append({"stage": "handshake", "label": "MCP Handshake (initialize)", "status": "failed", "latency_ms": hs_ms, "detail": msg})
             raise McpClientError(msg, code="protocol_error", stages=list(stages))
 
