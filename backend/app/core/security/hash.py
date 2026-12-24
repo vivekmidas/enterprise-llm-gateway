@@ -2,11 +2,12 @@
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError, InvalidHash
 
-# Global hasher with tuned parameters (cost-aware + secure)
+# Global Argon2id hasher (argon2-cffi measures memory_cost in KiB, NOT MiB).
+# Policy: OWASP floor memory_cost >= 19456 KiB; repo default 65536 KiB (64 MiB).
 argon2_ph = PasswordHasher(
-    time_cost=2,        # ~0.5-1s on typical server
-    memory_cost=1024,   # 1 GiB - strong GPU resistance
-    parallelism=8,
+    time_cost=2,
+    memory_cost=65536,  # 64 MiB (in KiB)
+    parallelism=4,
     hash_len=32,
     salt_len=16,
     encoding="utf-8"
