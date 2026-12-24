@@ -1362,14 +1362,28 @@ def check_mcp_tool_availability(
         eff_health = ov_health if auth_mode == "override" else (
             "error" if (ov_health == "error" or global_health == "error") else (ov_health if ov_health != "untested" else global_health)
         )
+        # P1-3: Fail closed on error, needs_reauth, and paused_url_change states
+        if ov_health == "needs_reauth":
+            return False, "OAuth re-authentication required for tenant override", eff_health
+        if ov_health == "paused_url_change":
+            return False, "MCP server paused after endpoint URL change — please re-confirm", eff_health
         if ov_health == "error":
             return False, "Tenant MCP server connection is in error state", eff_health
-        if auth_mode != "override" and global_health == "error":
-            return False, "Global MCP server connection is in error state", eff_health
+        if auth_mode != "override":
+            if global_health == "needs_reauth":
+                return False, "OAuth re-authentication required for global server", eff_health
+            if global_health == "paused_url_change":
+                return False, "MCP server paused after endpoint URL change", eff_health
+            if global_health == "error":
+                return False, "Global MCP server connection is in error state", eff_health
     else:
         eff_health = global_health
         if not server_enabled:
             return False, "MCP server is disabled", eff_health
+        if global_health == "needs_reauth":
+            return False, "OAuth re-authentication required — reconnect in /studio/mcp", eff_health
+        if global_health == "paused_url_change":
+            return False, "MCP server paused after endpoint URL change", eff_health
         if global_health == "error":
             return False, "MCP server connection is in error state", eff_health
 
