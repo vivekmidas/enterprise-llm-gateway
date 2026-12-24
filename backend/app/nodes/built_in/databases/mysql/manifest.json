@@ -1,6 +1,6 @@
 {
     "name": "generic_mysql_query_executor",
-    "label": "MySQL ",
+    "label": "MySQL",
     "node_type": "TOOL",
     "description": "Executes parameterized SQL queries on MySQL databases using unified :named runtime parameters.",
     "version": "2.0.2",
@@ -13,18 +13,18 @@
     "file_name": "generic_mysql_node.py",
     "class_name": "GenericMySQLDBExecutor",
     "user_properties": [
-        {"key": "allow_node_testing", "type": "boolean", "label": "allow_node_testing", "value": true, "default": true, "description": ""}
+        {"key": "allow_node_testing", "type": "boolean", "label": "Allow Node Testing", "value": true, "default": true, "description": ""}
     ],
     "system_properties": [
-        {"key": "host", "type": "string", "label": "host", "value": "", "default": "", "description": "Database host / IP address or qualified name"},
-        {"key": "port", "type": "integer", "label": "port", "value": 3306, "default": 3306, "description": "Database port"},
-        {"key": "database", "type": "string", "label": "database", "value": "", "default": "", "description": "Target database name"},
-        {"key": "username", "type": "string", "label": "username", "value": "", "default": "", "description": "Database username"},
-        {"key": "password", "type": "password", "label": "password", "value": "", "default": "", "description": "Database password"},
-        {"key": "ssl", "type": "boolean", "label": "ssl", "value": false, "default": false, "description": "Use SSL for database connection"} ,
-        {"key": "connect_timeout", "type": "integer", "label": "connect_timeout", "value": 10, "default": 10, "description": "Connection timeout in seconds"},
-        {"key": "read_timeout", "type": "integer", "label": "read_timeout", "value": 30, "default": 30, "description": "Read timeout in seconds"},
-        {"key": "write_timeout", "type": "integer", "label": "write_timeout", "value": 30, "default": 30, "description": "Write timeout in seconds"}
+        {"key": "host", "type": "string", "label": "Host", "value": "", "default": "", "description": "Database host / IP address or qualified name"},
+        {"key": "port", "type": "integer", "label": "Port", "value": 3306, "default": 3306, "description": "Database port"},
+        {"key": "database", "type": "string", "label": "Database", "value": "", "default": "", "description": "Target database name"},
+        {"key": "username", "type": "string", "label": "Username", "value": "", "default": "", "description": "Database username"},
+        {"key": "password", "type": "password", "label": "Password", "value": "", "default": "", "description": "Database password"},
+        {"key": "ssl", "type": "boolean", "label": "SSL", "value": false, "default": false, "description": "Use SSL for database connection"} ,
+        {"key": "connect_timeout", "type": "integer", "label": "Connect Timeout", "value": 10, "default": 10, "description": "Connection timeout in seconds"},
+        {"key": "read_timeout", "type": "integer", "label": "Read Timeout", "value": 30, "default": 30, "description": "Read timeout in seconds"},
+        {"key": "write_timeout", "type": "integer", "label": "Write Timeout", "value": 30, "default": 30, "description": "Write timeout in seconds"}
     ],
     "input_contract": {
         "version": "2.0",

@@ -15,6 +15,7 @@
     "user_properties": [
         {
             "key": "allow_node_testing",
+            "label": "Allow Node Testing",
             "value": true,
             "default": true
         }
