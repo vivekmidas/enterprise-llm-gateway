@@ -4,7 +4,9 @@ import structlog
 from typing import Dict, Any
 from pydantic import BaseModel, Field
 from typing import Optional
-from fastapi import APIRouter, Request, HTTPException, status, Path
+from fastapi import APIRouter, Depends, Request, HTTPException, status, Path
+from app.api.auth.dependencies import dynamic_api_guard
+from app.core.types.users import User
 from  app.workflows.store import update_node_tokens_in_db
 from app.nodes.registry import NodesRegistry
 from app.nodes.built_in.mails.gmail.pull_mail_trigger_node import ImapEmailPullTriggerNode # Assuming this is the correct path
@@ -75,7 +77,10 @@ class RefreshTokenRequest(BaseModel):
     client_secret: str = Field(..., description="The secret key, this does not change.")
     
 @router.put("/refresh-token", summary="Update access and refresh tokens for a workflow node")
-async def refresh_node_tokens(request: RefreshTokenRequest):
+async def refresh_node_tokens(
+    request: RefreshTokenRequest,
+    current_user: User = Depends(dynamic_api_guard),
+):
     """
     Updates the `access_token` and `refresh_token` properties for a specific node
     within a workflow. This is typically used for OAuth flows where tokens
