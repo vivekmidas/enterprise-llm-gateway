@@ -8,7 +8,8 @@ Always-on invariants for Cucumber BDD and Playwright Test under `e2e/`. Load `.a
 - **Shared Layer**: Both runners share Page Objects (`e2e/pages/`) and helpers (`e2e/support/{world,hooks,profiles,api-helpers}.ts`). Note: `playwright.config.ts` options apply only to `e2e/specs/*.spec.ts`, not Cucumber runs.
 
 ## 2. Non-Negotiable Quality Rules
-- **Feature coverage**: Every new or modified user-facing frontend feature requires automated UI coverage (happy path + critical negative states: unauth redirect, RBAC block, validation/API error, empty state).
+- **Full-journey persona coverage (categorized by functionality)**: Every new or modified user-facing frontend feature requires Playwright coverage (grouped under `e2e/specs/<domain>/` and `@feature:<domain>`) for the entire journey across relevant personas (`system_admin`, `tenant_admin`, `workflow_designer`, plus `tenant_user` guards), covering positive & negative paths (e.g., valid/invalid login -> landing page -> create -> run with proper & improper input).
+- **Bug workflow**: Issue found -> raise ticket -> create branch -> fix -> test -> merge.
 - **Strict isolation**: Fresh `browser.newContext()` per test/scenario; store scenario state and created IDs on `this: GatewayWorld` (never module globals) and clean up in `After` hooks.
 - **Locators & assertions**: Prefer `getByRole`, `getByLabel`, `getByPlaceholder`, `getByText`, and intentional `getByTestId` scoped via `.filter(...)`. Use web-first auto-retrying assertions (`await expect(loc).toBeVisible()`, `toHaveURL()`, `expect.poll()`). **Never** use `waitForTimeout`, `waitForLoadState('networkidle')`, manual `isVisible()`, or `force: true`.
 - **External flake isolation**: Mock external 3rd-party providers (LLMs, OAuth, webhooks) with `page.route(...)`; run against real local frontend + backend.

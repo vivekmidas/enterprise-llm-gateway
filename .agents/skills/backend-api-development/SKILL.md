@@ -118,20 +118,23 @@ Read [Data Protection & Queries](./references/data-protection-and-queries.md) fo
 
 ---
 
-## 4. API Testing (Positive & Negative Cases)
+## 4. API Testing (Strict ≥80% Coverage, Positive & Negative Matrix)
 
 No backend API change is complete without automated pytest coverage exercising both success and failure boundaries via `httpx.AsyncClient(transport=ASGITransport(app=app))`.
 
+- **Strict ≥80% coverage gate:** Every API module/endpoint must achieve **at least 80% test coverage** (`--cov=app/api/<module> --cov-fail-under=80`). Do not merge API code below 80% coverage.
+- **Categorize by functionality:** Group test files, classes, and pytest markers by functional domain (e.g., `auth`, `admin`, `studio`, `workflows`, `knowledge`) so suites run cleanly per feature area.
 - **Minimum test matrix for every endpoint:**
   1. **Positive (Happy Path):** Valid auth + role + tenant payload returns expected HTTP status (`200`/`201`/`204`), exact response schema, and persisted DB state.
-  2. **AuthN Negative (`401`):** Missing token/key, expired JWT, malformed/tampered JWT, wrong token type (`refresh` used as `access`), revoked/expired API key.
-  3. **AuthZ Negative (`403`):** Authenticated user lacking required permission, wrong HTTP method for granted permission, deactivated/suspended user, cross-tenant user accessing another tenant's resource, dual-auth API key + JWT tenant mismatch, privilege escalation attempt (e.g., tenant admin assigning `system_admin`).
-  4. **Validation Negative (`400`/`422`):** Missing required fields, invalid types/formats, boundary violations (`limit=0`, `limit=10000`), unexpected extra fields rejected by `extra="forbid"`.
-  5. **Resource & State Negative (`404`/`409`):** Non-existent ID (`404`), cross-tenant ID lookup returns `403`/`404` without leaking existence, duplicate unique key (`409`).
-  6. **Data Protection & Caching Assertions:** Assert secret fields (`password`, `key_hash`, tokens) are absent from response JSON; assert cache hit avoids DB query and mutation invalidates cached value.
+  2. **Parameter-Level Input Matrix (Positive & Negative):** Test all parameter combinations, edge cases, and invalid inputs. Example for login (2 params: `username`, `password`): valid+valid (`200`), invalid username+valid password (`401`), valid username+invalid password (`401`), invalid+invalid (`401`), empty/missing fields (`422`), invalid characters (special/control/SQLi/XSS payloads), and invalid length (below min / above max).
+  3. **AuthN Negative (`401`):** Missing token/key, expired JWT, malformed/tampered JWT, wrong token type (`refresh` used as `access`), revoked/expired API key.
+  4. **AuthZ Negative (`403`):** Authenticated user lacking required permission, wrong HTTP method for granted permission, deactivated/suspended user, cross-tenant user accessing another tenant's resource, dual-auth API key + JWT tenant mismatch, privilege escalation attempt (e.g., tenant admin assigning `system_admin`).
+  5. **Validation Negative (`400`/`422`):** Missing required fields, invalid types/formats, boundary violations (`limit=0`, `limit=10000`), invalid characters, invalid length, unexpected extra fields rejected by `extra="forbid"`.
+  6. **Resource & State Negative (`404`/`409`):** Non-existent ID (`404`), cross-tenant ID lookup returns `403`/`404` without leaking existence, duplicate unique key (`409`).
+  7. **Data Protection & Caching Assertions:** Assert secret fields (`password`, `key_hash`, tokens) are absent from response JSON; assert cache hit avoids DB query and mutation invalidates cached value.
 - **Test isolation:** Never pollute the live/dev database. Use dedicated test DB fixtures with rollback/cleanup per test and dependency overrides (`app.dependency_overrides`) when isolating external services (Redis, Qdrant, LLM providers).
 
-Read [API Testing Matrix](./references/api-testing-matrix.md) for reusable fixtures and pytest templates.
+Read [API Testing Matrix](./references/api-testing-matrix.md) for reusable fixtures, parameter matrices, and pytest templates.
 
 ---
 
@@ -158,9 +161,9 @@ Read [OSS Library Governance](./references/oss-library-governance.md) for the fu
 - [ ] Queries projected: zero `SELECT *`, explicit columns / `load_only`, pagination bounds on lists.
 - [ ] DTOs strict: Pydantic request (`extra="forbid"`) and `response_model` defined; zero secret fields exposed.
 - [ ] Caching sound: hot paths cached with tenant-scoped keys + TTL + write invalidation; no N+1 Redis loops or per-request DB writes on read paths.
-- [ ] Tests passing: positive + negative cases executed via `cd backend && pytest <test_file>`.
+- [ ] Tests passing & ≥80% coverage: positive + negative parameter matrix (valid/invalid combos, invalid chars, invalid length), categorized by functionality, executed via `.venv/bin/pytest backend/tests/<test_file>.py --cov=app/api/<module> --cov-fail-under=80`.
 - [ ] Dependencies clean: no redundant/unvetted OSS libraries added; `uv.lock` updated if `pyproject.toml` changed.
 ## Completion Gate
 - [ ] Fail-closed auth + `current_user.customer_id` tenant filter on reads/mutations.
 - [ ] Projected columns + `extra="forbid"` request DTO + explicit `response_model` (zero leaked secrets).
-- [ ] Targeted Pytest positive + negative matrix green: `.venv/bin/pytest backend/tests/<test_file>.py`.
+- [ ] Targeted Pytest positive + negative matrix green with **≥80% coverage**: `.venv/bin/pytest backend/tests/<test_file>.py --cov=app/api/<module> --cov-fail-under=80`.

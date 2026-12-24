@@ -1,6 +1,9 @@
 # API Testing Matrix & Patterns Reference (`backend/`)
 
-## 1. Mandatory Positive & Negative Test Matrix
+## 1. Mandatory Coverage & Positive/Negative Test Matrix
+
+- **Strict ≥80% Coverage Gate:** Every API module/router under `backend/app/api/` must maintain **at least 80% line/statement coverage** (`--cov-fail-under=80`).
+- **Categorize by Functionality:** Organize test files, `class Test<Functionality>` blocks, and pytest markers (`@pytest.mark.<domain>`) by functional domain (`auth`, `admin`, `studio`, `workflows`, `knowledge`, etc.).
 
 Every new or modified endpoint under `backend/app/api/` must have pytest tests covering all applicable rows below:
 
@@ -10,7 +13,8 @@ Every new or modified endpoint under `backend/app/api/` must have pytest tests c
 | **Positive (Pagination & Filtering)** | `limit`, `offset`, tenant filter, empty result set | Bounded count returned; exact ordering; no cross-tenant rows |
 | **Negative — AuthN (`401`)** | Missing `Authorization` + cookie; expired JWT; invalid signature/tampered payload; `refresh` token sent as access token; revoked or expired `X-API-Key` | `401 Unauthorized`; no side effects in DB |
 | **Negative — AuthZ (`403`)** | Valid user missing required `x:y:z` permission; read-only role calling `POST`/`PUT`/`DELETE`; suspended/deactivated user; cross-tenant access (Tenant A reading/updating/deleting Tenant B resource); dual-auth JWT + API key tenant mismatch; tenant admin attempting `system_admin` escalation | `403 Forbidden`; target resource unchanged |
-| **Negative — Validation (`400`/`422`)** | Missing required fields; wrong types; invalid email/UUID; negative/excessive `limit`; unexpected extra fields (`extra="forbid"` mass-assignment attempt); weak password | `422 Unprocessable Entity` (or `400`) with clear field error |
+| **Parameter Combinations** | All valid/invalid param pairings (e.g., login: valid+valid, invalid user+valid pass, valid user+invalid pass, invalid+invalid) | Expected `2xx` only for fully valid combination; `401`/`400`/`422` otherwise |
+| **Negative — Validation (`400`/`422`)** | Missing/empty/null fields; wrong types; invalid email/UUID; **invalid characters** (control chars, special chars, SQLi/XSS strings, malformed unicode); **invalid length** (too short / exceeding max length); negative/excessive `limit`; unexpected extra fields (`extra="forbid"` mass-assignment attempt); weak password | `422 Unprocessable Entity` (or `400`) with clear field error |
 | **Negative — Resource & Conflict (`404`/`409`)** | Non-existent resource ID; duplicate unique field (e.g., duplicate email/slug); deleting already-deleted resource | `404 Not Found` / `409 Conflict` |
 | **Negative — Data Protection** | Inspect raw JSON keys of every `200`/`201` response | Sensitive fields (`password`, `key_hash`, `client_secret`, internal tokens) strictly absent |
 | **Caching Behavior** | Repeated hot-path read -> cache hit; write/update/delete -> cache invalidated; Redis outage -> graceful DB fallback (for perf caches) | DB query count drops on hit; fresh value served immediately after mutation |
@@ -87,14 +91,14 @@ async def test_response_never_leaks_secret_fields(api_client: AsyncClient, tenan
         assert "key_hash" not in user
 ```
 
-## 4. Running Backend Tests
+## 4. Running Backend Tests (With Mandatory ≥80% Coverage Gate)
 
 ```bash
-cd backend && pytest tests/test_<feature>.py -v
+.venv/bin/pytest backend/tests/test_<feature>.py -v
 ```
 
-For targeted coverage verification:
+Mandatory coverage enforcement (must be ≥80%):
 
 ```bash
-cd backend && pytest tests/test_<feature>.py --cov=app/api/<module> --cov-report=term-missing
+.venv/bin/pytest backend/tests/test_<feature>.py --cov=app/api/<module> --cov-report=term-missing --cov-fail-under=80
 ```
