@@ -441,11 +441,15 @@ class SafeMcpHttpClient:
     async def _teardown_session(self, client: httpx.AsyncClient) -> None:
         if not self.session_id or not self._pinned_url:
             return
+        sid = self.session_id
+        self.session_id = None
         try:
+            headers = self._base_headers()
+            headers["Mcp-Session-Id"] = sid
             # P0-7: follow_redirects=False guarantees DELETE never follows 3xx into internal IPs.
             resp = await client.delete(
                 self._pinned_url,
-                headers=self._base_headers(),
+                headers=headers,
                 extensions=self._extensions(),
                 timeout=3.0,
             )
@@ -733,6 +737,10 @@ class SafeMcpHttpClient:
                     is_error=is_error,
                     latency_ms=int((time.monotonic() - t0) * 1000),
                 )
+            except asyncio.CancelledError:
+                # P1-11: Propagate client cancellation immediately after best-effort teardown.
+                await self._teardown_session(client)
+                raise
             except McpClientError as exc:
                 return McpToolCallResult(
                     content=[],
