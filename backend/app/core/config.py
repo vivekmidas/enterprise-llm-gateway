@@ -1,3 +1,4 @@
+from pydantic import model_validator
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 import redis.asyncio as redis
@@ -33,8 +34,22 @@ class Settings(BaseSettings):
     ISSUER: str = "http://localhost.com"
     AUDIENCE: str = "enterprise"    
     ALGORITHM:str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES:int = 3600          # Short-lived
-    REFRESH_TOKEN_EXPIRE_DAYS:int = 7
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 15          # Short-lived (policy default <= 15m)
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+
+    @model_validator(mode="after")
+    def validate_production_secret_key(self) -> "Settings":
+        # Fail fast outside dev/test if SECRET_KEY is still the placeholder or shorter than 32 bytes.
+        if self.ENVIRONMENT.lower() not in {"development", "dev", "test"}:
+            if (
+                self.SECRET_KEY == "super-secret-change-this-in-production"
+                or len(self.SECRET_KEY.encode("utf-8")) < 32
+            ):
+                raise ValueError(
+                    "SECRET_KEY must be set to a non-default value of at least 32 bytes "
+                    f"when ENVIRONMENT='{self.ENVIRONMENT}'."
+                )
+        return self
     KNOWLEDGE_STORAGE_PATH: str = "./data/knowledge"
     # ==========================================================================
     # BLOCK COMMENT: LOCAL NLP MODEL DISK CACHE & SYSTEM PLUGIN DIRECTORY
