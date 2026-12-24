@@ -1314,6 +1314,7 @@ async def delete_mcp_server(
     if rec.scope == "tenant" and not is_sys and str(rec.customer_id) != str(current_user.customer_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant access denied")
 
+    # P1-12: Preserve denormalized tombstone snapshot in audit log before hard-deleting server/secrets
     _write_audit(
         db,
         server_id=rec.id,
@@ -1322,7 +1323,15 @@ async def delete_mcp_server(
         customer_id=rec.customer_id,
         actor=current_user,
         action="server.deleted",
-        diff={"purged_secret": bool(rec.auth_secret_encrypted)},
+        diff={
+            "tombstone": True,
+            "server_name": rec.name,
+            "server_slug": rec.slug,
+            "server_scope": rec.scope,
+            "customer_id": rec.customer_id,
+            "deleted_at": _now_iso(),
+            "purged_secret": bool(rec.auth_secret_encrypted),
+        },
     )
     await db.execute(delete(McpServerTenantOverrideDB).where(McpServerTenantOverrideDB.server_id == rec.id))
     await db.delete(rec)
