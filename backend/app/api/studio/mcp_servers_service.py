@@ -77,6 +77,11 @@ def _fernet() -> Fernet:
 def encrypt_secret(plain: Optional[str]) -> Optional[str]:
     if not plain or not plain.strip():
         return None
+    if "\r" in plain or "\n" in plain:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Secret value must not contain CR/LF characters",
+        )
     return _fernet().encrypt(plain.strip().encode("utf-8")).decode("utf-8")
 
 
@@ -197,7 +202,14 @@ def _normalize_allowed_hosts(raw_hosts: Optional[List[str]], endpoint_url: str) 
 def _validate_auth_header(auth_type: str, header_name: Optional[str]) -> Optional[str]:
     if auth_type != "api_key_header":
         return None
-    name = (header_name or "X-API-Key").strip()
+    raw = header_name if header_name is not None else "X-API-Key"
+    # P1-8: Reject CR/LF or leading/trailing whitespace before trimming
+    if "\r" in raw or "\n" in raw or raw != raw.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Auth header name must not contain CR/LF or leading/trailing whitespace",
+        )
+    name = raw
     if not HEADER_NAME_RE.match(name):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid auth header name format")
     low = name.lower()
@@ -206,7 +218,7 @@ def _validate_auth_header(auth_type: str, header_name: Optional[str]) -> Optiona
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Auth header '{name}' is reserved and cannot be used",
         )
-    return name
+    return low
 
 
 def _write_audit(
