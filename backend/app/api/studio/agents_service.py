@@ -719,16 +719,22 @@ async def _hydrate_bindings_and_specs(
                         usage_instructions_override=b["usage_instructions_override"],
                         is_enabled=bool(b["is_enabled"]),
                         is_available=False,
+                        unavailable_reason="MCP tool or server was removed",
                     )
                 )
                 continue
 
             srv_ov = mcp_srv_ovs.get(str(srv["id"])) if srv["scope"] == "generic" else None
             t_ov = mcp_tool_ovs.get(str(t["id"])) if srv["scope"] == "generic" else None
-            live_avail, _, _ = check_mcp_tool_availability(
+            live_avail, refusal_reason, _ = check_mcp_tool_availability(
                 server=srv, tool=t, server_override=srv_ov, tool_override=t_ov
             )
             is_avail = bool(b["is_enabled"]) and live_avail
+            unavailable_reason = (
+                None
+                if is_avail
+                else (refusal_reason or "Tool binding is disabled on this agent")
+            )
             llm_name = build_mcp_llm_tool_name(srv["scope"], srv["slug"], t["name"])
             clean_schema = sanitize_mcp_input_schema(
                 t["input_schema"] if isinstance(t["input_schema"], dict) else {}
@@ -769,6 +775,7 @@ async def _hydrate_bindings_and_specs(
                     usage_instructions_override=b["usage_instructions_override"],
                     is_enabled=bool(b["is_enabled"]),
                     is_available=is_avail,
+                    unavailable_reason=unavailable_reason,
                 )
             )
             if is_avail:

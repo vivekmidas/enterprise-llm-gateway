@@ -99,6 +99,8 @@ class AgentToolBindingDetail(BaseModel):
     usage_instructions_override: Optional[str] = None
     is_enabled: bool = True
     is_available: bool = True
+    # P1-14: Non-sensitive reason why a bound MCP tool is unavailable (no URLs/secrets)
+    unavailable_reason: Optional[str] = None
 
 
 class AgentResourceBindingDetail(BaseModel):
