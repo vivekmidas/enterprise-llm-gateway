@@ -190,7 +190,7 @@ async def _resolve_effective_auth_async(
         if not eff_tenant:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Tenant context is required for OAuth 2.0 MCP servers",
+                detail="Select a tenant from the dropdown to resolve OAuth2 token for this generic MCP server",
             )
         eff_app_id = ov.oauth_app_id if is_override else rec.oauth_app_id
         from app.api.studio.mcp_oauth_service import resolve_oauth_bearer_token

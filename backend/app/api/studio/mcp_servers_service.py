@@ -1132,7 +1132,10 @@ async def bulk_assign_mcp_server_tenants(
         if item.is_enabled:
             eff_health = ov.health_status if ov is not None else rec.health_status
             if eff_health == "error":
-                skipped.append({"customer_id": cid, "reason": "Health status is 'error'"})
+                skipped.append({
+                    "customer_id": cid,
+                    "reason": "Health status is 'error' — run Test Connection and pass before enabling",
+                })
                 continue
             eff_auth_type = (
                 ov.auth_type if (ov and ov.auth_mode == "override" and ov.auth_type) else rec.auth_type
@@ -1143,7 +1146,13 @@ async def bulk_assign_mcp_server_tenants(
                 else bool(rec.auth_secret_encrypted)
             )
             if eff_auth_type in {"bearer", "api_key_header"} and not eff_has_secret:
-                skipped.append({"customer_id": cid, "reason": "Missing auth secret / override"})
+                skipped.append({
+                    "customer_id": cid,
+                    "reason": (
+                        f"Missing {eff_auth_type} secret — add a global secret via Edit "
+                        "or a tenant credential via Override Creds before enabling"
+                    ),
+                })
                 continue
 
         if ov is None:
