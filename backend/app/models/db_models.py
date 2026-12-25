@@ -1493,4 +1493,3 @@ class PlatformSettingDB(Base):
     updated_by = Column(String(36), nullable=True)
     updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
 
-
