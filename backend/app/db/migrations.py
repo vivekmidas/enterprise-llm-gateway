@@ -412,7 +412,7 @@ MODULES_REGISTRY = [
         "id": "admin_metrics",
         "module": "admin",
         "submodule": "metrics",
-        "label": "Metrics & Telemetry",
+        "label": "Metrics / KPI",
         "description": "System usage telemetry and cost analytics charts",
         "route_patterns": ["/admin/metrics", "/admin/metrics/**", "/metrics", "/metrics/**"],
         "icon": "Activity",
