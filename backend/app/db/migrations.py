@@ -1157,7 +1157,8 @@ def _refresh_permissions_table(sync_conn):
     if not inspector.has_table("permissions"):
         return
 
-    columns = {column["name"] for column in inspector.get_columns("permissions")}
+    column_map = {column["name"]: column for column in inspector.get_columns("permissions")}
+    columns = set(column_map)
     if "submodule" not in columns:
         sync_conn.exec_driver_sql("ALTER TABLE permissions ADD COLUMN submodule VARCHAR(50)")
     if "module_id" not in columns:
@@ -1167,7 +1168,10 @@ def _refresh_permissions_table(sync_conn):
     if "is_route_guard" not in columns:
         sync_conn.exec_driver_sql("ALTER TABLE permissions ADD COLUMN is_route_guard BOOLEAN DEFAULT 0")
     if "api_path" not in columns:
-        sync_conn.exec_driver_sql("ALTER TABLE permissions ADD COLUMN api_path VARCHAR(255)")
+        sync_conn.exec_driver_sql("ALTER TABLE permissions ADD COLUMN api_path TEXT")
+    elif sync_conn.dialect.name == "mysql" and "VARCHAR" in str(column_map["api_path"].get("type", "")).upper():
+        # Studio tool permissions list >255 chars of comma-separated paths.
+        sync_conn.exec_driver_sql("ALTER TABLE permissions MODIFY COLUMN api_path TEXT NULL")
     if "http_methods" not in columns:
         sync_conn.exec_driver_sql("ALTER TABLE permissions ADD COLUMN http_methods JSON")
 
