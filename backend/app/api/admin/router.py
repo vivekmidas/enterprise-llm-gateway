@@ -931,3 +931,83 @@ async def list_audit_logs(
         for log in logs
     ]
 
+
+# ==============================================================================
+# PLATFORM RUNTIME SETTINGS — MCP CAPS (System Admin only, L1 + Redis cached)
+# ==============================================================================
+class McpPlatformSettingsPayload(BaseModel):
+    mcp_observation_max_chars: int = Field(ge=500, le=100_000)
+    mcp_description_max_chars: int = Field(ge=200, le=10_000)
+
+
+@router.get("/platform-settings/mcp")
+async def get_mcp_platform_settings(
+    _: None = Depends(require_system_admin),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    from app.core.platform_settings import (
+        DEFAULT_MCP_DESCRIPTION_MAX_CHARS,
+        DEFAULT_MCP_OBSERVATION_MAX_CHARS,
+        MAX_MCP_DESCRIPTION_MAX_CHARS,
+        MAX_MCP_OBSERVATION_MAX_CHARS,
+        MIN_MCP_DESCRIPTION_MAX_CHARS,
+        MIN_MCP_OBSERVATION_MAX_CHARS,
+        get_mcp_description_max_chars,
+        get_mcp_observation_max_chars,
+    )
+
+    obs_max = await get_mcp_observation_max_chars(db)
+    desc_max = await get_mcp_description_max_chars(db)
+    return {
+        "mcp_observation_max_chars": obs_max,
+        "mcp_description_max_chars": desc_max,
+        "defaults": {
+            "mcp_observation_max_chars": DEFAULT_MCP_OBSERVATION_MAX_CHARS,
+            "mcp_description_max_chars": DEFAULT_MCP_DESCRIPTION_MAX_CHARS,
+        },
+        "bounds": {
+            "mcp_observation_max_chars": {
+                "min": MIN_MCP_OBSERVATION_MAX_CHARS,
+                "max": MAX_MCP_OBSERVATION_MAX_CHARS,
+            },
+            "mcp_description_max_chars": {
+                "min": MIN_MCP_DESCRIPTION_MAX_CHARS,
+                "max": MAX_MCP_DESCRIPTION_MAX_CHARS,
+            },
+        },
+    }
+
+
+@router.put("/platform-settings/mcp")
+async def update_mcp_platform_settings(
+    payload: McpPlatformSettingsPayload,
+    current_user: User = Depends(require_system_admin),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    from app.core.platform_settings import (
+        KEY_MCP_DESCRIPTION_MAX_CHARS,
+        KEY_MCP_OBSERVATION_MAX_CHARS,
+        set_platform_setting,
+    )
+
+    actor_id = str(current_user.id) if getattr(current_user, "id", None) is not None else None
+    obs_val = await set_platform_setting(
+        db,
+        KEY_MCP_OBSERVATION_MAX_CHARS,
+        payload.mcp_observation_max_chars,
+        description="Max characters kept from an external MCP tool response before passing to the LLM.",
+        updated_by=actor_id,
+    )
+    desc_val = await set_platform_setting(
+        db,
+        KEY_MCP_DESCRIPTION_MAX_CHARS,
+        payload.mcp_description_max_chars,
+        description="Max characters kept from an external MCP tool description.",
+        updated_by=actor_id,
+    )
+    return {
+        "status": "updated",
+        "mcp_observation_max_chars": obs_val,
+        "mcp_description_max_chars": desc_val,
+    }
+

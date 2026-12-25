@@ -1660,6 +1660,9 @@ async def execute_bound_mcp_tool(
         },
     )
 
+    from app.core.platform_settings import get_mcp_observation_max_chars
+    obs_max_chars = await get_mcp_observation_max_chars(db)
+
     try:
         res = await client.call_tool(tool.name, final_inputs)
     except McpClientError as exc:
@@ -1693,11 +1696,11 @@ async def execute_bound_mcp_tool(
                 res = await client.call_tool(tool.name, final_inputs)
             except McpClientError as retry_exc:
                 clean_err = sanitize_mcp_text(str(retry_exc), max_len=1000, secret=secret)
-                obs = sanitize_mcp_text(f"MCP tool error: {clean_err}", max_len=MCP_OBSERVATION_MAX_CHARS, secret=secret)
+                obs = sanitize_mcp_text(f"MCP tool error: {clean_err}", max_len=obs_max_chars, secret=secret)
                 return "ERROR", {"error": clean_err, "error_code": retry_exc.code, "trace_id": trace_id}, obs
         else:
             clean_err = sanitize_mcp_text(str(exc), max_len=1000, secret=secret)
-            obs = sanitize_mcp_text(f"MCP tool error: {clean_err}", max_len=MCP_OBSERVATION_MAX_CHARS, secret=secret)
+            obs = sanitize_mcp_text(f"MCP tool error: {clean_err}", max_len=obs_max_chars, secret=secret)
             return "ERROR", {"error": clean_err, "error_code": exc.code, "trace_id": trace_id}, obs
 
     clean_content = sanitize_mcp_value(res.content or [], secret=secret)
@@ -1707,7 +1710,7 @@ async def execute_bound_mcp_tool(
         else None
     )
     raw_obs = _format_mcp_content_observation(clean_content)
-    clean_obs = sanitize_mcp_text(raw_obs, max_len=MCP_OBSERVATION_MAX_CHARS, secret=secret)
+    clean_obs = sanitize_mcp_text(raw_obs, max_len=obs_max_chars, secret=secret)
 
     input_sha256 = _sha256_json(final_inputs)
     output_sha256 = _sha256_json(clean_content or clean_proto_err or "")
@@ -1741,7 +1744,7 @@ async def execute_bound_mcp_tool(
     if is_err:
         err_msg = clean_proto_err or clean_obs or "MCP tool returned an error"
         obs = sanitize_mcp_text(
-            f"MCP tool error: {err_msg}", max_len=MCP_OBSERVATION_MAX_CHARS, secret=secret
+            f"MCP tool error: {err_msg}", max_len=obs_max_chars, secret=secret
         )
         return (
             "ERROR",

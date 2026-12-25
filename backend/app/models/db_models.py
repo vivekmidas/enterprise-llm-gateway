@@ -1477,3 +1477,12 @@ class ToolInvocationTelemetryDB(Base):
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
 
+class PlatformSettingDB(Base):
+    """System-wide runtime settings configurable from the Admin Panel (cached in L1 + Redis)."""
+    __tablename__ = "platform_settings"
+
+    key = Column(String(128), primary_key=True)
+    value = Column(JSON, nullable=False)
+    description = Column(String(500), nullable=True)
+    updated_by = Column(String(36), nullable=True)
+    updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
