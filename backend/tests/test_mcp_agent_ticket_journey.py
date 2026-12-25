@@ -475,8 +475,20 @@ async def test_agent_invoke_deterministic_and_llm_tool_calling_with_hitl(ticket_
             if call_count["n"] == 1:
                 return {
                     "content": "Checking ticket TKT-1001 now.",
-                    "tool_calls": [{"name": "read_ticket", "arguments": {"ticket_code": "TKT-1001"}}],
+                    "tool_calls": [
+                        {"id": "call_tkt_1", "name": "read_ticket", "arguments": {"ticket_code": "TKT-1001"}}
+                    ],
+                    "raw_tool_calls": [
+                        {
+                            "id": "call_tkt_1",
+                            "type": "function",
+                            "function": {"name": "read_ticket", "arguments": '{"ticket_code": "TKT-1001"}'},
+                        }
+                    ],
                 }
+            # OpenAI /v1/chat/completions requires tool_call_id matching the assistant tool_calls id.
+            tool_msgs = [m for m in messages if m.get("role") == "tool"]
+            assert tool_msgs and tool_msgs[-1].get("tool_call_id") == "call_tkt_1"
             return {
                 "content": "Ticket TKT-1001 is currently OPEN regarding invoice PDF export.",
                 "tool_calls": [],
