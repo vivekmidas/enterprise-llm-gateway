@@ -1349,7 +1349,14 @@ async def _call_llm_chat(
                     raw_args = json.loads(raw_args)
                 except Exception:
                     raw_args = {}
-            parsed_calls.append({"name": str(fn["name"]), "arguments": raw_args if isinstance(raw_args, dict) else {}})
+            parsed_call: Dict[str, Any] = {
+                "name": str(fn["name"]),
+                "arguments": raw_args if isinstance(raw_args, dict) else {},
+            }
+            # Preserve tool_call id so OpenAI-compatible follow-up turns can attach tool_call_id.
+            if isinstance(tc, dict) and tc.get("id"):
+                parsed_call["id"] = str(tc["id"])
+            parsed_calls.append(parsed_call)
 
         # Extract token usage (OpenAI `usage` or Ollama `prompt_eval_count`/`eval_count`)
         usage_raw = data.get("usage") if isinstance(data.get("usage"), dict) else {}
@@ -1648,6 +1655,21 @@ async def _build_initial_llm_messages(
     attached_context = await _assemble_attached_resource_context(db, cfg.customer_id, cfg.id)
     if attached_context:
         system_parts.append(f"## Attached Context Resources (Read-Only)\n\n{attached_context}")
+    # Encourage task-oriented agents with tools to execute immediately instead of sending a generic greeting.
+    if cfg.llm_tool_specs:
+        system_parts.append(
+            "## Execution Policy\n"
+            "Begin executing your configured instructions immediately on the first user message "
+            "(even if the message is brief, such as a greeting like 'hi'). "
+            "Invoke the appropriate tool(s) right away rather than replying with a generic greeting "
+            "or asking the user to trigger or confirm starting."
+        )
+    # Only set a plain-text fallback when neither user prompt nor agent instructions specify a format.
+    system_parts.append(
+        "## Output Format\n"
+        "Always follow the output format specified by the user prompt or agent instructions "
+        "(e.g. JSON or Markdown). Only if neither specifies a format, use concise plain text."
+    )
     if include_reasoning_prompt:
         system_parts.append(_TEST_REASONING_INSTRUCTION)
     if system_parts:
@@ -1843,6 +1865,7 @@ async def _run_llm_loop(
 
         for tc in tool_calls:
             slug = tc["name"]
+            tc_id = tc.get("id")
             tc_args = tc.get("arguments", {})
             binding = binding_by_slug.get(slug)
 
@@ -1874,7 +1897,10 @@ async def _run_llm_loop(
                     reasoning_source="runtime_note",
                     metadata_val={"available_tools": available_tool_slugs},
                 )
-                llm_messages.append({"role": "tool", "name": slug, "content": err_msg})
+                tool_msg: Dict[str, Any] = {"role": "tool", "name": slug, "content": err_msg}
+                if tc_id:
+                    tool_msg["tool_call_id"] = tc_id
+                llm_messages.append(tool_msg)
                 continue
 
             # Security invariant: Designer-pinned `agent_locked_inputs` ALWAYS override LLM-supplied args.
@@ -1913,7 +1939,10 @@ async def _run_llm_loop(
                 locked_inputs=pinned,
                 extra_metadata=param_trace_meta,
             )
-            llm_messages.append({"role": "tool", "name": slug, "content": obs})
+            tool_msg = {"role": "tool", "name": slug, "content": obs}
+            if tc_id:
+                tool_msg["tool_call_id"] = tc_id
+            llm_messages.append(tool_msg)
 
         if state.paused_for_hitl:
             break
@@ -1956,7 +1985,13 @@ async def _run_llm_loop(
                 reasoning_val=f"LLM call failed: {next_err}",
                 reasoning_source="runtime_note",
             )
-            state.final_answer = f"[{cfg.name}] Executed {', '.join(state.tools_used)}."
+            state.failed_no_llm = True
+            state.llm_mode = "error"
+            state.llm_fallback_reason = next_err
+            state.final_answer = (
+                f"[{cfg.name}] Executed {', '.join(state.tools_used)}, "
+                f"but follow-up LLM call failed ({next_err})."
+            )
             break
 
         next_reasoning, next_reasoning_src = _extract_llm_reasoning(
@@ -2239,9 +2274,10 @@ async def invoke_agent(
 
         # Critical path 5: Finalize user-facing answer based on LLM error, HITL pause, tool results, or direct reply.
         if state.failed_no_llm:
-            state.final_answer = (
-                f"[{cfg.name}] Stopped: LLM call failed ({state.llm_fallback_reason}). No tools were executed."
-            )
+            if not state.final_answer:
+                state.final_answer = (
+                    f"[{cfg.name}] Stopped: LLM call failed ({state.llm_fallback_reason}). No tools were executed."
+                )
         elif state.paused_for_hitl:
             last = state.steps[-1]
             state.final_answer = (
