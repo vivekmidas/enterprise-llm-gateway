@@ -1142,7 +1142,7 @@ async def bulk_assign_mcp_server_tenants(
                 if (ov and ov.auth_mode == "override")
                 else bool(rec.auth_secret_encrypted)
             )
-            if eff_auth_type != "none" and not eff_has_secret:
+            if eff_auth_type in {"bearer", "api_key_header"} and not eff_has_secret:
                 skipped.append({"customer_id": cid, "reason": "Missing auth secret / override"})
                 continue
 
