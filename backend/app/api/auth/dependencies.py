@@ -296,13 +296,17 @@ async def resolve_user_rbac_and_modules(
     # STORY-AGENT-001: Post-login landing route resolution
     # - workflow_designer and tenant_admin land on /studio (Unified Studio Control Panel)
     # - system_admin lands on /admin (with 1-click Header switch to /studio)
+    # - tenant_user lands on /home (ordinary user workspace)
     is_sysadmin_role = db_user.role == "system_admin" or role_type_val == "system_admin"
     is_tenant_admin_role = db_user.role in ("tenant_admin", "admin") or role_type_val == "tenant_admin"
+    is_tenant_user_role = db_user.role == "tenant_user" or role_type_val == "tenant_user"
 
     if is_sysadmin_role:
         default_route = "/admin"
     elif is_wf_designer or is_tenant_admin_role:
         default_route = "/studio"
+    elif is_tenant_user_role:
+        default_route = "/home"
     elif has_admin_module:
         default_route = "/admin"
     else:

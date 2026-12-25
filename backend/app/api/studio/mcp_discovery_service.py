@@ -176,10 +176,11 @@ async def _resolve_effective_auth_async(
     rec: McpServerDB,
     ov: Optional[McpServerTenantOverrideDB],
     tenant_id: Optional[str],
+    user_id: Optional[str] = None,
 ) -> Tuple[str, Optional[str], Optional[str], bool]:
     """
     Async wrapper over `_resolve_effective_auth` that also resolves `oauth2`
-    bearer tokens (with proactive refresh and fail-closed `needs_reauth`).
+    bearer tokens strictly scoped to (server, tenant_id, user_id).
     Returns (client_auth_type, auth_header_name, plaintext_secret, is_tenant_override_auth).
     """
     is_override = rec.scope == "generic" and ov is not None and ov.auth_mode == "override"
@@ -199,6 +200,7 @@ async def _resolve_effective_auth_async(
             server=rec,
             customer_id=eff_tenant,
             oauth_app_id=eff_app_id,
+            user_id=user_id,
         )
         return "bearer", None, token, is_override
     return _resolve_effective_auth(rec, ov)
@@ -253,7 +255,9 @@ async def test_mcp_server_connection(
     _enforce_tenant_generic_allowed(current_user, rec, tenant_id, ov)
     _enforce_rate_limit(f"test:{current_user.id}:{rec.id}")
 
-    auth_type, auth_header, secret, using_override = await _resolve_effective_auth_async(db, rec, ov, tenant_id)
+    auth_type, auth_header, secret, using_override = await _resolve_effective_auth_async(
+        db, rec, ov, tenant_id, user_id=str(current_user.id) if current_user.id is not None else None
+    )
     client = SafeMcpHttpClient(
         endpoint_url=rec.endpoint_url,
         allowed_hosts=list(rec.allowed_hosts or []),
@@ -499,7 +503,9 @@ async def sync_mcp_server(
             detail="A sync is already in progress for this MCP server",
         )
 
-    auth_type, auth_header, secret, using_override = await _resolve_effective_auth_async(db, rec, ov, tenant_id)
+    auth_type, auth_header, secret, using_override = await _resolve_effective_auth_async(
+        db, rec, ov, tenant_id, user_id=str(current_user.id) if current_user.id is not None else None
+    )
     # Q1: Generic server with tenant auth override verifies connectivity/health only (no catalog mutation)
     connectivity_only = (
         rec.scope == "generic"
@@ -1126,7 +1132,9 @@ async def test_mcp_server_tool(
                 detail="Audit reason is required when System Admin tests a tool on a disabled server",
             )
 
-    auth_type, auth_header, secret, _ = await _resolve_effective_auth_async(db, rec, ov, tenant_id)
+    auth_type, auth_header, secret, _ = await _resolve_effective_auth_async(
+        db, rec, ov, tenant_id, user_id=str(current_user.id) if current_user.id is not None else None
+    )
     trace_id = str(uuid.uuid4())
     client = SafeMcpHttpClient(
         endpoint_url=rec.endpoint_url,
@@ -1641,7 +1649,9 @@ async def execute_bound_mcp_tool(
             detail=refusal_reason or "MCP tool is currently unavailable",
         )
 
-    auth_type, auth_header, secret, _ = await _resolve_effective_auth_async(db, server, ov, tenant_id)
+    auth_type, auth_header, secret, _ = await _resolve_effective_auth_async(
+        db, server, ov, tenant_id, user_id=str(current_user.id) if current_user.id is not None else None
+    )
     final_inputs = dict(runtime_inputs or {})
     if locked_inputs:
         final_inputs.update(locked_inputs)
@@ -1675,6 +1685,7 @@ async def execute_bound_mcp_tool(
                 server=server,
                 customer_id=str(tenant_id),
                 oauth_app_id=eff_app_id,
+                user_id=str(current_user.id) if current_user.id is not None else None,
                 force_refresh=True,
             )
             client = SafeMcpHttpClient(

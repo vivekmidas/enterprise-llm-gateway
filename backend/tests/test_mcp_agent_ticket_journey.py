@@ -442,7 +442,7 @@ async def test_agent_invoke_deterministic_and_llm_tool_calling_with_hitl(ticket_
         boot = await _bootstrap_ticket_journey_via_api(client, ticket_env["admin_a"], ticket_env["tickets_db_path"])
         agent_id = boot["agent_id"]
 
-        # 1. Deterministic fallback invoke: reads real starter ticket TKT-1001 from SQLite
+        # 1. Without a configured/reachable LLM, invoke must fail visibly without executing tools.
         r_read = await client.post(
             f"/api/studio/agents/{agent_id}/invoke",
             headers=ticket_env["admin_a"],
@@ -450,12 +450,12 @@ async def test_agent_invoke_deterministic_and_llm_tool_calling_with_hitl(ticket_
         )
         assert r_read.status_code == 200, r_read.text
         data_read = r_read.json()
-        assert data_read["status"] == "COMPLETED"
-        assert data_read["llm_mode"] == "deterministic_fallback"
-        assert "read_ticket" in data_read["tools_used"]
-        assert data_read["steps"][0]["output"]["rows"][0]["ticket_code"] == "TKT-1001"
+        assert data_read["status"] == "ERROR"
+        assert data_read["llm_mode"] == "error"
+        assert data_read["tools_used"] == []
+        assert data_read["llm_fallback_reason"]
 
-        # 2. Deterministic fallback invoke: close ticket triggers HITL pause
+        # 2. Mutating message without an LLM must also fail closed instead of triggering HITL blindly.
         r_close = await client.post(
             f"/api/studio/agents/{agent_id}/invoke",
             headers=ticket_env["admin_a"],
@@ -463,8 +463,9 @@ async def test_agent_invoke_deterministic_and_llm_tool_calling_with_hitl(ticket_
         )
         assert r_close.status_code == 200, r_close.text
         data_close = r_close.json()
-        assert data_close["status"] == "PAUSED_HITL"
-        assert data_close["pending_action_id"] is not None
+        assert data_close["status"] == "ERROR"
+        assert data_close["llm_mode"] == "error"
+        assert data_close["pending_action_id"] is None
 
         # 3. Mocked real LLM function-calling loop
         call_count = {"n": 0}
@@ -542,7 +543,7 @@ async def test_security_negative_cases_mcp_and_agent_invoke(ticket_env):
 
 
 @pytest.mark.asyncio
-async def test_standalone_agent_toggle_invocation_spec_and_profile_execute(ticket_env):
+async def test_standalone_agent_toggle_invocation_spec_and_profile_execute(ticket_env, monkeypatch):
     """
     Regression test for standalone no-graph agents (including seeded agents with user_id=None):
     1. PATCH /workflows/{agent_id}/toggle disables & re-enables the agent.
@@ -571,6 +572,23 @@ async def test_standalone_agent_toggle_invocation_spec_and_profile_execute(ticke
         assert "message" in spec["sample_payload"]
 
         # 2. POST /workflows/{agent_id}/execute with arbitrary valid JSON {"user_id": "1"}
+        # Stub LLM so standalone execution validates tool-calling & response envelope without live provider.
+        from app.api.studio import agents_service
+
+        call_seq = {"n": 0}
+
+        async def _fake_exec_llm(db, tenant_id, model_profile_id, messages, llm_tool_specs):
+            call_seq["n"] += 1
+            last_msg = messages[-1].get("content", "") if messages else ""
+            if "TKT-1001" in str(last_msg) and call_seq["n"] % 2 == 0:
+                return {
+                    "content": "Reading ticket TKT-1001.",
+                    "tool_calls": [{"name": "read_ticket", "arguments": {"ticket_code": "TKT-1001"}}],
+                }
+            return {"content": "Done.", "tool_calls": []}
+
+        monkeypatch.setattr(agents_service, "_call_llm_chat", _fake_exec_llm)
+
         r_exec_kv = await client.post(
             f"/workflows/{agent_id}/execute",
             headers=ticket_env["admin_a"],

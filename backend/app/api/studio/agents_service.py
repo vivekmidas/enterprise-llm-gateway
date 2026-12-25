@@ -1195,7 +1195,9 @@ def _extract_args_from_message(
             if t_match:
                 extracted[p] = t_match.group(1)
                 continue
-        extracted[p] = f"extracted_{p}"
+        # Leave unresolved params out instead of fabricating a placeholder value.
+        # Placeholders like "extracted_messageFormat" break strictly-typed MCP tools
+        # (e.g. Gmail enum fields); omitting lets the tool apply its own defaults.
     return extracted
 
 
@@ -1297,9 +1299,11 @@ async def _call_llm_chat(
             payload["tools"] = openai_tools
             payload["tool_choice"] = "auto"
 
+    from app.core.profile_resolver import resolve_provider_timeout
     from app.core.telemetry import telemetry_span
 
     effective_provider = provider or ("ollama" if is_ollama else "openai_compatible")
+    provider_timeout = await resolve_provider_timeout(db, effective_provider)
     tool_names = [t.get("function", {}).get("name") for t in openai_tools if isinstance(t, dict)]
 
     async with telemetry_span(
@@ -1316,7 +1320,7 @@ async def _call_llm_chat(
     ) as llm_sp:
         llm_sp.set_llm_usage(provider=effective_provider, model=model)
         try:
-            async with httpx.AsyncClient(timeout=60.0) as client:
+            async with httpx.AsyncClient(timeout=provider_timeout) as client:
                 resp = await client.post(endpoint, headers=headers, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
@@ -1534,8 +1538,9 @@ class _AgentRunState:
     paused_for_hitl: bool = False
     pending_action_id: Optional[str] = None
     pending_action_short_code: Optional[str] = None
-    llm_mode: str = "deterministic_fallback"
+    llm_mode: str = "error"
     llm_fallback_reason: Optional[str] = None
+    failed_no_llm: bool = False
     final_answer: str = ""
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
@@ -2209,22 +2214,35 @@ async def invoke_agent(
                 state=state,
             )
         else:
-            await _run_deterministic_fallback(
-                db=db,
-                current_user=current_user,
-                cfg=cfg,
+            # Stop execution visibly instead of silently running tools without LLM reasoning.
+            state.failed_no_llm = True
+            state.llm_mode = "error"
+            state.llm_fallback_reason = _last_llm_error.get() or "LLM unavailable or unconfigured."
+            state.add_trace(
+                iteration=1,
+                kind="llm_call",
+                name=cfg.model_profile_id or "llm",
+                status_val="ERROR",
+                latency_ms=llm_dt,
+                input_val=llm_call_input_1,
+                error_val=state.llm_fallback_reason,
+                reasoning_val=f"LLM unavailable ({state.llm_fallback_reason}); stopped without executing tools.",
+                reasoning_source="runtime_note",
+                metadata_val={"provider": state.last_model_provider},
+            )
+            logger.warning(
+                "agent_llm_call_failed_stopped",
                 agent_id=agent_id,
-                session_id=session_id,
-                payload=payload,
-                merged_ctx=merged_ctx,
-                active_bindings=active_bindings,
-                available_tool_slugs=available_tool_slugs,
-                initial_llm_latency_ms=llm_dt,
-                state=state,
+                model_profile_id=cfg.model_profile_id,
+                error=state.llm_fallback_reason,
             )
 
-        # Critical path 5: Finalize user-facing answer based on HITL pause, tool results, or direct reply.
-        if state.paused_for_hitl:
+        # Critical path 5: Finalize user-facing answer based on LLM error, HITL pause, tool results, or direct reply.
+        if state.failed_no_llm:
+            state.final_answer = (
+                f"[{cfg.name}] Stopped: LLM call failed ({state.llm_fallback_reason}). No tools were executed."
+            )
+        elif state.paused_for_hitl:
             last = state.steps[-1]
             state.final_answer = (
                 f"Action '{last.tool_name}' requires human approval before execution "
@@ -2239,7 +2257,13 @@ async def invoke_agent(
 
         # Critical path 6: Record final telemetry metrics and return structured response.
         total_latency_ms = round((time.perf_counter() - run_t0) * 1000.0, 1)
-        final_status = "PAUSED_HITL" if state.paused_for_hitl else "COMPLETED"
+        final_status = (
+            "ERROR"
+            if state.failed_no_llm
+            else "PAUSED_HITL"
+            if state.paused_for_hitl
+            else "COMPLETED"
+        )
         token_usage_summary: Optional[Dict[str, int]] = None
         if state.total_prompt_tokens or state.total_completion_tokens:
             token_usage_summary = {
@@ -2248,7 +2272,13 @@ async def invoke_agent(
                 "total_tokens": state.total_prompt_tokens + state.total_completion_tokens,
             }
 
-        agent_sp.set_status("paused_hitl" if state.paused_for_hitl else "completed")
+        agent_sp.set_status(
+            "error"
+            if state.failed_no_llm
+            else "paused_hitl"
+            if state.paused_for_hitl
+            else "completed"
+        )
         agent_sp.set_hitl(state.pending_action_id)
         agent_sp.set_output(
             {

@@ -194,7 +194,7 @@ class AgentTestResponse(BaseModel):
     tools_used: List[str] = Field(default_factory=list)
     pending_action_id: Optional[str] = None
     pending_action_short_code: Optional[str] = None
-    llm_mode: Literal["llm", "deterministic_fallback"] = "deterministic_fallback"
+    llm_mode: Literal["llm", "deterministic_fallback", "error"] = "error"
     llm_model: Optional[str] = None
     llm_provider: Optional[str] = None
     llm_fallback_reason: Optional[str] = None
@@ -233,4 +233,4 @@ class DraftAgentInstructionsRequest(BaseModel):
 
 class DraftAgentInstructionsResponse(BaseModel):
     instructions: str
-    llm_mode: Literal["llm", "deterministic_fallback"] = "deterministic_fallback"
+    llm_mode: Literal["llm", "deterministic_fallback", "error"] = "error"

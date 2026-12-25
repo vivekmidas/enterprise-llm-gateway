@@ -10,7 +10,7 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth.dependencies import dynamic_api_guard, get_current_user
-from app.api.studio import agents_service, approvals_service, context_resources_service, mcp_discovery_service, mcp_oauth_service, mcp_servers_service, resources_service, service, tools_service
+from app.api.studio import agents_service, approvals_service, context_resources_service, mcp_discovery_service, mcp_oauth_service, mcp_servers_service, resources_service, service, tools_service, user_workspace_service
 from app.api.studio.mcp_server_schemas import (
     AvailableMcpToolsResponse,
     BulkAssignMcpTenantsRequest,
@@ -120,6 +120,8 @@ async def require_studio_access(
     # (assigned user / assigned role / tenant_admin / system_admin within customer_id).
     if request.url.path.startswith("/api/studio/approvals"):
         return current_user
+
+    # End-user workspace (`/home`) uses dedicated `user_workspace_router` with get_current_user.
 
     # STORY-AGENT-002 & EPIC-RESOURCE-001: Tools, Resources & Agents mutations accept `studio:hub:tools`
     is_tools_path = (
@@ -1033,6 +1035,70 @@ async def invoke_studio_agent(
     db: AsyncSession = Depends(get_db),
 ):
     return await agents_service.invoke_agent(db, current_user, agent_id, body, customer_id)
+
+
+# ==============================================================================
+# END-USER WORKSPACE (`/home`): Least-Privilege Agent List, Runs & Per-User OAuth
+# Uses `get_current_user` (AuthN) directly rather than Studio `dynamic_api_guard`;
+# service layer strictly enforces `customer_id` and `user_id` isolation.
+# ==============================================================================
+
+user_workspace_router = APIRouter(prefix="/api/studio/me", tags=["User Workspace"])
+
+
+@user_workspace_router.get("/agents", response_model=user_workspace_service.UserAgentListResponse)
+async def list_my_studio_agents(
+    hours: int = Query(default=24, ge=1, le=720),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await user_workspace_service.list_my_agents(db, current_user, hours=hours)
+
+
+@user_workspace_router.post("/agents/{agent_id}/invoke", response_model=AgentTestResponse)
+async def invoke_my_studio_agent(
+    body: AgentTestRequest,
+    agent_id: str = Path(..., min_length=1, max_length=255),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    # Strictly derive tenant_id from current_user (never client-supplied customer_id).
+    return await agents_service.invoke_agent(db, current_user, agent_id, body, requested_customer_id=None, source="user_home")
+
+
+@user_workspace_router.post("/mcp-servers/{server_id}/oauth/authorize", response_model=mcp_oauth_service.McpOAuthAuthorizeResponse)
+async def authorize_my_mcp_server_oauth(
+    request: Request,
+    body: mcp_oauth_service.McpOAuthAuthorizeRequest,
+    server_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    base_url = str(request.base_url).rstrip("/")
+    return await mcp_oauth_service.start_oauth_authorize(
+        db,
+        current_user,
+        server_id,
+        body,
+        request_base_url=base_url,
+        allow_end_user=True,
+    )
+
+
+@user_workspace_router.post("/mcp-servers/{server_id}/oauth/disconnect", response_model=mcp_oauth_service.McpOAuthConnectionStatusResponse)
+async def disconnect_my_mcp_server_oauth(
+    body: mcp_oauth_service.McpOAuthDisconnectRequest,
+    server_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_oauth_service.disconnect_mcp_server_oauth(
+        db,
+        current_user,
+        server_id,
+        body,
+        allow_end_user=True,
+    )
 
 
 # ==============================================================================

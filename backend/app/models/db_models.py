@@ -117,7 +117,7 @@ class PermissionDB(Base):
     action = Column(String(50), nullable=True, index=True) # view, create, edit, delete, ingest, query, execute
     is_route_guard = Column(Boolean, default=False) # True if this action grants navigation & entry to the route
     target_layer = Column(String(20), default="both")       # ui, api, both
-    api_path = Column(String(255), nullable=True)           # e.g., /api/knowledge/bases, /api/legal/bookmarks
+    api_path = Column(Text, nullable=True)                  # e.g., /api/knowledge/bases, /api/legal/bookmarks
     http_methods = Column(JSON, nullable=True)             # e.g., ["GET", "POST", "DELETE"]
     label = Column(String(150), nullable=False)
     description = Column(Text, nullable=True)
@@ -923,6 +923,8 @@ class ProviderPresetDB(Base):
 
     default_temperature = Column(Float, default=0.7)
     default_max_tokens = Column(Integer, default=1024)
+    connect_timeout_seconds = Column(Float, nullable=True, default=5.0)
+    read_timeout_seconds = Column(Float, nullable=True, default=60.0)
     api_key_header = Column(String(100), nullable=True)
     capability_configs = Column(JSON, nullable=True, default=dict)
     extra_config = Column(JSON, nullable=True, default=dict)
@@ -1380,15 +1382,19 @@ class McpOAuthAppDB(Base):
 
 
 class McpOAuthConnectionDB(Base):
-    """Encrypted OAuth bearer/refresh tokens per (MCP server, tenant)."""
+    """Encrypted OAuth bearer/refresh tokens per (MCP server, tenant, user)."""
     __tablename__ = "mcp_oauth_connections"
     __table_args__ = (
-        UniqueConstraint("server_id", "customer_id", name="uq_mcp_oauth_conn_server_customer"),
+        UniqueConstraint("server_id", "customer_id", "user_id", name="uq_mcp_oauth_conn_server_customer_user"),
     )
 
     id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
     server_id = Column(String(36), ForeignKey("mcp_servers.id", ondelete="CASCADE"), nullable=False, index=True)
     customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    # Per-user OAuth owner (gateway user id). Nullable only for legacy rows pre-migration.
+    user_id = Column(String(36), nullable=True, index=True)
+    # External provider account email (e.g., Gmail address from id_token) shown in UI.
+    connected_email = Column(String(255), nullable=True)
     oauth_app_id = Column(String(36), ForeignKey("mcp_oauth_apps.id", ondelete="SET NULL"), nullable=True, index=True)
     client_id_fingerprint = Column(String(64), nullable=False)
     # connected | needs_reauth | disconnected
@@ -1475,5 +1481,16 @@ class ToolInvocationTelemetryDB(Base):
     started_at = Column(DateTime, nullable=False)
     completed_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+class PlatformSettingDB(Base):
+    """System-wide runtime settings configurable from the Admin Panel (cached in L1 + Redis)."""
+    __tablename__ = "platform_settings"
+
+    key = Column(String(128), primary_key=True)
+    value = Column(JSON, nullable=False)
+    description = Column(String(500), nullable=True)
+    updated_by = Column(String(36), nullable=True)
+    updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
 
 
