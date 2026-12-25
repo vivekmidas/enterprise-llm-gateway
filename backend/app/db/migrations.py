@@ -650,6 +650,8 @@ STANDARD_PRESETS = [
         "rerank_endpoint": "/api/chat",
         "default_temperature": 0.7,
         "default_max_tokens": 1024,
+        "connect_timeout_seconds": 5.0,
+        "read_timeout_seconds": 120.0,
         "api_key_header": None,
         "capability_configs": {
             "chat": {"payload_format": "ollama", "messages_key": "messages"},
@@ -710,6 +712,8 @@ STANDARD_PRESETS = [
         "rerank_endpoint": "/rerank",
         "default_temperature": 0.7,
         "default_max_tokens": 2048,
+        "connect_timeout_seconds": 5.0,
+        "read_timeout_seconds": 120.0,
         "api_key_header": "Authorization",
         "capability_configs": {
             "chat": {"payload_format": "openai", "messages_key": "messages"},
@@ -1381,6 +1385,10 @@ def _refresh_provider_presets_table(sync_conn):
         sync_conn.exec_driver_sql("ALTER TABLE provider_presets ADD COLUMN display_name VARCHAR(255)")
     if "model_types" not in columns:
         sync_conn.exec_driver_sql("ALTER TABLE provider_presets ADD COLUMN model_types JSON")
+    if "connect_timeout_seconds" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE provider_presets ADD COLUMN connect_timeout_seconds FLOAT DEFAULT 5.0")
+    if "read_timeout_seconds" not in columns:
+        sync_conn.exec_driver_sql("ALTER TABLE provider_presets ADD COLUMN read_timeout_seconds FLOAT DEFAULT 60.0")
 
 
 def _refresh_ekp_documents_table(sync_conn):
@@ -2057,6 +2065,12 @@ async def seed_provider_presets(db: AsyncSession, force: bool = False) -> int:
                     updated = True
                 if not existing.display_name and preset_data.get("display_name"):
                     existing.display_name = preset_data["display_name"]
+                    updated = True
+                if getattr(existing, "connect_timeout_seconds", None) is None:
+                    existing.connect_timeout_seconds = preset_data.get("connect_timeout_seconds", 5.0)
+                    updated = True
+                if getattr(existing, "read_timeout_seconds", None) is None:
+                    existing.read_timeout_seconds = preset_data.get("read_timeout_seconds", 60.0)
                     updated = True
             if updated:
                 count += 1

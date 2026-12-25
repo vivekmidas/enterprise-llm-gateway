@@ -45,6 +45,12 @@ class ProviderPresetBase(BaseModel):
 
     default_temperature: float = 0.7
     default_max_tokens: int = 1024
+    connect_timeout_seconds: Optional[float] = Field(
+        default=5.0, gt=0, le=60, description="TCP/TLS connect timeout in seconds"
+    )
+    read_timeout_seconds: Optional[float] = Field(
+        default=60.0, gt=0, le=600, description="Response read timeout in seconds (raise for local cold-loading models)"
+    )
     api_key_header: Optional[str] = None
     capability_configs: Optional[Dict[str, Any]] = Field(default_factory=dict, description="Capability-specific payload templates & attributes")
     extra_config: Optional[Dict[str, Any]] = None
@@ -80,6 +86,8 @@ class ProviderPresetUpdate(BaseModel):
     rerank_endpoint: Optional[str] = None
     default_temperature: Optional[float] = None
     default_max_tokens: Optional[int] = None
+    connect_timeout_seconds: Optional[float] = Field(default=None, gt=0, le=60)
+    read_timeout_seconds: Optional[float] = Field(default=None, gt=0, le=600)
     api_key_header: Optional[str] = None
     capability_configs: Optional[Dict[str, Any]] = None
     extra_config: Optional[Dict[str, Any]] = None

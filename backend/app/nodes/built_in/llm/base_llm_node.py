@@ -612,7 +612,13 @@ class BaseLLMNode(BaseNode, abc.ABC):
                 error_message=f"Failed to parse LLM completions response: {str(exc)}",
             )
 
-    async def run_test_connection(self, base_url: str, api_key: str, model: str) -> str:
+    async def run_test_connection(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout: Optional[httpx.Timeout] = None,
+    ) -> str:
         """Executes a test chat request to verify endpoint reachability and output content."""
         messages = [{"role": "user", "content": "Hi, this is a test connection message"}]
         url = self.get_completions_endpoint(base_url, model, api_key)
@@ -620,7 +626,9 @@ class BaseLLMNode(BaseNode, abc.ABC):
         headers["Content-Type"] = "application/json"
         payload = self.build_request_payload(messages, model, 0.0, 15, 1.0)
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        # Long read timeout tolerates local model cold-load; short connect timeout fails fast.
+        client_timeout = timeout or httpx.Timeout(60.0, connect=5.0)
+        async with httpx.AsyncClient(timeout=client_timeout) as client:
             response = await client.post(url, headers=headers, json=payload)
             response.raise_for_status()
             return self.parse_response(response.json())

@@ -65,8 +65,8 @@ OAUTH_HTTP_TIMEOUT_S = 15.0
 
 # Process-local fallback CSRF state store (used when Redis is unavailable).
 _LOCAL_STATE_STORE: Dict[str, Dict[str, Any]] = {}
-# Per-(server_id, customer_id) locks prevent concurrent token refresh races.
-_REFRESH_LOCKS: Dict[Tuple[str, str], asyncio.Lock] = {}
+# Per-(server_id, customer_id, user_id) locks prevent concurrent token refresh races.
+_REFRESH_LOCKS: Dict[Tuple[str, str, str], asyncio.Lock] = {}
 
 OAUTH_PROVIDER_PRESETS: List[Dict[str, Any]] = [
     {
@@ -197,6 +197,8 @@ class McpOAuthDisconnectRequest(BaseModel):
 class McpOAuthConnectionStatusResponse(BaseModel):
     server_id: str
     customer_id: str
+    user_id: Optional[str] = None
+    connected_email: Optional[str] = None
     oauth_app_id: Optional[str] = None
     status: Literal["connected", "needs_reauth", "disconnected"]
     expires_at: Optional[str] = None
@@ -321,8 +323,26 @@ def _generate_pkce_pair() -> Tuple[str, str]:
     return verifier, challenge
 
 
-def _get_refresh_lock(server_id: str, customer_id: str) -> asyncio.Lock:
-    key = (server_id, customer_id)
+def _extract_email_from_id_token(id_token: Optional[str]) -> Optional[str]:
+    """Decode OIDC id_token payload (received over TLS from token endpoint) to extract email."""
+    if not id_token or "." not in id_token:
+        return None
+    parts = id_token.split(".")
+    if len(parts) < 2:
+        return None
+    try:
+        payload_b64 = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
+        email = payload.get("email")
+        if isinstance(email, str) and "@" in email:
+            return email.strip()[:255]
+    except Exception:
+        return None
+    return None
+
+
+def _get_refresh_lock(server_id: str, customer_id: str, user_id: str = "") -> asyncio.Lock:
+    key = (server_id, customer_id, user_id)
     lock = _REFRESH_LOCKS.get(key)
     if lock is None:
         lock = asyncio.Lock()
@@ -795,13 +815,25 @@ async def start_oauth_authorize(
     server_id: str,
     payload: McpOAuthAuthorizeRequest,
     request_base_url: Optional[str] = None,
+    *,
+    allow_end_user: bool = False,
 ) -> McpOAuthAuthorizeResponse:
-    _require_admin(current_user)
+    if not allow_end_user:
+        _require_admin(current_user)
     srv = (await db.execute(select(McpServerDB).where(McpServerDB.id == server_id))).scalar_one_or_none()
     if srv is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not found")
 
-    tenant_id = _resolve_tenant_id(current_user, payload.customer_id or srv.customer_id)
+    if allow_end_user and not _is_sys_admin(current_user):
+        tenant_id = str(current_user.customer_id or "")
+        if not tenant_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Tenant association required")
+        if srv.scope == "tenant" and str(srv.customer_id) != tenant_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not found")
+        if not srv.is_enabled:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="MCP server is disabled")
+    else:
+        tenant_id = _resolve_tenant_id(current_user, payload.customer_id or srv.customer_id)
     if not tenant_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -942,27 +974,34 @@ async def handle_oauth_callback(
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="OAuth response missing access_token")
 
     refresh_token = (token_data.get("refresh_token") or "").strip() or None
+    connected_email = _extract_email_from_id_token(token_data.get("id_token"))
+    state_user_id = str(state_data["user_id"]) if state_data.get("user_id") is not None else None
     now = _now_iso()
     expires_at = _compute_expires_at(token_data.get("expires_in"))
 
-    conn = (
-        await db.execute(
-            select(McpOAuthConnectionDB).where(
-                McpOAuthConnectionDB.server_id == server_id,
-                McpOAuthConnectionDB.customer_id == customer_id,
-            )
-        )
-    ).scalar_one_or_none()
+    conn_stmt = select(McpOAuthConnectionDB).where(
+        McpOAuthConnectionDB.server_id == server_id,
+        McpOAuthConnectionDB.customer_id == customer_id,
+    )
+    if state_user_id is not None:
+        conn_stmt = conn_stmt.where(McpOAuthConnectionDB.user_id == state_user_id)
+    else:
+        conn_stmt = conn_stmt.where(McpOAuthConnectionDB.user_id.is_(None))
+    conn = (await db.execute(conn_stmt)).scalar_one_or_none()
     if conn is None:
         conn = McpOAuthConnectionDB(
             server_id=server_id,
             customer_id=customer_id,
+            user_id=state_user_id,
             oauth_app_id=app.id,
             client_id_fingerprint=app.client_id_fingerprint,
         )
         db.add(conn)
 
     conn.oauth_app_id = app.id
+    conn.user_id = state_user_id
+    if connected_email:
+        conn.connected_email = connected_email
     conn.client_id_fingerprint = app.client_id_fingerprint
     conn.status = "connected"
     conn.access_token_encrypted = encrypt_secret(access_token)
@@ -973,7 +1012,7 @@ async def handle_oauth_callback(
     conn.expires_at = expires_at
     conn.last_refreshed_at = now
     conn.last_error = None
-    conn.connected_by = state_data.get("user_id")
+    conn.connected_by = state_user_id
     conn.connected_at = now
     conn.updated_at = now
 
@@ -1082,25 +1121,28 @@ async def resolve_oauth_bearer_token(
     server: McpServerDB,
     customer_id: str,
     oauth_app_id: Optional[str],
+    user_id: Optional[str] = None,
     force_refresh: bool = False,
 ) -> str:
     """
-    Return a valid plaintext OAuth bearer token for (server, customer_id).
-    Proactively refreshes before expiry; marks `needs_reauth` and raises 401
-    when expired without a valid refresh token or when refresh fails.
+    Return a valid plaintext OAuth bearer token strictly scoped to
+    (server, customer_id, user_id). Fail closed — never falls back to
+    another user's or admin's token.
     """
-    conn = (
-        await db.execute(
-            select(McpOAuthConnectionDB).where(
-                McpOAuthConnectionDB.server_id == server.id,
-                McpOAuthConnectionDB.customer_id == customer_id,
-            )
-        )
-    ).scalar_one_or_none()
+    eff_user_id = str(user_id) if user_id is not None else None
+    conn_stmt = select(McpOAuthConnectionDB).where(
+        McpOAuthConnectionDB.server_id == server.id,
+        McpOAuthConnectionDB.customer_id == customer_id,
+    )
+    if eff_user_id is not None:
+        conn_stmt = conn_stmt.where(McpOAuthConnectionDB.user_id == eff_user_id)
+    else:
+        conn_stmt = conn_stmt.where(McpOAuthConnectionDB.user_id.is_(None))
+    conn = (await db.execute(conn_stmt)).scalar_one_or_none()
     if conn is None or conn.status != "connected" or not conn.access_token_encrypted:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="OAuth connection is not authorized or needs re-authentication. Click Connect in /studio/mcp.",
+            detail=f"OAuth connection required for {server.name}. Please connect your account to continue.",
         )
 
     if oauth_app_id and conn.oauth_app_id != oauth_app_id:
@@ -1110,7 +1152,7 @@ async def resolve_oauth_bearer_token(
         await db.commit()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="OAuth app changed. Re-authorize this MCP server in /studio/mcp.",
+            detail="OAuth app changed. Re-authorize this MCP server in /home or /studio/mcp.",
         )
 
     exp = _parse_iso(conn.expires_at)
@@ -1125,8 +1167,8 @@ async def resolve_oauth_bearer_token(
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="OAuth token invalid. Please reconnect.")
         return token
 
-    # Acquire per-(server, tenant) lock to avoid duplicate refresh calls
-    async with _get_refresh_lock(server.id, customer_id):
+    # Acquire per-(server, tenant, user) lock to avoid duplicate refresh calls
+    async with _get_refresh_lock(server.id, customer_id, eff_user_id or ""):
         await db.refresh(conn)
         exp = _parse_iso(conn.expires_at)
         still_needs = force_refresh or (
@@ -1230,24 +1272,36 @@ async def disconnect_mcp_server_oauth(
     current_user: User,
     server_id: str,
     payload: McpOAuthDisconnectRequest,
+    *,
+    allow_end_user: bool = False,
 ) -> McpOAuthConnectionStatusResponse:
-    _require_admin(current_user)
+    if not allow_end_user:
+        _require_admin(current_user)
     srv = (await db.execute(select(McpServerDB).where(McpServerDB.id == server_id))).scalar_one_or_none()
     if srv is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not found")
 
-    tenant_id = _resolve_tenant_id(current_user, payload.customer_id or srv.customer_id)
+    if allow_end_user and not _is_sys_admin(current_user):
+        tenant_id = str(current_user.customer_id or "")
+        if not tenant_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Tenant association required")
+        if srv.scope == "tenant" and str(srv.customer_id) != tenant_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not found")
+    else:
+        tenant_id = _resolve_tenant_id(current_user, payload.customer_id or srv.customer_id)
     if not tenant_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="customer_id is required")
 
-    conn = (
-        await db.execute(
-            select(McpOAuthConnectionDB).where(
-                McpOAuthConnectionDB.server_id == srv.id,
-                McpOAuthConnectionDB.customer_id == tenant_id,
-            )
-        )
-    ).scalar_one_or_none()
+    eff_user_id = str(current_user.id) if current_user.id is not None else None
+    conn_stmt = select(McpOAuthConnectionDB).where(
+        McpOAuthConnectionDB.server_id == srv.id,
+        McpOAuthConnectionDB.customer_id == tenant_id,
+    )
+    if eff_user_id is not None:
+        conn_stmt = conn_stmt.where(McpOAuthConnectionDB.user_id == eff_user_id)
+    else:
+        conn_stmt = conn_stmt.where(McpOAuthConnectionDB.user_id.is_(None))
+    conn = (await db.execute(conn_stmt)).scalar_one_or_none()
 
     revoked_upstream = False
     if conn is not None and conn.oauth_app_id:
@@ -1270,25 +1324,28 @@ async def disconnect_mcp_server_oauth(
         conn.status = "disconnected"
         conn.access_token_encrypted = None
         conn.refresh_token_encrypted = None
+        conn.connected_email = None
         conn.expires_at = None
         conn.last_error = None
         conn.updated_at = _now_iso()
 
-    if srv.scope == "generic":
-        ov = (
-            await db.execute(
-                select(McpServerTenantOverrideDB).where(
-                    McpServerTenantOverrideDB.server_id == srv.id,
-                    McpServerTenantOverrideDB.customer_id == tenant_id,
+    # Only mark server health needs_reauth when an admin disconnects, not when an individual user disconnects.
+    if not allow_end_user:
+        if srv.scope == "generic":
+            ov = (
+                await db.execute(
+                    select(McpServerTenantOverrideDB).where(
+                        McpServerTenantOverrideDB.server_id == srv.id,
+                        McpServerTenantOverrideDB.customer_id == tenant_id,
+                    )
                 )
-            )
-        ).scalar_one_or_none()
-        if ov is not None:
-            ov.health_status = "needs_reauth"
-            ov.last_error = "OAuth disconnected"
-    else:
-        srv.health_status = "needs_reauth"
-        srv.last_error = "OAuth disconnected"
+            ).scalar_one_or_none()
+            if ov is not None:
+                ov.health_status = "needs_reauth"
+                ov.last_error = "OAuth disconnected"
+        else:
+            srv.health_status = "needs_reauth"
+            srv.last_error = "OAuth disconnected"
 
     _write_audit(
         db,
@@ -1299,12 +1356,14 @@ async def disconnect_mcp_server_oauth(
         actor=current_user,
         action="oauth_disconnected",
         reason=payload.reason,
-        diff={"revoked_upstream": revoked_upstream},
+        diff={"revoked_upstream": revoked_upstream, "user_id": eff_user_id},
     )
     await db.commit()
     return McpOAuthConnectionStatusResponse(
         server_id=srv.id,
         customer_id=tenant_id,
+        user_id=eff_user_id,
+        connected_email=None,
         oauth_app_id=conn.oauth_app_id if conn else None,
         status="disconnected",
         has_refresh_token=False,

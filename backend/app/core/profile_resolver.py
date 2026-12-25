@@ -346,3 +346,42 @@ def get_node_name_for_provider(provider: str) -> str:
         return "ollama_node"
     clean_p = str(provider).strip().lower()
     return PROVIDER_TO_NODE_MAP.get(clean_p, f"{clean_p}_node")
+
+
+# Default read/connect timeouts when a provider preset row is absent or lacks explicit values.
+_DEFAULT_CONNECT_TIMEOUT_S = 5.0
+_DEFAULT_READ_TIMEOUT_S = 60.0
+_LOCAL_PROVIDERS = frozenset({"ollama", "vllm"})
+_LOCAL_DEFAULT_READ_TIMEOUT_S = 120.0
+
+
+async def resolve_provider_timeout(db: AsyncSession, provider_key: str):
+    """Return an httpx.Timeout sourced from ProviderPresetDB for `provider_key`."""
+    import httpx
+    from app.models.db_models import ProviderPresetDB
+
+    key = (provider_key or "").strip().lower()
+    fallback_read = _LOCAL_DEFAULT_READ_TIMEOUT_S if key in _LOCAL_PROVIDERS else _DEFAULT_READ_TIMEOUT_S
+    connect_s = _DEFAULT_CONNECT_TIMEOUT_S
+    read_s = fallback_read
+
+    if key:
+        try:
+            row = (
+                await db.execute(
+                    select(
+                        ProviderPresetDB.connect_timeout_seconds,
+                        ProviderPresetDB.read_timeout_seconds,
+                    ).where(ProviderPresetDB.provider_key == key)
+                )
+            ).first()
+            if row:
+                if row[0] is not None and row[0] > 0:
+                    connect_s = float(row[0])
+                if row[1] is not None and row[1] > 0:
+                    read_s = float(row[1])
+        except Exception as exc:
+            # Keep request path resilient if preset lookup fails (e.g. unmigrated DB column).
+            logger.debug("provider_timeout_lookup_fallback", provider=key, error=str(exc))
+
+    return httpx.Timeout(read_s, connect=connect_s)

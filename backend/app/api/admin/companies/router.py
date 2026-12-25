@@ -544,7 +544,11 @@ async def test_llm_connection(
         return {"status": "error", "steps": steps, "message": f"Initialization error: {str(e)}"}
 
     # Steps 5 to 11: Call API endpoints
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    # Resolve connect/read timeout from ProviderPresetDB (local providers default higher for cold load).
+    from app.core.profile_resolver import resolve_provider_timeout
+
+    provider_timeout = await resolve_provider_timeout(db, provider)
+    async with httpx.AsyncClient(timeout=provider_timeout) as client:
         # Step 5: Fetch models
         models_list = []
         models_url = node.get_models_endpoint(base_url)

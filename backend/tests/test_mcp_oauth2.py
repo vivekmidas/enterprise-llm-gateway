@@ -213,12 +213,18 @@ async def test_oauth_authorize_callback_refresh_expiry_and_disconnect(db_session
     await db_session.refresh(conn)
     assert conn.status == "connected"
 
-    # 4. Resolve valid token directly
+    # 4. Resolve valid token strictly for admin-a (other users must fail closed with 401)
     srv_db = (await db_session.execute(select(McpServerDB).where(McpServerDB.id == srv.id))).scalar_one()
     tok = await mcp_oauth_service.resolve_oauth_bearer_token(
-        db_session, server=srv_db, customer_id="tenant-a", oauth_app_id=app.id
+        db_session, server=srv_db, customer_id="tenant-a", oauth_app_id=app.id, user_id="admin-a"
     )
     assert tok == "tok-initial-111"
+
+    with pytest.raises(HTTPException) as exc_other_user:
+        await mcp_oauth_service.resolve_oauth_bearer_token(
+            db_session, server=srv_db, customer_id="tenant-a", oauth_app_id=app.id, user_id="user-b"
+        )
+    assert exc_other_user.value.status_code == 401
 
     # 5. Proactive refresh when expiring soon
     conn.expires_at = (datetime.now(timezone.utc) + timedelta(seconds=10)).isoformat()
@@ -231,7 +237,7 @@ async def test_oauth_authorize_callback_refresh_expiry_and_disconnect(db_session
         patch("app.api.studio.mcp_oauth_service.httpx.AsyncClient", return_value=mock_cm),
     ):
         tok2 = await mcp_oauth_service.resolve_oauth_bearer_token(
-            db_session, server=srv_db, customer_id="tenant-a", oauth_app_id=app.id
+            db_session, server=srv_db, customer_id="tenant-a", oauth_app_id=app.id, user_id="admin-a"
         )
     assert tok2 == "tok-refreshed-333"
 
