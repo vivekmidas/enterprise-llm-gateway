@@ -15,9 +15,9 @@ import pytest
 
 from app.core.types.common import NodeInput
 from app.nodes.built_in.approval_gate.approval_gate_node import ApprovalGateNode
-from app.nodes.built_in.stream_consumer_trigger.stream_consumer_trigger import (
-    StreamConsumerTrigger,
-    tenant_scoped_group_id,
+from app.nodes.built_in.streams.base_stream_listener import tenant_scoped_group_id
+from app.nodes.built_in.streams.kafka_stream_listener.kafka_stream_listener import (
+    KafkaStreamListener,
 )
 from app.nodes.built_in.stream_gate.stream_gate_node import (
     _LOCAL_TTL_STORE,
@@ -69,7 +69,7 @@ def _match_runbook_citations(incident: Dict[str, Any]) -> List[Dict[str, str]]:
 
 @pytest.mark.asyncio
 async def test_stream_consumer_simulator_reads_seed_and_routes_dead_letters():
-    trigger = StreamConsumerTrigger()
+    trigger = KafkaStreamListener()
     out = await trigger.execute(
         _make_input(
             data={},
@@ -97,7 +97,7 @@ async def test_stream_consumer_simulator_reads_seed_and_routes_dead_letters():
 
 @pytest.mark.asyncio
 async def test_stream_gate_collapses_alert_storm_and_isolates_tenants():
-    trigger = StreamConsumerTrigger()
+    trigger = KafkaStreamListener()
     gate = StreamGateNode()
 
     batch = await trigger.execute(
@@ -204,7 +204,7 @@ async def test_stream_consumer_kafka_contract_retries_allowlist_and_offset_commi
         async def stop(self):
             state["stopped"] = True
 
-    trigger = StreamConsumerTrigger()
+    trigger = KafkaStreamListener()
     assert tenant_scoped_group_id("acme", "sre") == "tenant_acme_sre"
 
     # Topic outside tenant allowlist rejected with 403
@@ -281,7 +281,7 @@ async def test_end_to_end_pipeline_handover_to_agent_and_hitl_gate():
       stream_consumer_trigger -> stream_gate -> Investigator Agent (mocked handover)
       -> approval_gate (Sev-1 remediation pauses safely for human approval).
     """
-    trigger = StreamConsumerTrigger()
+    trigger = KafkaStreamListener()
     gate = StreamGateNode()
     approval = ApprovalGateNode()
 
