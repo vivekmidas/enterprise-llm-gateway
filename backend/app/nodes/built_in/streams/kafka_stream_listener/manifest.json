@@ -1,34 +1,34 @@
 {
-    "name": "stream_consumer_trigger",
-    "label": "Stream Consumer Trigger",
+    "name": "kafka_stream_listener",
+    "label": "Kafka Stream Listener",
     "node_type": "TRIGGER",
-    "description": "Consumes batches of operational events from Apache Kafka (lazy import, backoff, DLQ) or a local JSONL simulator for demos and CI without Kafka infrastructure.",
+    "description": "Listens to Apache Kafka topics (extends BaseStreamListenerNode) with lazy aiokafka import, tenant-scoped consumer groups, topic allowlist, backoff retries, DLQ partitioning, explicit offset commit, and JSONL simulator mode.",
     "version": "1.0.0",
     "category": "events",
     "group": "Triggers",
     "icon": "activity",
     "color": "#0EA5E9",
     "badge": "Trigger",
-    "sub_label": "Kafka / Simulator",
-    "file_name": "stream_consumer_trigger.py",
-    "class_name": "StreamConsumerTrigger",
+    "sub_label": "Kafka",
+    "file_name": "kafka_stream_listener.py",
+    "class_name": "KafkaStreamListener",
     "user_properties": [
         {
             "key": "mode",
             "type": "choice",
-            "label": "Stream Source Mode",
+            "label": "Source Mode",
             "options": ["simulator", "kafka"],
             "default": "simulator",
             "required": true,
-            "description": "Use 'simulator' to read JSONL/inline mock events without Kafka, or 'kafka' for live broker consumption."
+            "description": "Use 'simulator' for local JSONL/inline testing without Kafka, or 'kafka' for live broker consumption."
         },
         {
             "key": "topic",
             "type": "string",
-            "label": "Topic Name",
+            "label": "Kafka Topic",
             "default": "ops.telemetry.events",
             "required": true,
-            "description": "Stream topic name (validated against allowed_topics in Kafka mode)."
+            "description": "Kafka topic name (checked against tenant allowed_topics in live mode)."
         },
         {
             "key": "group_id",
@@ -36,7 +36,7 @@
             "label": "Consumer Group ID",
             "default": "itsm-triage",
             "required": true,
-            "description": "Logical consumer group ID (automatically prefixed with tenant_<customer_id>_)."
+            "description": "Logical consumer group ID (auto-prefixed with tenant_<customer_id>_)."
         },
         {
             "key": "simulator_file_path",
@@ -44,7 +44,7 @@
             "label": "Simulator JSONL Path",
             "default": "",
             "required": false,
-            "description": "Optional path to a local JSONL fixture when mode='simulator' and events are not passed inline."
+            "description": "Optional path to a local JSONL fixture when mode='simulator'."
         },
         {
             "key": "max_batch_size",
@@ -52,7 +52,7 @@
             "label": "Max Batch Size",
             "default": 200,
             "required": false,
-            "description": "Maximum number of events emitted in a single batch."
+            "description": "Maximum events emitted per batch."
         },
         {
             "key": "required_fields",
@@ -60,7 +60,7 @@
             "label": "Required Event Fields (comma-separated)",
             "default": "service,message",
             "required": false,
-            "description": "Fields required on each event object; events missing them route to dead_letter[]."
+            "description": "Events missing any required field route to dead_letter[]."
         },
         {
             "key": "poll_window_ms",
@@ -68,7 +68,7 @@
             "label": "Poll Window (ms)",
             "default": 1000,
             "required": false,
-            "description": "Kafka consumer poll timeout per batch in milliseconds."
+            "description": "Kafka getmany poll timeout per batch in milliseconds."
         }
     ],
     "system_properties": [
@@ -77,42 +77,42 @@
             "type": "string",
             "label": "Kafka Bootstrap Servers",
             "default": "",
-            "description": "Comma-separated Kafka broker host:port list (required only for mode='kafka')."
+            "description": "Comma-separated Kafka broker host:port list (required for mode='kafka')."
         },
         {
             "key": "allowed_topics",
             "type": "string",
             "label": "Allowed Topics (comma-separated)",
             "default": "",
-            "description": "Tenant topic allowlist enforced in Kafka mode to prevent cross-tenant subscriptions."
+            "description": "Tenant topic allowlist enforced in Kafka mode."
         },
         {
             "key": "max_retries",
             "type": "number",
             "label": "Kafka Connect Max Retries",
             "default": 5,
-            "description": "Maximum exponential-backoff reconnect attempts before emitting BROKER_UNAVAILABLE."
+            "description": "Max exponential-backoff attempts before returning BROKER_UNAVAILABLE."
         },
         {
             "key": "initial_retry_delay_seconds",
             "type": "number",
             "label": "Initial Retry Delay (s)",
             "default": 1.0,
-            "description": "Initial reconnect delay for Kafka backoff."
+            "description": "Initial reconnect backoff delay."
         },
         {
             "key": "max_retry_delay_seconds",
             "type": "number",
             "label": "Max Retry Delay (s)",
             "default": 30.0,
-            "description": "Upper cap for exponential backoff reconnect delay."
+            "description": "Maximum reconnect backoff delay."
         }
     ],
     "input_contract": {
         "version": "1.0",
         "rules": [
-            {"field_name": "events", "field_type": "array", "required": false, "description": "Optional inline list of raw event objects or JSON strings (simulator mode)."},
-            {"field_name": "simulator_file_path", "field_type": "string", "required": false, "description": "Optional override path to a JSONL fixture file."}
+            {"field_name": "events", "field_type": "array", "required": false, "description": "Optional inline event batch (simulator mode)."},
+            {"field_name": "simulator_file_path", "field_type": "string", "required": false, "description": "Optional JSONL fixture override path."}
         ],
         "additional_fields": true
     },
@@ -120,6 +120,7 @@
         "version": "1.0",
         "rules": [
             {"field_name": "schema_version", "field_type": "string", "required": true},
+            {"field_name": "broker", "field_type": "string", "required": true},
             {"field_name": "source", "field_type": "string", "required": true},
             {"field_name": "topic", "field_type": "string", "required": true},
             {"field_name": "group_id", "field_type": "string", "required": true},

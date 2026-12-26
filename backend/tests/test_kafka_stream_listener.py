@@ -1,22 +1,30 @@
 """
-Standalone unit tests for `stream_consumer_trigger` (#66 / EPIC-SHOWCASE-001).
+Standalone unit + real DAG tests for `BaseStreamListenerNode` and
+`kafka_stream_listener` (#66 / EPIC-SHOWCASE-001).
 """
 
 from __future__ import annotations
 
 import json
 import types
+import uuid
 from collections import namedtuple
 from pathlib import Path
 from typing import Any, Dict
 
 import pytest
 
-from app.core.types.common import NodeInput
-from app.nodes.built_in.stream_consumer_trigger.stream_consumer_trigger import (
-    StreamConsumerTrigger,
+from app.core.types.common import NodeInput, NodeOutput
+from app.nodes.base import BaseNode
+from app.nodes.built_in.streams.base_stream_listener import (
+    BaseStreamListenerNode,
     tenant_scoped_group_id,
 )
+from app.nodes.built_in.streams.kafka_stream_listener.kafka_stream_listener import (
+    KafkaStreamListener,
+)
+from app.nodes.registry import NodesRegistry
+from app.workflows.executor import WorkflowExecutor
 
 
 def _inp(
@@ -38,9 +46,16 @@ def _body(out) -> Dict[str, Any]:
 
 
 @pytest.mark.asyncio
+async def test_kafka_listener_extends_base_stream_listener():
+    listener = KafkaStreamListener()
+    assert isinstance(listener, BaseStreamListenerNode)
+    assert listener.broker_name == "kafka"
+
+
+@pytest.mark.asyncio
 async def test_simulator_inline_and_dead_letter_partitioning():
-    trigger = StreamConsumerTrigger()
-    out = await trigger.execute(
+    listener = KafkaStreamListener()
+    out = await listener.execute(
         _inp(
             data={
                 "events": [
@@ -56,6 +71,7 @@ async def test_simulator_inline_and_dead_letter_partitioning():
     assert out.status == "success"
     b = _body(out)
     assert b["schema_version"] == "1.0"
+    assert b["broker"] == "kafka"
     assert b["source"] == "simulator"
     assert b["group_id"] == "tenant_tenant-a_alerts"
     assert b["event_count"] == 2
@@ -68,15 +84,15 @@ async def test_simulator_inline_and_dead_letter_partitioning():
 async def test_simulator_reads_jsonl_file(tmp_path: Path):
     fixture = tmp_path / "events.jsonl"
     fixture.write_text(
-        '\n'.join([
+        "\n".join([
             json.dumps({"service": "web", "message": "up"}),
             "",
             json.dumps({"service": "web", "message": "timeout"}),
         ]) + "\n",
         encoding="utf-8",
     )
-    trigger = StreamConsumerTrigger()
-    out = await trigger.execute(
+    listener = KafkaStreamListener()
+    out = await listener.execute(
         _inp(data={}, config={"mode": "simulator", "simulator_file_path": str(fixture)})
     )
     assert out.status == "success"
@@ -87,12 +103,12 @@ async def test_simulator_reads_jsonl_file(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_missing_tenant_and_invalid_mode_fail_cleanly():
-    trigger = StreamConsumerTrigger()
-    bad_mode = await trigger.execute(_inp(data={}, config={"mode": "rabbitmq"}))
+    listener = KafkaStreamListener()
+    bad_mode = await listener.execute(_inp(data={}, config={"mode": "rabbitmq"}))
     assert bad_mode.status == "failure"
     assert bad_mode.error_code == 400
 
-    no_tenant = await trigger.execute(_inp(data={}, config={"mode": "simulator"}, customer_id=""))
+    no_tenant = await listener.execute(_inp(data={}, config={"mode": "simulator"}, customer_id=""))
     assert no_tenant.status == "failure"
     assert no_tenant.error_code == 400
     assert "missing_tenant_id" in no_tenant.violations
@@ -127,10 +143,10 @@ async def test_kafka_allowlist_retry_explicit_commit_and_unavailable():
         async def stop(self):
             state["stopped"] = True
 
-    trigger = StreamConsumerTrigger()
+    listener = KafkaStreamListener()
     assert tenant_scoped_group_id("acme", "ops") == "tenant_acme_ops"
 
-    denied = await trigger.execute(
+    denied = await listener.execute(
         _inp(
             data={},
             config={
@@ -146,7 +162,7 @@ async def test_kafka_allowlist_retry_explicit_commit_and_unavailable():
     assert denied.status == "failure"
     assert denied.error_code == 403
 
-    ok = await trigger.execute(
+    ok = await listener.execute(
         _inp(
             data={},
             config={
@@ -165,7 +181,7 @@ async def test_kafka_allowlist_retry_explicit_commit_and_unavailable():
     assert state["attempts"] == 2
     assert state["committed"] is False
     assert _body(ok)["offset"] == 9
-    assert await trigger.commit_offsets() is True
+    assert await listener.commit_offsets() is True
     assert state["committed"] is True
     assert state["stopped"] is True
 
@@ -173,7 +189,7 @@ async def test_kafka_allowlist_retry_explicit_commit_and_unavailable():
         async def start(self):
             raise ConnectionError("down")
 
-    down = await trigger.execute(
+    down = await listener.execute(
         _inp(
             data={},
             config={
@@ -193,17 +209,12 @@ async def test_kafka_allowlist_retry_explicit_commit_and_unavailable():
 
 
 @pytest.mark.asyncio
-async def test_stream_consumer_trigger_runs_inside_real_workflow_dag(tmp_path: Path):
-    """Verify `stream_consumer_trigger` executes end-to-end inside WorkflowExecutor DAG."""
-    import uuid
-    from app.nodes.base import BaseNode
-    from app.nodes.registry import NodesRegistry
-    from app.workflows.executor import WorkflowExecutor
-
+async def test_kafka_stream_listener_runs_inside_real_workflow_dag(tmp_path: Path):
+    """Verify `kafka_stream_listener` executes end-to-end inside WorkflowExecutor DAG."""
     captured: Dict[str, Any] = {}
 
     class _CaptureNode(BaseNode):
-        name: str = "dag_capture_node_66"
+        name: str = "dag_capture_kafka_66"
 
         async def init(self) -> None:
             pass
@@ -225,10 +236,10 @@ async def test_stream_consumer_trigger_runs_inside_real_workflow_dag(tmp_path: P
                 status="success",
             )
 
-    trigger = StreamConsumerTrigger()
-    trigger.name = "stream_consumer_trigger"
+    listener = KafkaStreamListener()
+    listener.name = "kafka_stream_listener"
     capture = _CaptureNode()
-    await NodesRegistry.register(trigger)
+    await NodesRegistry.register(listener)
     await NodesRegistry.register(capture)
 
     fixture = tmp_path / "dag_stream.jsonl"
@@ -242,12 +253,12 @@ async def test_stream_consumer_trigger_runs_inside_real_workflow_dag(tmp_path: P
     )
 
     workflow_config = {
-        "id": f"wf-stream-dag-{uuid.uuid4()}",
+        "id": f"wf-kafka-dag-{uuid.uuid4()}",
         "nodes_structure": [
             {
                 "id": "trigger-1",
                 "type": "custom",
-                "name": "stream_consumer_trigger",
+                "name": "kafka_stream_listener",
                 "config": {
                     "mode": "simulator",
                     "topic": "ops.telemetry.events",
@@ -256,18 +267,8 @@ async def test_stream_consumer_trigger_runs_inside_real_workflow_dag(tmp_path: P
                     "customer_id": "tenant-dag",
                 },
             },
-            {
-                "id": "ok-branch",
-                "type": "custom",
-                "name": "dag_capture_node_66",
-                "config": {"tag": "ok"},
-            },
-            {
-                "id": "err-branch",
-                "type": "custom",
-                "name": "dag_capture_node_66",
-                "config": {"tag": "err"},
-            },
+            {"id": "ok-branch", "type": "custom", "name": "dag_capture_kafka_66", "config": {"tag": "ok"}},
+            {"id": "err-branch", "type": "custom", "name": "dag_capture_kafka_66", "config": {"tag": "err"}},
         ],
         "edges": [
             {"source": "trigger-1", "target": "ok-branch", "condition": "success"},
@@ -275,17 +276,11 @@ async def test_stream_consumer_trigger_runs_inside_real_workflow_dag(tmp_path: P
         ],
     }
 
-    executor = WorkflowExecutor(workflow_config)
     dag_context = {
         "customer_id": "tenant-dag",
-        "user_data": {
-            "id": "user-dag-1",
-            "customer_id": "tenant-dag",
-            "status": True,
-            "role": "system_admin",
-        },
+        "user_data": {"id": "user-dag-1", "customer_id": "tenant-dag", "status": True, "role": "system_admin"},
     }
-    result = await executor.execute_async(
+    result = await WorkflowExecutor(workflow_config).execute_async(
         input_content=json.dumps({}),
         trace_id=f"trace-dag-{uuid.uuid4()}",
         context=dag_context,
@@ -295,20 +290,21 @@ async def test_stream_consumer_trigger_runs_inside_real_workflow_dag(tmp_path: P
     assert "trigger-1" in executed_ids
     assert "ok-branch" in executed_ids
     assert "err-branch" not in executed_ids
+    assert captured["ok"]["broker"] == "kafka"
     assert captured["ok"]["event_count"] == 2
     assert captured["ok"]["dead_letter_count"] == 1
     assert captured["ok"]["group_id"] == "tenant_tenant-dag_dag-test"
     assert captured["ok"]["schema_version"] == "1.0"
 
-    # Negative path: disallowed Kafka topic routes to failure branch inside the DAG
+    # Negative path: disallowed Kafka topic routes to failure branch
     captured.clear()
     fail_wf = dict(workflow_config)
-    fail_wf["id"] = f"wf-stream-dag-fail-{uuid.uuid4()}"
+    fail_wf["id"] = f"wf-kafka-dag-fail-{uuid.uuid4()}"
     fail_wf["nodes_structure"] = [
         {
             "id": "trigger-1",
             "type": "custom",
-            "name": "stream_consumer_trigger",
+            "name": "kafka_stream_listener",
             "config": {
                 "mode": "kafka",
                 "topic": "forbidden.topic",
@@ -319,8 +315,7 @@ async def test_stream_consumer_trigger_runs_inside_real_workflow_dag(tmp_path: P
         },
         *workflow_config["nodes_structure"][1:],
     ]
-    fail_executor = WorkflowExecutor(fail_wf)
-    fail_result = await fail_executor.execute_async(
+    fail_result = await WorkflowExecutor(fail_wf).execute_async(
         input_content=json.dumps({}),
         trace_id=f"trace-dag-fail-{uuid.uuid4()}",
         context=dag_context,
