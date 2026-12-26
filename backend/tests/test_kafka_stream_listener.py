@@ -207,6 +207,41 @@ async def test_kafka_allowlist_retry_explicit_commit_and_unavailable():
     assert down.error_code == 503
     assert _body(down)["error_code"] == "BROKER_UNAVAILABLE"
 
+    # Optional SASL_SSL auth kwargs pass through cleanly when configured
+    captured_kwargs: Dict[str, Any] = {}
+
+    class _AuthCaptureConsumer(_FakeConsumer):
+        def __init__(self, topic, **kwargs):
+            super().__init__(topic, **kwargs)
+            captured_kwargs.update(kwargs)
+
+        async def start(self):
+            return None
+
+    auth_ok = await listener.execute(
+        _inp(
+            data={},
+            config={
+                "mode": "kafka",
+                "topic": "acme.events",
+                "bootstrap_servers": "pkc-demo.confluent.cloud:9092",
+                "security_protocol": "SASL_SSL",
+                "sasl_mechanism": "SCRAM-SHA-256",
+                "sasl_username": "demo-key",
+                "sasl_password": "demo-secret",
+                "_consumer_factory": _AuthCaptureConsumer,
+            },
+            customer_id="acme",
+        )
+    )
+    assert auth_ok.status == "success"
+    assert captured_kwargs["security_protocol"] == "SASL_SSL"
+    assert captured_kwargs["sasl_mechanism"] == "SCRAM-SHA-256"
+    assert captured_kwargs["sasl_plain_username"] == "demo-key"
+    assert captured_kwargs["sasl_plain_password"] == "demo-secret"
+    assert "demo-secret" not in auth_ok.data
+    await listener.commit_offsets()
+
 
 @pytest.mark.asyncio
 async def test_kafka_stream_listener_runs_inside_real_workflow_dag(tmp_path: Path):

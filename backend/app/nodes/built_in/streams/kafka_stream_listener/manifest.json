@@ -106,6 +106,36 @@
             "label": "Max Retry Delay (s)",
             "default": 30.0,
             "description": "Maximum reconnect backoff delay."
+        },
+        {
+            "key": "security_protocol",
+            "type": "choice",
+            "label": "Security Protocol",
+            "options": ["PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"],
+            "default": "PLAINTEXT",
+            "description": "Transport security protocol for Kafka broker connections (use SASL_SSL for managed clouds like Confluent/MSK)."
+        },
+        {
+            "key": "sasl_mechanism",
+            "type": "choice",
+            "label": "SASL Mechanism",
+            "options": ["", "PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"],
+            "default": "",
+            "description": "Optional SASL auth mechanism when security_protocol uses SASL."
+        },
+        {
+            "key": "sasl_username",
+            "type": "string",
+            "label": "SASL Username",
+            "default": "",
+            "description": "Optional SASL username (stored in admin-managed system properties)."
+        },
+        {
+            "key": "sasl_password",
+            "type": "password",
+            "label": "SASL Password",
+            "default": "",
+            "description": "Optional SASL password/secret (never logged or emitted downstream)."
         }
     ],
     "input_contract": {

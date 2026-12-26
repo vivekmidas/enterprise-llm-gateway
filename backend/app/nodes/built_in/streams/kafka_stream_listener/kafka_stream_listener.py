@@ -65,15 +65,29 @@ class KafkaStreamListener(BaseStreamListenerNode):
         last_exc: Exception | None = None
         consumer = None
 
+        security_protocol = str(config.get("security_protocol") or "PLAINTEXT").strip().upper()
+        consumer_kwargs: Dict[str, Any] = {
+            "bootstrap_servers": bootstrap_servers,
+            "group_id": scoped_group_id,
+            "enable_auto_commit": False,
+            "auto_offset_reset": "earliest",
+        }
+        if security_protocol and security_protocol != "PLAINTEXT":
+            consumer_kwargs["security_protocol"] = security_protocol
+            if security_protocol.startswith("SASL"):
+                sasl_mechanism = str(config.get("sasl_mechanism") or "").strip().upper()
+                sasl_username = str(config.get("sasl_username") or "")
+                sasl_password = str(config.get("sasl_password") or "")
+                if sasl_mechanism:
+                    consumer_kwargs["sasl_mechanism"] = sasl_mechanism
+                if sasl_username:
+                    consumer_kwargs["sasl_plain_username"] = sasl_username
+                if sasl_password:
+                    consumer_kwargs["sasl_plain_password"] = sasl_password
+
         for attempt in range(max_retries + 1):
             try:
-                consumer = consumer_factory(
-                    topic,
-                    bootstrap_servers=bootstrap_servers,
-                    group_id=scoped_group_id,
-                    enable_auto_commit=False,
-                    auto_offset_reset="earliest",
-                )
+                consumer = consumer_factory(topic, **consumer_kwargs)
                 await consumer.start()
                 break
             except Exception as exc:
