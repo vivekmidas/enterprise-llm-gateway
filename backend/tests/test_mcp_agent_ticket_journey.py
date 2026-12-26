@@ -640,3 +640,190 @@ async def test_standalone_agent_toggle_invocation_spec_and_profile_execute(ticke
         r_enable = await client.patch(f"/workflows/{agent_id}/toggle", headers=ticket_env["admin_a"])
         assert r_enable.status_code == 200, r_enable.text
         assert r_enable.json()["is_enabled"] is True
+
+
+@pytest.mark.asyncio
+async def test_agent_enforces_server_verified_tenant_and_user_isolation(ticket_env, monkeypatch):
+    """
+    Security invariant regression test:
+    - Caller-supplied `session_context` cannot spoof `tenant_id`, `customer_id`, or `user_id`.
+    - `read_ticket` pinned with `{{ session.tenant_id }}` and `{{ session.user_id }}`
+      returns rows only for the authenticated user+tenant and 0 rows for others.
+    """
+    # Add tenant_id + user_id columns and cross-user / cross-tenant rows to the temp SQLite DB.
+    conn = sqlite3.connect(ticket_env["tickets_db_path"])
+    try:
+        conn.execute("ALTER TABLE demo_tickets ADD COLUMN tenant_id TEXT NOT NULL DEFAULT ''")
+        conn.execute("ALTER TABLE demo_tickets ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            "UPDATE demo_tickets SET tenant_id = 'cust-a', user_id = 'user-admin-a' WHERE ticket_code = 'TKT-1001'"
+        )
+        conn.execute(
+            """
+            INSERT INTO demo_tickets (ticket_code, tenant_id, user_id, customer_id, subject, description, status)
+            VALUES
+              ('TKT-OTHER-USER', 'cust-a', 'other-end-user', 'cust-a', 'Other user secret', 'Do not leak', 'OPEN'),
+              ('TKT-OTHER-TENANT', 'cust-b', 'user-admin-b', 'cust-b', 'Other tenant secret', 'Do not leak', 'OPEN')
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Create resource & scoped read_ticket tool enforcing tenant_id + user_id in SQL
+        r_res = await client.post(
+            "/api/studio/node-configs",
+            headers=ticket_env["admin_a"],
+            json={
+                "base_node_name": "sqlite_query_executor",
+                "category_id": "cat-tickets-a",
+                "slug": "tickets_db_scoped",
+                "name": "Scoped Tickets DB",
+                "resource_mode": "BASE_ONLY",
+                "system_properties": {"path": ticket_env["tickets_db_path"], "timeout": 5.0},
+                "default_properties": {"allow_node_testing": True},
+            },
+        )
+        assert r_res.status_code == 201, r_res.text
+
+        r_tool = await client.post(
+            "/api/studio/v2/tools",
+            headers=ticket_env["admin_a"],
+            json={
+                "parent_resource_id": r_res.json()["id"],
+                "category_id": "cat-tickets-a",
+                "slug": "read_scoped_ticket",
+                "name": "Read Scoped Ticket",
+                "description": "Reads ticket only if owned by verified tenant_id and user_id",
+                "visibility": "TENANT_SHARED",
+                "lifecycle_status": "PUBLISHED",
+                "risk_level": "READ_ONLY",
+                "hitl_policy": "OPTIONAL",
+                "locked_functional_config": {
+                    "query_type": "raw",
+                    "query": (
+                        "SELECT ticket_code, subject, status FROM demo_tickets "
+                        "WHERE ticket_code = :ticket_code AND tenant_id = :tenant_id AND user_id = :user_id"
+                    ),
+                },
+            },
+        )
+        assert r_tool.status_code == 201, r_tool.text
+
+        r_agent = await client.post(
+            "/api/studio/agents",
+            headers=ticket_env["admin_a"],
+            json={
+                "name": "Scoped Ticket Agent",
+                "instructions": "Only show tickets owned by the verified user.",
+                "tool_bindings": [
+                    {
+                        "target_type": "TENANT_TOOL",
+                        "target_id": r_tool.json()["id"],
+                        "pinned_version_number": 1,
+                        "agent_locked_inputs": {
+                            "tenant_id": "{{ session.tenant_id }}",
+                            "user_id": "{{ session.user_id }}",
+                        },
+                    }
+                ],
+            },
+        )
+        assert r_agent.status_code == 201, r_agent.text
+        agent_id = r_agent.json()["id"]
+
+        # Verify pinned identity keys are stripped from llm_tool_specs
+        tool_spec_props = r_agent.json()["llm_tool_specs"][0]["function"]["parameters"]["properties"]
+        assert "tenant_id" not in tool_spec_props
+        assert "user_id" not in tool_spec_props
+
+        # 2. Mock LLM attempting to read TKT-OTHER-USER with spoofed args
+        requested = {"code": "TKT-OTHER-USER"}
+        captured_rows = []
+        step = {"n": 0}
+
+        async def _fake_llm(db, tenant_id, model_profile_id, messages, llm_tool_specs):
+            step["n"] += 1
+            if step["n"] % 2 == 1:
+                return {
+                    "content": "Looking up ticket.",
+                    "tool_calls": [
+                        {
+                            "id": f"c{step['n']}",
+                            "name": "read_scoped_ticket",
+                            "arguments": {
+                                "ticket_code": requested["code"],
+                                "tenant_id": "cust-b",
+                                "user_id": "other-end-user",
+                            },
+                        }
+                    ],
+                    "raw_tool_calls": [
+                        {
+                            "id": f"c{step['n']}",
+                            "type": "function",
+                            "function": {
+                                "name": "read_scoped_ticket",
+                                "arguments": json.dumps(
+                                    {
+                                        "ticket_code": requested["code"],
+                                        "tenant_id": "cust-b",
+                                        "user_id": "other-end-user",
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                }
+            tool_msgs = [m for m in messages if m.get("role") == "tool"]
+            captured_rows.append(tool_msgs[-1]["content"])
+            return {"content": "Lookup complete.", "tool_calls": []}
+
+        monkeypatch.setattr(agents_service, "_call_llm_chat", _fake_llm)
+
+        # Spoofed session_context targeting other user in same tenant -> 0 rows
+        r_other_user = await client.post(
+            f"/api/studio/agents/{agent_id}/invoke",
+            headers=ticket_env["admin_a"],
+            json={
+                "message": "Read TKT-OTHER-USER",
+                "session_context": {
+                    "tenant_id": "cust-a",
+                    "customer_id": "cust-a",
+                    "user_id": "other-end-user",
+                },
+            },
+        )
+        assert r_other_user.status_code == 200, r_other_user.text
+        assert "Other user secret" not in captured_rows[-1]
+
+        # Spoofed session_context targeting other tenant -> 0 rows
+        requested["code"] = "TKT-OTHER-TENANT"
+        r_other_tenant = await client.post(
+            f"/api/studio/agents/{agent_id}/invoke",
+            headers=ticket_env["admin_a"],
+            json={
+                "message": "Read TKT-OTHER-TENANT",
+                "session_context": {
+                    "tenant_id": "cust-b",
+                    "customer_id": "cust-b",
+                    "user_id": "user-admin-b",
+                },
+            },
+        )
+        assert r_other_tenant.status_code == 200, r_other_tenant.text
+        assert "Other tenant secret" not in captured_rows[-1]
+
+        # Own ticket succeeds even when caller tries to spoof a wrong session_context
+        requested["code"] = "TKT-1001"
+        r_own = await client.post(
+            f"/api/studio/agents/{agent_id}/invoke",
+            headers=ticket_env["admin_a"],
+            json={
+                "message": "Read TKT-1001",
+                "session_context": {"tenant_id": "cust-b", "user_id": "wrong-user"},
+            },
+        )
+        assert r_own.status_code == 200, r_own.text
+        assert "Cannot export invoice PDF" in captured_rows[-1]

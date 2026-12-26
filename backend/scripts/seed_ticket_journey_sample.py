@@ -59,8 +59,13 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def init_sample_sqlite_db(db_path: Path, reset: bool = False) -> None:
-    """Create `demo_tickets` table and seed 2 starter tickets in SQLite."""
+def init_sample_sqlite_db(
+    db_path: Path,
+    reset: bool = False,
+    tenant_id: str = "acme-corp",
+    user_id: str = "seed-user-1",
+) -> None:
+    """Create `demo_tickets` table and seed tenant+user scoped starter tickets in SQLite."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
     try:
@@ -72,6 +77,8 @@ def init_sample_sqlite_db(db_path: Path, reset: bool = False) -> None:
             CREATE TABLE IF NOT EXISTS demo_tickets (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ticket_code TEXT UNIQUE NOT NULL,
+                tenant_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
                 customer_id TEXT NOT NULL,
                 subject TEXT NOT NULL,
                 description TEXT NOT NULL,
@@ -82,13 +89,29 @@ def init_sample_sqlite_db(db_path: Path, reset: bool = False) -> None:
             )
             """
         )
+        # Migrate older sample_tickets.db files that lack tenant_id / user_id columns
+        existing_cols = {row[1] for row in cur.execute("PRAGMA table_info(demo_tickets)").fetchall()}
+        if "tenant_id" not in existing_cols:
+            cur.execute("ALTER TABLE demo_tickets ADD COLUMN tenant_id TEXT NOT NULL DEFAULT ''")
+        if "user_id" not in existing_cols:
+            cur.execute("ALTER TABLE demo_tickets ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
+
         cur.execute(
             """
-            INSERT OR IGNORE INTO demo_tickets (ticket_code, customer_id, subject, description, status)
+            INSERT OR IGNORE INTO demo_tickets
+              (ticket_code, tenant_id, user_id, customer_id, subject, description, status)
             VALUES
-              ('TKT-1001', 'acme-corp', 'Cannot export invoice PDF', 'Export button returns 500 on monthly invoice screen.', 'OPEN'),
-              ('TKT-1002', 'acme-corp', 'Add SSO SAML group mapping', 'Need Okta group-to-role mapping for QA workspace.', 'OPEN')
-            """
+              (?, ?, ?, ?, 'Cannot export invoice PDF', 'Export button returns 500 on monthly invoice screen.', 'OPEN'),
+              (?, ?, ?, ?, 'Add SSO SAML group mapping', 'Need Okta group-to-role mapping for QA workspace.', 'OPEN'),
+              (?, ?, ?, ?, 'SIM activation pending', 'External user ticket used to verify strict user isolation.', 'OPEN'),
+              (?, ?, ?, ?, 'Other tenant billing inquiry', 'Different tenant ticket used to verify strict tenant isolation.', 'OPEN')
+            """,
+            (
+                "TKT-1001", tenant_id, user_id, tenant_id,
+                "TKT-1002", tenant_id, user_id, tenant_id,
+                "TKT-OTHER-USER", tenant_id, "other-end-user", tenant_id,
+                "TKT-OTHER-TENANT", "other-tenant", "other-tenant-user", "other-tenant",
+            ),
         )
         conn.commit()
     finally:
@@ -100,7 +123,6 @@ async def seed_ticket_journey(
     reset_db: bool = False,
     sqlite_path: Path = SAMPLE_DB_PATH,
 ) -> Dict[str, Any]:
-    init_sample_sqlite_db(sqlite_path, reset=reset_db)
     manifest = json.loads(SQLITE_MANIFEST_PATH.read_text(encoding="utf-8"))
 
     async with AsyncSessionLocal() as db:
@@ -119,6 +141,13 @@ async def seed_ticket_journey(
             await db.execute(select(UserDB).where(UserDB.customer_id == target_tid).order_by(UserDB.created_at.asc()))
         ).scalars().first()
         creator_id = str(creator.id) if creator else None
+
+        init_sample_sqlite_db(
+            sqlite_path,
+            reset=reset_db,
+            tenant_id=target_tid,
+            user_id=creator_id or "seed-user-1",
+        )
 
         # 2. Ensure Base Node `sqlite_query_executor` matches manifest.json
         base_node = (
@@ -226,42 +255,59 @@ async def seed_ticket_journey(
             res.is_enabled = True
             res.updated_at = _now_iso()
 
-        # 5. Upsert 3 Tier-2 Versioned Tools (`create_ticket`, `read_ticket`, `close_ticket`)
+        # 5. Upsert 4 Tier-2 Versioned Tools (`create_ticket`, `list_open_tickets`, `read_ticket`, `close_ticket`)
+        # All queries strictly enforce tenant_id + user_id ownership from server-verified pinned inputs.
         tool_defs = [
             {
                 "slug": "create_ticket",
                 "name": "Create Support Ticket",
-                "description": "Creates a new OPEN support ticket with ticket_code, customer_id, subject, and description.",
+                "description": "Creates a new OPEN support ticket scoped to the verified tenant and user.",
                 "risk_level": "MUTATING",
                 "hitl_policy": "OPTIONAL",
                 "default_sla_seconds": None,
                 "locked_functional_config": {
                     "query_type": "raw",
                     "query": (
-                        "INSERT INTO demo_tickets (ticket_code, customer_id, subject, description, status) "
-                        "VALUES (:ticket_code, :customer_id, :subject, :description, 'OPEN')"
+                        "INSERT INTO demo_tickets (ticket_code, tenant_id, user_id, customer_id, subject, description, status) "
+                        "VALUES (:ticket_code, :tenant_id, :user_id, :customer_id, :subject, :description, 'OPEN')"
                     ),
                 },
             },
             {
-                "slug": "read_ticket",
-                "name": "Read Support Ticket",
-                "description": "Reads a support ticket's details and current status by ticket_code (e.g. TKT-1001).",
+                "slug": "list_open_tickets",
+                "name": "List Open Support Tickets",
+                "description": "Lists OPEN support tickets belonging only to the verified tenant and user.",
                 "risk_level": "READ_ONLY",
                 "hitl_policy": "OPTIONAL",
                 "default_sla_seconds": None,
                 "locked_functional_config": {
                     "query_type": "raw",
                     "query": (
-                        "SELECT id, ticket_code, customer_id, subject, description, status, resolution_note, created_at "
-                        "FROM demo_tickets WHERE ticket_code = :ticket_code"
+                        "SELECT id, ticket_code, subject, description, status, resolution_note, created_at "
+                        "FROM demo_tickets WHERE tenant_id = :tenant_id AND user_id = :user_id AND status = 'OPEN' "
+                        "ORDER BY id DESC"
+                    ),
+                },
+            },
+            {
+                "slug": "read_ticket",
+                "name": "Read Support Ticket",
+                "description": "Reads a single support ticket by ticket_code (e.g. TKT-1001) only if owned by the verified tenant and user.",
+                "risk_level": "READ_ONLY",
+                "hitl_policy": "OPTIONAL",
+                "default_sla_seconds": None,
+                "locked_functional_config": {
+                    "query_type": "raw",
+                    "query": (
+                        "SELECT id, ticket_code, subject, description, status, resolution_note, created_at "
+                        "FROM demo_tickets WHERE ticket_code = :ticket_code AND tenant_id = :tenant_id AND user_id = :user_id"
                     ),
                 },
             },
             {
                 "slug": "close_ticket",
                 "name": "Close Support Ticket",
-                "description": "Marks a support ticket CLOSED with a resolution_note. Requires Tenant Admin HITL approval.",
+                "description": "Marks a support ticket CLOSED with a resolution_note only if owned by the verified tenant and user. Requires Tenant Admin HITL approval.",
                 "risk_level": "MUTATING",
                 "hitl_policy": "ADMIN_REQUIRED",
                 "default_sla_seconds": 1800,
@@ -269,7 +315,8 @@ async def seed_ticket_journey(
                     "query_type": "raw",
                     "query": (
                         "UPDATE demo_tickets SET status = 'CLOSED', resolution_note = :resolution_note, "
-                        "updated_at = CURRENT_TIMESTAMP WHERE ticket_code = :ticket_code"
+                        "updated_at = CURRENT_TIMESTAMP "
+                        "WHERE ticket_code = :ticket_code AND tenant_id = :tenant_id AND user_id = :user_id"
                     ),
                 },
             },
@@ -380,9 +427,13 @@ async def seed_ticket_journey(
             "agent_config": {
                 "model_profile_id": str(default_profile) if default_profile else None,
                 "instructions": (
-                    "You are the Ticket Support Agent. Help users create, read, and close support tickets. "
-                    "Use `create_ticket` to open a ticket, `read_ticket` to inspect status, and `close_ticket` "
-                    "(which requires human approval) to resolve a ticket."
+                    "You are the polite Ticket Support Agent. "
+                    "When a user asks about their tickets generally, call `list_open_tickets` and summarize their open tickets concisely, "
+                    "then ask if they want details or help resolving a specific ticket code (e.g., TKT-1001). "
+                    "Use `read_ticket` for a specific ticket code, `create_ticket` to open a ticket, and `close_ticket` "
+                    "(which requires human approval) to resolve a ticket. "
+                    "If a lookup returns no rows, politely state you could not find that ticket under their account — "
+                    "never confirm whether a ticket exists for another user or tenant, and never expose PII."
                 ),
                 "reasoning_strategy": "function_calling",
                 "max_iterations": 5,
@@ -423,7 +474,13 @@ async def seed_ticket_journey(
                 AgentToolBindingDB.customer_id == target_tid,
             )
         )
-        for slug in ("create_ticket", "read_ticket", "close_ticket"):
+        for slug in ("create_ticket", "list_open_tickets", "read_ticket", "close_ticket"):
+            locked_inputs = {
+                "tenant_id": "{{ session.tenant_id }}",
+                "user_id": "{{ session.user_id }}",
+            }
+            if slug == "create_ticket":
+                locked_inputs["customer_id"] = "{{ session.customer_id }}"
             db.add(
                 AgentToolBindingDB(
                     id=str(uuid.uuid4()),
@@ -434,7 +491,7 @@ async def seed_ticket_journey(
                     target_id=tool_ids[slug],
                     pinned_version_number=1,
                     pin_strategy="EXACT_VERSION",
-                    agent_locked_inputs={},
+                    agent_locked_inputs=locked_inputs,
                     require_hitl=(slug == "close_ticket"),
                     sla_seconds_override=1800 if slug == "close_ticket" else None,
                     is_enabled=True,

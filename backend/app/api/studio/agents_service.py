@@ -2160,6 +2160,16 @@ async def invoke_agent(
 
     session_id = payload.session_id or f"sess_{uuid.uuid4().hex[:12]}"
     merged_ctx = {**(payload.context or {}), **(payload.session_context or {})}
+    # Security invariant: server-verified identity ALWAYS overwrites caller-supplied context
+    # so `{{ session.tenant_id }}`, `{{ session.customer_id }}`, and `{{ session.user_id }}`
+    # cannot be spoofed via request JSON.
+    merged_ctx.update(
+        {
+            "tenant_id": cfg.customer_id,
+            "customer_id": cfg.customer_id,
+            "user_id": str(current_user.id),
+        }
+    )
     active_bindings = [b for b in cfg.tool_bindings if b.is_available]
     binding_by_slug = {b.target_slug: b for b in active_bindings}
     available_tool_slugs = [b.target_slug for b in active_bindings]
