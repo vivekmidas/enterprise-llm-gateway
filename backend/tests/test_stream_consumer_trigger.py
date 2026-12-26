@@ -190,3 +190,142 @@ async def test_kafka_allowlist_retry_explicit_commit_and_unavailable():
     assert down.status == "failure"
     assert down.error_code == 503
     assert _body(down)["error_code"] == "BROKER_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_stream_consumer_trigger_runs_inside_real_workflow_dag(tmp_path: Path):
+    """Verify `stream_consumer_trigger` executes end-to-end inside WorkflowExecutor DAG."""
+    import uuid
+    from app.nodes.base import BaseNode
+    from app.nodes.registry import NodesRegistry
+    from app.workflows.executor import WorkflowExecutor
+
+    captured: Dict[str, Any] = {}
+
+    class _CaptureNode(BaseNode):
+        name: str = "dag_capture_node_66"
+
+        async def init(self) -> None:
+            pass
+
+        async def validate_input(self, inp: NodeInput):
+            return None
+
+        async def execute(self, inp: NodeInput) -> NodeOutput:
+            tag = str((inp.config or {}).get("tag") or "default")
+            try:
+                parsed = json.loads(inp.data) if isinstance(inp.data, str) and inp.data.strip() else {}
+            except json.JSONDecodeError:
+                parsed = {"raw": inp.data}
+            captured[tag] = parsed
+            return NodeOutput(
+                trace_id=inp.trace_id,
+                data=json.dumps({"captured": tag, "event_count": parsed.get("event_count")}),
+                response={"captured": tag, "event_count": parsed.get("event_count")},
+                status="success",
+            )
+
+    trigger = StreamConsumerTrigger()
+    trigger.name = "stream_consumer_trigger"
+    capture = _CaptureNode()
+    await NodesRegistry.register(trigger)
+    await NodesRegistry.register(capture)
+
+    fixture = tmp_path / "dag_stream.jsonl"
+    fixture.write_text(
+        "\n".join([
+            json.dumps({"service": "checkout-api", "message": "db pool full"}),
+            "{malformed-line",
+            json.dumps({"service": "payment-service", "message": "timeout"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    workflow_config = {
+        "id": f"wf-stream-dag-{uuid.uuid4()}",
+        "nodes_structure": [
+            {
+                "id": "trigger-1",
+                "type": "custom",
+                "name": "stream_consumer_trigger",
+                "config": {
+                    "mode": "simulator",
+                    "topic": "ops.telemetry.events",
+                    "group_id": "dag-test",
+                    "simulator_file_path": str(fixture),
+                    "customer_id": "tenant-dag",
+                },
+            },
+            {
+                "id": "ok-branch",
+                "type": "custom",
+                "name": "dag_capture_node_66",
+                "config": {"tag": "ok"},
+            },
+            {
+                "id": "err-branch",
+                "type": "custom",
+                "name": "dag_capture_node_66",
+                "config": {"tag": "err"},
+            },
+        ],
+        "edges": [
+            {"source": "trigger-1", "target": "ok-branch", "condition": "success"},
+            {"source": "trigger-1", "target": "err-branch", "condition": "failure"},
+        ],
+    }
+
+    executor = WorkflowExecutor(workflow_config)
+    dag_context = {
+        "customer_id": "tenant-dag",
+        "user_data": {
+            "id": "user-dag-1",
+            "customer_id": "tenant-dag",
+            "status": True,
+            "role": "system_admin",
+        },
+    }
+    result = await executor.execute_async(
+        input_content=json.dumps({}),
+        trace_id=f"trace-dag-{uuid.uuid4()}",
+        context=dag_context,
+    )
+
+    executed_ids = [r["node_id"] for r in result.get("agents_executed", [])]
+    assert "trigger-1" in executed_ids
+    assert "ok-branch" in executed_ids
+    assert "err-branch" not in executed_ids
+    assert captured["ok"]["event_count"] == 2
+    assert captured["ok"]["dead_letter_count"] == 1
+    assert captured["ok"]["group_id"] == "tenant_tenant-dag_dag-test"
+    assert captured["ok"]["schema_version"] == "1.0"
+
+    # Negative path: disallowed Kafka topic routes to failure branch inside the DAG
+    captured.clear()
+    fail_wf = dict(workflow_config)
+    fail_wf["id"] = f"wf-stream-dag-fail-{uuid.uuid4()}"
+    fail_wf["nodes_structure"] = [
+        {
+            "id": "trigger-1",
+            "type": "custom",
+            "name": "stream_consumer_trigger",
+            "config": {
+                "mode": "kafka",
+                "topic": "forbidden.topic",
+                "allowed_topics": "tenant-dag.events",
+                "bootstrap_servers": "localhost:9092",
+                "customer_id": "tenant-dag",
+            },
+        },
+        *workflow_config["nodes_structure"][1:],
+    ]
+    fail_executor = WorkflowExecutor(fail_wf)
+    fail_result = await fail_executor.execute_async(
+        input_content=json.dumps({}),
+        trace_id=f"trace-dag-fail-{uuid.uuid4()}",
+        context=dag_context,
+    )
+    fail_ids = [r["node_id"] for r in fail_result.get("agents_executed", [])]
+    assert "trigger-1" in fail_ids
+    assert "err-branch" in fail_ids
+    assert "ok-branch" not in fail_ids
