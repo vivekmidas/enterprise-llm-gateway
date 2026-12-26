@@ -101,12 +101,14 @@ from app.api.knowledge.ekp_router import router as ekp_router
 
 from app.api.roles.router import router as roles_router
 from app.api.studio.router import public_mcp_oauth_router, router as studio_router, user_workspace_router
+from app.api.studio.customer_verification import router as customer_verification_router
 from app.api.mcp.router import router as mcp_router
 
 app.include_router(root_router)
 app.include_router(public_mcp_oauth_router)
 app.include_router(user_workspace_router)
 app.include_router(studio_router)
+app.include_router(customer_verification_router)
 # STORY-AGENT-002: Anthropic MCP JSON-RPC server for MCP-exposed Configured Tools
 app.include_router(mcp_router)
 app.include_router(agents_router)

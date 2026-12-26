@@ -2162,12 +2162,18 @@ async def invoke_agent(
     merged_ctx = {**(payload.context or {}), **(payload.session_context or {})}
     # Security invariant: server-verified identity ALWAYS overwrites caller-supplied context
     # so `{{ session.tenant_id }}`, `{{ session.customer_id }}`, and `{{ session.user_id }}`
-    # cannot be spoofed via request JSON.
+    # cannot be spoofed via request JSON. If an external end-user completed OTP verification
+    # for this `(tenant_id, session_id)`, use that opaque verified `end_user_id`.
+    from app.api.studio.customer_verification import get_verified_end_user
+
+    verified_end_user_id = await get_verified_end_user(cfg.customer_id, payload.session_id)
+    effective_user_id = verified_end_user_id or str(current_user.id)
     merged_ctx.update(
         {
             "tenant_id": cfg.customer_id,
             "customer_id": cfg.customer_id,
-            "user_id": str(current_user.id),
+            "user_id": effective_user_id,
+            "end_user_id": effective_user_id,
         }
     )
     active_bindings = [b for b in cfg.tool_bindings if b.is_available]
