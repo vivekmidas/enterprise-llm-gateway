@@ -33,7 +33,7 @@ Listen to high-velocity operational telemetry/log streams (Kafka or compatible r
 ### New Nodes / Connectors Needed
 | New Component | Type | Purpose & Contract |
 | :--- | :--- | :--- |
-| **`stream_consumer_trigger`** | `TRIGGER` | Consumes events from Apache Kafka (`bootstrap_servers`, `topic`, `group_id`, `max_batch_size`, `poll_window_ms`) **OR** `mode="simulator"` reading a local JSONL file/buffer for CI & demos without Kafka infrastructure. Emits `{ source, topic, partition, offset, events[], batch_id, received_at }`. |
+| **`kafka_stream_listener`** | `TRIGGER` | Consumes events from Apache Kafka (`bootstrap_servers`, `topic`, `group_id`, `max_batch_size`, `poll_window_ms`) **OR** `mode="simulator"` reading a local JSONL file/buffer for CI & demos without Kafka infrastructure. Emits `{ source, topic, partition, offset, events[], batch_id, received_at }`. |
 | **`stream_gate`** *(reusable across `#57`, `#59`, `#62`, `#64`)* | `NODE` (Deterministic) | Single reusable filter + sliding-window deduplicator + anomaly/spike gate. Replaces niche per-domain filter nodes. Supports: rule-based drop/keep filters (e.g., drop `level == "INFO"` or spam regex), group-by/hash dedup + cooldown TTL, and repeat-count / z-score spike gating. Outputs: `{ passed: bool, items[], suppressed_count, dedup_ratio, anomaly_score, spike_type, reason }`. |
 | **ITSM Ticket Connector *(Phase 2 / Optional MCP)*** | `MCP_TOOL` | Jira Service Management / ServiceNow / PagerDuty create/dedupe/update via `dedup_key` (tracked separately in `#58` / MCP Hub). Not required to complete `#57` dry-run showcase. |
 
@@ -41,7 +41,7 @@ Listen to high-velocity operational telemetry/log streams (Kafka or compatible r
 
 ### Node Contracts, Error Handling & Versioning (Round 1 Hardening)
 
-- **`stream_consumer_trigger` (`version: "1.0.0"`, `input_contract`/`output_contract` `version: "1.0"`):**
+- **`kafka_stream_listener` (`version: "1.0.0"`, `input_contract`/`output_contract` `version: "1.0"`):**
   - *Kafka mode (`mode="kafka"`):* Exponential backoff reconnect (`initial_delay=1s`, `max_delay=30s`, `max_retries=5`), per-message schema validation (invalid items routed to `dead_letter[]` with `{ raw_payload, error, offset, partition }`), **at-least-once offset commit** executed *only* after downstream `stream_gate` handoff succeeds or DLQ write completes. Lazy-imports Kafka client so simulator/CI works without optional packages.
   - *Simulator mode (`mode="simulator"`):* Reads local tenant-scoped JSONL fixture in configurable batch size (`max_batch_size`, default `50`) using stdlib only; emits identical output envelope as Kafka mode (`{ schema_version: "1.0", source, topic, partition, offset, batch_id, events[], dead_letter[], received_at }`).
   - *Failure contract:* Broker unavailable after retries emits structured `status="error"`, `error_code="BROKER_UNAVAILABLE"`, never silently drops batch state.
@@ -106,7 +106,7 @@ Directory (to be created during implementation): `backend/data/showcase/itsm/`
 
 ## 7. Testable Acceptance Criteria
 
-- [ ] `stream_consumer_trigger` loads cleanly without optional Kafka packages when `mode="simulator"`.
+- [ ] `kafka_stream_listener` loads cleanly without optional Kafka packages when `mode="simulator"`.
 - [ ] Malformed events route to `dead_letter[]` without crashing valid events in the batch.
 - [ ] 105 duplicate events collapse to 1 incident with accurate `suppressed_count` and `dedup_ratio`.
 - [ ] Transient single blip below `min_repeat_count` is suppressed (zero LLM calls).
@@ -115,7 +115,7 @@ Directory (to be created during implementation): `backend/data/showcase/itsm/`
 - [ ] High-severity / remediation path pauses at `approval_gate` and never auto-approves on expiry.
 - [ ] LLM failure/timeout still dispatches a fallback alert containing anomaly facts (fail-open alerting).
 - [ ] Dedup keys, Kafka consumer groups/topic allowlists, and runbook queries enforce strict tenant isolation (including automated cross-tenant leakage test: Tenant A cannot suppress or read Tenant B).
-- [ ] `stream_consumer_trigger` commits offsets only after gate/DLQ handoff and surfaces `BROKER_UNAVAILABLE` after bounded retries.
+- [ ] `kafka_stream_listener` commits offsets only after gate/DLQ handoff and surfaces `BROKER_UNAVAILABLE` after bounded retries.
 - [ ] `stream_gate` persists window state in Redis across restarts and degrades cleanly with `degraded_state=true` if Redis is unavailable.
 - [ ] Both new node manifests declare explicit semantic `version` and `input_contract`/`output_contract` `version: "1.0"` with additive-only evolution rules.
 - [ ] Full dry-run executes end-to-end with zero external network calls.
