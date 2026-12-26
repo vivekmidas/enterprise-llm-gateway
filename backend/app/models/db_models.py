@@ -326,6 +326,8 @@ class AgentToolBindingDB(Base):
     pin_strategy = Column(String(32), default="EXACT_VERSION", nullable=False)
     # Optional Designer-pinned inputs hidden from LLM (e.g. {"customer_id": "{{ session.customer_id }}"})
     agent_locked_inputs = Column(JSON, nullable=True, default=dict)
+    # Optional per-binding MCP output truncation override (NULL = inherit tenant/platform)
+    observation_max_chars = Column(Integer, nullable=True)
     # Designer HITL opt-in (effective HITL = tool.hitl_policy == 'ADMIN_REQUIRED' OR require_hitl)
     require_hitl = Column(Boolean, default=False, nullable=False)
     sla_seconds_override = Column(Integer, nullable=True)

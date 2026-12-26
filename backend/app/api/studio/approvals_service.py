@@ -720,6 +720,7 @@ async def decide_pending_action(
                     runtime_inputs=approved_inputs,
                     locked_inputs=locked_inputs,
                     origin="hitl_approved",
+                    observation_max_chars_override=snap.get("observation_max_chars"),
                 )
                 execution_result = {
                     "status": "completed" if exec_status == "COMPLETED" else "failed",
