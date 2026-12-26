@@ -1,0 +1,135 @@
+{
+    "name": "stream_consumer_trigger",
+    "label": "Stream Consumer Trigger",
+    "node_type": "TRIGGER",
+    "description": "Consumes batches of operational events from Apache Kafka (lazy import, backoff, DLQ) or a local JSONL simulator for demos and CI without Kafka infrastructure.",
+    "version": "1.0.0",
+    "category": "events",
+    "group": "Triggers",
+    "icon": "activity",
+    "color": "#0EA5E9",
+    "badge": "Trigger",
+    "sub_label": "Kafka / Simulator",
+    "file_name": "stream_consumer_trigger.py",
+    "class_name": "StreamConsumerTrigger",
+    "user_properties": [
+        {
+            "key": "mode",
+            "type": "choice",
+            "label": "Stream Source Mode",
+            "options": ["simulator", "kafka"],
+            "default": "simulator",
+            "required": true,
+            "description": "Use 'simulator' to read JSONL/inline mock events without Kafka, or 'kafka' for live broker consumption."
+        },
+        {
+            "key": "topic",
+            "type": "string",
+            "label": "Topic Name",
+            "default": "ops.telemetry.events",
+            "required": true,
+            "description": "Stream topic name (validated against allowed_topics in Kafka mode)."
+        },
+        {
+            "key": "group_id",
+            "type": "string",
+            "label": "Consumer Group ID",
+            "default": "itsm-triage",
+            "required": true,
+            "description": "Logical consumer group ID (automatically prefixed with tenant_<customer_id>_)."
+        },
+        {
+            "key": "simulator_file_path",
+            "type": "string",
+            "label": "Simulator JSONL Path",
+            "default": "",
+            "required": false,
+            "description": "Optional path to a local JSONL fixture when mode='simulator' and events are not passed inline."
+        },
+        {
+            "key": "max_batch_size",
+            "type": "number",
+            "label": "Max Batch Size",
+            "default": 200,
+            "required": false,
+            "description": "Maximum number of events emitted in a single batch."
+        },
+        {
+            "key": "required_fields",
+            "type": "string",
+            "label": "Required Event Fields (comma-separated)",
+            "default": "service,message",
+            "required": false,
+            "description": "Fields required on each event object; events missing them route to dead_letter[]."
+        },
+        {
+            "key": "poll_window_ms",
+            "type": "number",
+            "label": "Poll Window (ms)",
+            "default": 1000,
+            "required": false,
+            "description": "Kafka consumer poll timeout per batch in milliseconds."
+        }
+    ],
+    "system_properties": [
+        {
+            "key": "bootstrap_servers",
+            "type": "string",
+            "label": "Kafka Bootstrap Servers",
+            "default": "",
+            "description": "Comma-separated Kafka broker host:port list (required only for mode='kafka')."
+        },
+        {
+            "key": "allowed_topics",
+            "type": "string",
+            "label": "Allowed Topics (comma-separated)",
+            "default": "",
+            "description": "Tenant topic allowlist enforced in Kafka mode to prevent cross-tenant subscriptions."
+        },
+        {
+            "key": "max_retries",
+            "type": "number",
+            "label": "Kafka Connect Max Retries",
+            "default": 5,
+            "description": "Maximum exponential-backoff reconnect attempts before emitting BROKER_UNAVAILABLE."
+        },
+        {
+            "key": "initial_retry_delay_seconds",
+            "type": "number",
+            "label": "Initial Retry Delay (s)",
+            "default": 1.0,
+            "description": "Initial reconnect delay for Kafka backoff."
+        },
+        {
+            "key": "max_retry_delay_seconds",
+            "type": "number",
+            "label": "Max Retry Delay (s)",
+            "default": 30.0,
+            "description": "Upper cap for exponential backoff reconnect delay."
+        }
+    ],
+    "input_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "events", "field_type": "array", "required": false, "description": "Optional inline list of raw event objects or JSON strings (simulator mode)."},
+            {"field_name": "simulator_file_path", "field_type": "string", "required": false, "description": "Optional override path to a JSONL fixture file."}
+        ],
+        "additional_fields": true
+    },
+    "output_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "schema_version", "field_type": "string", "required": true},
+            {"field_name": "source", "field_type": "string", "required": true},
+            {"field_name": "topic", "field_type": "string", "required": true},
+            {"field_name": "group_id", "field_type": "string", "required": true},
+            {"field_name": "batch_id", "field_type": "string", "required": true},
+            {"field_name": "events", "field_type": "array", "required": true},
+            {"field_name": "dead_letter", "field_type": "array", "required": true},
+            {"field_name": "event_count", "field_type": "number", "required": true},
+            {"field_name": "dead_letter_count", "field_type": "number", "required": true},
+            {"field_name": "received_at", "field_type": "string", "required": true}
+        ],
+        "additional_fields": true
+    }
+}
