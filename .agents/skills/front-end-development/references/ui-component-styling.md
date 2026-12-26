@@ -10,7 +10,7 @@ All components must use semantic design tokens and shared component variants. Do
 
 Rounded corners are the default visual language for this skill. MD3 provides a shape system and component shape treatments; the exact pixel values below are our recommended product defaults, not a claim that MD3 mandates these exact values for every component. Read `references/design-tokens.md` for the canonical shape scale and aliases.
 
-- Buttons: use the shared `--radius-button` token. Default to a full/pill treatment for this skill; if the product already uses a moderately rounded enterprise button, map the alias to the shared `large` shape token and apply it consistently. Never mix square, pill and random-radius buttons on sibling pages.
+- Buttons: use the shared `--radius-button` token mapped to `medium` (`12px`) so actionable controls clearly separate from full-pill status badges. Never mix square, pill and random-radius buttons on sibling pages.
 - Icon buttons: use a circular shape for standard icon-only actions, or the shared rounded-square variant where the component pattern requires it.
 - Cards and panels: use `--radius-card` (recommended 16px).
 - Text fields and form controls: use `--radius-field` (recommended 12px).
@@ -51,6 +51,20 @@ Use these variants consistently:
 - Define shared sizes (for example `sm`, `md`, `lg`) centrally. Do not invent page-specific button heights or padding.
 - Include default, hover, focus-visible, pressed, disabled, and loading states. Prevent layout shifts when loading labels or indicators appear.
 
+### Spatial zoning: status vs CTAs (LTR)
+
+Keep non-actionable identity/status metadata visually and spatially separated from actionable controls:
+
+| Surface | Left (`start`) | Right (`end`) |
+|---|---|---|
+| **Page / panel header** | Title, subtitle, status/version `Badge`s | Secondary/outline actions, then 1 primary `Button` far-right |
+| **Card header** | Card title + status `Badge` | Compact action/overflow `IconButton` |
+| **Card / dialog / form footer** | Meta info (e.g., last saved) or low-emphasis destructive link | Cancel/Back (`ghost`/`outline`), then primary commit `Button` far-right |
+| **Table rows** | Name + status/metadata `Badge` in own columns | Dedicated right-aligned `Actions` column (`IconButton`s or row menu) |
+| **Filter / toolbar** | Search + filter chips | View toggles / `Export` / `Create` CTA |
+
+On narrow viewports (`< 640px`), allow the right action group to wrap below the title/status row while keeping primary commit order consistent.
+
 ## 4. Cards, panels and containers
 
 - Use semantic surface roles (`surface`, `surface-container-low`, `surface-container`, `surface-container-high`, etc.) rather than arbitrary fills.
@@ -80,6 +94,7 @@ Use these variants consistently:
 ## 7. Chips, badges and status indicators
 
 - Use chips for selectable/filterable/compact categorical interaction; use badges for short status or count metadata. Do not interchange them without a reason.
+- Keep filled tonal `Badge` variants flat (no border, `cursor-default`) and pill-shaped (`--radius-chip` / `full`) so they never visually compete with rounded-rectangle (`--radius-button` / `12px`) elevated (`shadow-xs`) buttons. Reserve `border` on badges for the `outline` variant only.
 - Define semantic status variants centrally: `success`, `warning`, `error`, `info`, and `neutral`.
 - Status colors must map to semantic tokens and maintain text/background contrast. Do not invent a new color for each status label.
 - Never communicate status through color alone. Pair color with readable text and, where useful, a consistent icon.
