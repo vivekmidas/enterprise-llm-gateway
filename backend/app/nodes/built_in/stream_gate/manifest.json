@@ -1,0 +1,106 @@
+{
+    "name": "stream_gate",
+    "label": "Stream Filter & Dedup Gate",
+    "node_type": "NODE",
+    "description": "Reusable deterministic rule-filter, sliding-window deduplicator, and anomaly/threshold gate. Suppresses noise and collapses alert storms before invoking an LLM Agent.",
+    "version": "1.0.0",
+    "category": "events",
+    "group": "Flow Control",
+    "icon": "filter",
+    "color": "#F59E0B",
+    "badge": "Gate",
+    "sub_label": "Filter & Dedup",
+    "file_name": "stream_gate_node.py",
+    "class_name": "StreamGateNode",
+    "user_properties": [
+        {
+            "key": "group_by_fields",
+            "type": "string",
+            "label": "Dedup Group-By Fields (comma-separated)",
+            "default": "service,error_code",
+            "required": true,
+            "description": "Fields used to compute the incident deduplication fingerprint."
+        },
+        {
+            "key": "drop_rules_json",
+            "type": "textarea",
+            "label": "Drop Rules (JSON list)",
+            "default": "[{\"field\": \"level\", \"op\": \"in\", \"value\": [\"DEBUG\", \"INFO\"]}]",
+            "required": false,
+            "description": "Deterministic rules dropping noise before grouping. Supported ops: eq, neq, in, not_in, contains, regex, gte, lte."
+        },
+        {
+            "key": "keep_rules_json",
+            "type": "textarea",
+            "label": "Keep Rules (JSON list, optional)",
+            "default": "[]",
+            "required": false,
+            "description": "If non-empty, only events matching at least one rule are kept."
+        },
+        {
+            "key": "min_repeat_count",
+            "type": "number",
+            "label": "Min Repeat Count to Trigger",
+            "default": 3,
+            "required": false,
+            "description": "Minimum occurrences inside the batch/window required to pass the gate (unless severity bypass matches)."
+        },
+        {
+            "key": "severity_bypass_values",
+            "type": "string",
+            "label": "Severity Bypass Values (comma-separated)",
+            "default": "critical,sev1,fatal",
+            "required": false,
+            "description": "Events matching any of these severity/level values bypass min_repeat_count immediately."
+        },
+        {
+            "key": "cooldown_ttl_seconds",
+            "type": "number",
+            "label": "Cooldown Suppression TTL (s)",
+            "default": 300,
+            "required": false,
+            "description": "Suppresses duplicate incidents with the same tenant-scoped fingerprint inside this window."
+        },
+        {
+            "key": "max_incidents_per_batch",
+            "type": "number",
+            "label": "Max Incidents Per Batch (LLM Cap)",
+            "default": 10,
+            "required": false,
+            "description": "Hard cap on incidents emitted downstream to protect LLM token budgets."
+        },
+        {
+            "key": "max_samples_per_incident",
+            "type": "number",
+            "label": "Sample Events Kept Per Incident",
+            "default": 3,
+            "required": false,
+            "description": "Maximum representative events attached to each collapsed incident."
+        }
+    ],
+    "system_properties": [],
+    "input_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "events", "field_type": "array", "required": true, "description": "Incoming batch of event objects from stream_consumer_trigger or upstream node."}
+        ],
+        "additional_fields": true
+    },
+    "output_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "schema_version", "field_type": "string", "required": true},
+            {"field_name": "passed", "field_type": "boolean", "required": true},
+            {"field_name": "incidents", "field_type": "array", "required": true},
+            {"field_name": "incident_count", "field_type": "number", "required": true},
+            {"field_name": "input_event_count", "field_type": "number", "required": true},
+            {"field_name": "filtered_noise_count", "field_type": "number", "required": true},
+            {"field_name": "cooldown_suppressed_count", "field_type": "number", "required": true},
+            {"field_name": "suppressed_count", "field_type": "number", "required": true},
+            {"field_name": "dedup_ratio", "field_type": "number", "required": true},
+            {"field_name": "degraded_state", "field_type": "boolean", "required": true},
+            {"field_name": "reason", "field_type": "string", "required": true}
+        ],
+        "additional_fields": true
+    }
+}
