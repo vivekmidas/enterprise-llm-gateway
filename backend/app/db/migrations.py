@@ -1345,6 +1345,10 @@ def _refresh_mcp_tables(sync_conn):
         tool_cols = {c["name"] for c in inspector.get_columns("mcp_server_tools")}
         if "category" not in tool_cols:
             sync_conn.exec_driver_sql("ALTER TABLE mcp_server_tools ADD COLUMN category VARCHAR(128)")
+    if inspector.has_table("agent_tool_bindings"):
+        binding_cols = {c["name"] for c in inspector.get_columns("agent_tool_bindings")}
+        if "observation_max_chars" not in binding_cols:
+            sync_conn.exec_driver_sql("ALTER TABLE agent_tool_bindings ADD COLUMN observation_max_chars INTEGER")
 
 
 def _refresh_knowledge_documents_table(sync_conn):

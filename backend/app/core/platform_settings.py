@@ -24,15 +24,25 @@ logger = logging.getLogger(__name__)
 
 # Keys & bounds
 KEY_MCP_OBSERVATION_MAX_CHARS = "mcp.observation_max_chars"
+KEY_MCP_OBSERVATION_CEILING_CHARS = "mcp.observation_ceiling_chars"
 KEY_MCP_DESCRIPTION_MAX_CHARS = "mcp.description_max_chars"
 
 DEFAULT_MCP_OBSERVATION_MAX_CHARS = 2000
+DEFAULT_MCP_OBSERVATION_CEILING_CHARS = 100_000
 MIN_MCP_OBSERVATION_MAX_CHARS = 500
 MAX_MCP_OBSERVATION_MAX_CHARS = 100_000
 
 DEFAULT_MCP_DESCRIPTION_MAX_CHARS = 1000
 MIN_MCP_DESCRIPTION_MAX_CHARS = 200
 MAX_MCP_DESCRIPTION_MAX_CHARS = 10_000
+
+
+def tenant_mcp_observation_key(tenant_id: str) -> str:
+    return f"mcp.tenant.{str(tenant_id).strip()}.observation_max_chars"
+
+
+def tenant_mcp_description_key(tenant_id: str) -> str:
+    return f"mcp.tenant.{str(tenant_id).strip()}.description_max_chars"
 
 _REDIS_PREFIX = "platform_settings:"
 _REDIS_TTL_SECONDS = 3600
@@ -148,25 +158,164 @@ async def set_platform_setting(
     return value
 
 
-async def get_mcp_observation_max_chars(db: Optional[AsyncSession] = None) -> int:
+async def delete_platform_setting(
+    db: AsyncSession,
+    key: str,
+) -> None:
+    """Remove an override row from DB and clear it from Redis + local L1 cache."""
+    rec = (
+        await db.execute(select(PlatformSettingDB).where(PlatformSettingDB.key == key))
+    ).scalar_one_or_none()
+    if rec is not None:
+        await db.delete(rec)
+        await db.commit()
+
+    try:
+        r = get_redis_client()
+        await r.delete(_redis_key(key))
+    except Exception as exc:
+        logger.debug("platform_settings Redis delete failed for %s: %s", key, exc)
+
+    _local_cache.pop(key, None)
+
+
+def _optional_clamped_int(val: Any, min_val: int, max_val: int) -> Optional[int]:
+    if val is None:
+        return None
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return None
+    return max(min_val, min(max_val, n))
+
+
+async def get_mcp_observation_ceiling_chars(db: Optional[AsyncSession] = None) -> int:
     raw = await get_platform_setting(
-        db, KEY_MCP_OBSERVATION_MAX_CHARS, DEFAULT_MCP_OBSERVATION_MAX_CHARS
+        db, KEY_MCP_OBSERVATION_CEILING_CHARS, DEFAULT_MCP_OBSERVATION_CEILING_CHARS
     )
     return _clamp_int(
         raw,
-        DEFAULT_MCP_OBSERVATION_MAX_CHARS,
+        DEFAULT_MCP_OBSERVATION_CEILING_CHARS,
         MIN_MCP_OBSERVATION_MAX_CHARS,
         MAX_MCP_OBSERVATION_MAX_CHARS,
     )
 
 
-async def get_mcp_description_max_chars(db: Optional[AsyncSession] = None) -> int:
-    raw = await get_platform_setting(
-        db, KEY_MCP_DESCRIPTION_MAX_CHARS, DEFAULT_MCP_DESCRIPTION_MAX_CHARS
+async def resolve_mcp_observation_limits(
+    db: Optional[AsyncSession] = None,
+    *,
+    tenant_id: Optional[str] = None,
+    agent_override: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Resolve effective MCP observation char cap with precedence:
+        effective = min(agent_override ?? tenant_override ?? platform_default, platform_ceiling)
+    """
+    platform_default = _clamp_int(
+        await get_platform_setting(
+            db, KEY_MCP_OBSERVATION_MAX_CHARS, DEFAULT_MCP_OBSERVATION_MAX_CHARS
+        ),
+        DEFAULT_MCP_OBSERVATION_MAX_CHARS,
+        MIN_MCP_OBSERVATION_MAX_CHARS,
+        MAX_MCP_OBSERVATION_MAX_CHARS,
     )
-    return _clamp_int(
-        raw,
+    platform_ceiling = await get_mcp_observation_ceiling_chars(db)
+
+    tenant_override: Optional[int] = None
+    if tenant_id and str(tenant_id).strip() and str(tenant_id).strip() != "all":
+        raw_tenant = await get_platform_setting(
+            db, tenant_mcp_observation_key(tenant_id), None
+        )
+        tenant_override = _optional_clamped_int(
+            raw_tenant, MIN_MCP_OBSERVATION_MAX_CHARS, MAX_MCP_OBSERVATION_MAX_CHARS
+        )
+
+    clean_agent = _optional_clamped_int(
+        agent_override, MIN_MCP_OBSERVATION_MAX_CHARS, MAX_MCP_OBSERVATION_MAX_CHARS
+    )
+
+    if clean_agent is not None:
+        raw_effective = clean_agent
+        source = "agent"
+    elif tenant_override is not None:
+        raw_effective = tenant_override
+        source = "tenant"
+    else:
+        raw_effective = platform_default
+        source = "platform"
+
+    capped = raw_effective > platform_ceiling
+    effective = min(raw_effective, platform_ceiling)
+    return {
+        "platform_default": platform_default,
+        "platform_ceiling": platform_ceiling,
+        "tenant_override": tenant_override,
+        "agent_override": clean_agent,
+        "effective": effective,
+        "source": source,
+        "capped_by_ceiling": capped,
+    }
+
+
+async def resolve_mcp_description_limits(
+    db: Optional[AsyncSession] = None,
+    *,
+    tenant_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Resolve effective MCP tool description char cap with precedence:
+        tenant_override ?? platform_default
+    (No agent level: descriptions are truncated at sync/catalog time.)
+    """
+    platform_default = _clamp_int(
+        await get_platform_setting(
+            db, KEY_MCP_DESCRIPTION_MAX_CHARS, DEFAULT_MCP_DESCRIPTION_MAX_CHARS
+        ),
         DEFAULT_MCP_DESCRIPTION_MAX_CHARS,
         MIN_MCP_DESCRIPTION_MAX_CHARS,
         MAX_MCP_DESCRIPTION_MAX_CHARS,
     )
+
+    tenant_override: Optional[int] = None
+    if tenant_id and str(tenant_id).strip() and str(tenant_id).strip() != "all":
+        raw_tenant = await get_platform_setting(
+            db, tenant_mcp_description_key(tenant_id), None
+        )
+        tenant_override = _optional_clamped_int(
+            raw_tenant, MIN_MCP_DESCRIPTION_MAX_CHARS, MAX_MCP_DESCRIPTION_MAX_CHARS
+        )
+
+    if tenant_override is not None:
+        return {
+            "platform_default": platform_default,
+            "tenant_override": tenant_override,
+            "effective": tenant_override,
+            "source": "tenant",
+        }
+    return {
+        "platform_default": platform_default,
+        "tenant_override": None,
+        "effective": platform_default,
+        "source": "platform",
+    }
+
+
+async def get_mcp_observation_max_chars(
+    db: Optional[AsyncSession] = None,
+    *,
+    tenant_id: Optional[str] = None,
+    agent_override: Optional[int] = None,
+) -> int:
+    resolved = await resolve_mcp_observation_limits(
+        db, tenant_id=tenant_id, agent_override=agent_override
+    )
+    return int(resolved["effective"])
+
+
+async def get_mcp_description_max_chars(
+    db: Optional[AsyncSession] = None,
+    *,
+    tenant_id: Optional[str] = None,
+) -> int:
+    resolved = await resolve_mcp_description_limits(db, tenant_id=tenant_id)
+    return int(resolved["effective"])

@@ -210,6 +210,7 @@ async def _validate_and_prepare_bindings(
                             require_hitl=bool(b.require_hitl),
                             sla_seconds_override=b.sla_seconds_override,
                             usage_instructions_override=b.usage_instructions_override,
+                            observation_max_chars=b.observation_max_chars,
                             is_enabled=bool(b.is_enabled),
                             created_at=now,
                             updated_at=now,
@@ -284,6 +285,7 @@ async def _validate_and_prepare_bindings(
                 require_hitl=bool(b.require_hitl),
                 sla_seconds_override=b.sla_seconds_override,
                 usage_instructions_override=b.usage_instructions_override,
+                observation_max_chars=b.observation_max_chars,
                 is_enabled=bool(b.is_enabled),
                 created_at=now,
                 updated_at=now,
@@ -310,6 +312,7 @@ async def _hydrate_bindings_and_specs(
                 AgentToolBindingDB.require_hitl,
                 AgentToolBindingDB.sla_seconds_override,
                 AgentToolBindingDB.usage_instructions_override,
+                AgentToolBindingDB.observation_max_chars,
                 AgentToolBindingDB.is_enabled,
             ).where(
                 AgentToolBindingDB.workflow_id == workflow_id,
@@ -747,7 +750,17 @@ async def _hydrate_bindings_and_specs(
             effective_sla = b["sla_seconds_override"] or (
                 DEFAULT_TENANT_SLA_SECONDS if effective_hitl else None
             )
-            clean_desc = sanitize_mcp_text(t["description"], max_len=MCP_DESCRIPTION_MAX_CHARS) or None
+            from app.core.platform_settings import (
+                get_mcp_description_max_chars,
+                resolve_mcp_observation_limits,
+            )
+            desc_max_chars = await get_mcp_description_max_chars(db, tenant_id=tenant_id)
+            obs_limits = await resolve_mcp_observation_limits(
+                db,
+                tenant_id=tenant_id,
+                agent_override=b.get("observation_max_chars"),
+            )
+            clean_desc = sanitize_mcp_text(t["description"], max_len=desc_max_chars) or None
 
             details.append(
                 AgentToolBindingDetail(
@@ -773,6 +786,13 @@ async def _hydrate_bindings_and_specs(
                     exposed_param_names=list(raw_props.keys()),
                     llm_visible_param_names=list(llm_props.keys()),
                     usage_instructions_override=b["usage_instructions_override"],
+                    observation_max_chars=b.get("observation_max_chars"),
+                    effective_observation_max_chars=obs_limits["effective"],
+                    observation_limit_source=obs_limits["source"],
+                    platform_observation_default=obs_limits["platform_default"],
+                    platform_observation_ceiling=obs_limits["platform_ceiling"],
+                    tenant_observation_override=obs_limits["tenant_override"],
+                    observation_capped_by_ceiling=obs_limits["capped_by_ceiling"],
                     is_enabled=bool(b["is_enabled"]),
                     is_available=is_avail,
                     unavailable_reason=unavailable_reason,
@@ -781,7 +801,7 @@ async def _hydrate_bindings_and_specs(
             if is_avail:
                 desc = sanitize_mcp_text(
                     b["usage_instructions_override"] or t["description"] or f"Execute {t['name']}",
-                    max_len=MCP_DESCRIPTION_MAX_CHARS,
+                    max_len=desc_max_chars,
                 )
                 llm_specs.append(
                     {
@@ -1417,6 +1437,7 @@ async def _execute_bound_tool(
                 runtime_inputs=proposed_inputs,
                 locked_inputs=locked_inputs,
                 origin="agent",
+                observation_max_chars_override=binding.observation_max_chars,
             )
         except HTTPException as he:
             return "ERROR", {"error": str(he.detail)}, f"MCP tool rejected ({he.status_code}): {he.detail}"
@@ -1707,6 +1728,8 @@ async def _pause_for_hitl(
     }
     if binding.target_type == "MCP_TOOL":
         pause_context_snapshot["mcp_tool_id"] = binding.target_id
+        if binding.observation_max_chars is not None:
+            pause_context_snapshot["observation_max_chars"] = binding.observation_max_chars
 
     created_pa = await create_pending_action(
         db,

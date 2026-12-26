@@ -1538,6 +1538,9 @@ async def list_available_mcp_tools(
         ).mappings().all()
         tool_ovs = {str(o["tool_id"]): dict(o) for o in t_ov_rows}
 
+    from app.core.platform_settings import get_mcp_description_max_chars
+    desc_max_chars = await get_mcp_description_max_chars(db, tenant_id=tenant_id)
+
     items: List[AvailableMcpToolSummary] = []
     for t in tool_rows:
         srv = candidate_servers[str(t["server_id"])]
@@ -1550,7 +1553,7 @@ async def list_available_mcp_tools(
             continue
         clean_schema = sanitize_mcp_input_schema(t["input_schema"] if isinstance(t["input_schema"], dict) else {})
         props = clean_schema.get("properties") if isinstance(clean_schema.get("properties"), dict) else {}
-        clean_desc = sanitize_mcp_text(t["description"], max_len=MCP_DESCRIPTION_MAX_CHARS) or None
+        clean_desc = sanitize_mcp_text(t["description"], max_len=desc_max_chars) or None
         items.append(
             AvailableMcpToolSummary(
                 id=str(t["id"]),
@@ -1595,6 +1598,7 @@ async def execute_bound_mcp_tool(
     *,
     locked_inputs: Optional[Dict[str, Any]] = None,
     origin: str = "agent",
+    observation_max_chars_override: Optional[int] = None,
 ) -> Tuple[str, Any, str]:
     """
     Fail-closed execution of an Agent-bound external MCP tool.
@@ -1671,7 +1675,9 @@ async def execute_bound_mcp_tool(
     )
 
     from app.core.platform_settings import get_mcp_observation_max_chars
-    obs_max_chars = await get_mcp_observation_max_chars(db)
+    obs_max_chars = await get_mcp_observation_max_chars(
+        db, tenant_id=tenant_id, agent_override=observation_max_chars_override
+    )
 
     try:
         res = await client.call_tool(tool.name, final_inputs)

@@ -35,6 +35,7 @@ class AgentToolBindingInput(BaseModel):
     require_hitl: bool = False
     sla_seconds_override: Optional[int] = Field(default=None, ge=1, le=604800)
     usage_instructions_override: Optional[str] = Field(default=None, max_length=1000)
+    observation_max_chars: Optional[int] = Field(default=None, ge=500, le=100_000)
     is_enabled: bool = True
 
 
@@ -97,6 +98,13 @@ class AgentToolBindingDetail(BaseModel):
     exposed_param_names: List[str] = Field(default_factory=list)
     llm_visible_param_names: List[str] = Field(default_factory=list)
     usage_instructions_override: Optional[str] = None
+    observation_max_chars: Optional[int] = None
+    effective_observation_max_chars: Optional[int] = None
+    observation_limit_source: Optional[Literal["agent", "tenant", "platform"]] = None
+    platform_observation_default: Optional[int] = None
+    platform_observation_ceiling: Optional[int] = None
+    tenant_observation_override: Optional[int] = None
+    observation_capped_by_ceiling: bool = False
     is_enabled: bool = True
     is_available: bool = True
     # P1-14: Non-sensitive reason why a bound MCP tool is unavailable (no URLs/secrets)

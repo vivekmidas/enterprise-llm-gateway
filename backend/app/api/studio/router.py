@@ -672,6 +672,243 @@ async def list_studio_mcp_audit_logs(
     )
 
 
+@router.get("/mcp-servers/runtime-limits")
+async def get_mcp_runtime_limits(
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return resolved Platform + optional Tenant MCP runtime limits."""
+    from app.core.platform_settings import (
+        DEFAULT_MCP_DESCRIPTION_MAX_CHARS,
+        DEFAULT_MCP_OBSERVATION_CEILING_CHARS,
+        DEFAULT_MCP_OBSERVATION_MAX_CHARS,
+        MAX_MCP_DESCRIPTION_MAX_CHARS,
+        MAX_MCP_OBSERVATION_MAX_CHARS,
+        MIN_MCP_DESCRIPTION_MAX_CHARS,
+        MIN_MCP_OBSERVATION_MAX_CHARS,
+        resolve_mcp_description_limits,
+        resolve_mcp_observation_limits,
+    )
+
+    is_sys = service.is_system_admin(current_user)
+    if is_sys:
+        eff_tenant = (
+            str(customer_id).strip()
+            if customer_id and str(customer_id).strip() and str(customer_id).strip() != "all"
+            else None
+        )
+    else:
+        user_tenant = str(current_user.customer_id or "").strip()
+        if customer_id and str(customer_id).strip() not in ("", "all", user_tenant):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cross-tenant access denied",
+            )
+        eff_tenant = user_tenant or None
+
+    obs = await resolve_mcp_observation_limits(db, tenant_id=eff_tenant)
+    desc = await resolve_mcp_description_limits(db, tenant_id=eff_tenant)
+    return {
+        "customer_id": eff_tenant,
+        "can_edit_platform": is_sys,
+        "can_edit_tenant": bool(eff_tenant),
+        "observation": obs,
+        "description": desc,
+        "defaults": {
+            "observation_max_chars": DEFAULT_MCP_OBSERVATION_MAX_CHARS,
+            "observation_ceiling_chars": DEFAULT_MCP_OBSERVATION_CEILING_CHARS,
+            "description_max_chars": DEFAULT_MCP_DESCRIPTION_MAX_CHARS,
+        },
+        "bounds": {
+            "observation_max_chars": {
+                "min": MIN_MCP_OBSERVATION_MAX_CHARS,
+                "max": MAX_MCP_OBSERVATION_MAX_CHARS,
+            },
+            "description_max_chars": {
+                "min": MIN_MCP_DESCRIPTION_MAX_CHARS,
+                "max": MAX_MCP_DESCRIPTION_MAX_CHARS,
+            },
+        },
+    }
+
+
+@router.put("/mcp-servers/runtime-limits")
+async def update_mcp_runtime_limits(
+    body: dict,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Update Platform defaults/ceiling (System Admin) or Tenant overrides (Tenant/System Admin)."""
+    from app.core.platform_settings import (
+        KEY_MCP_DESCRIPTION_MAX_CHARS,
+        KEY_MCP_OBSERVATION_CEILING_CHARS,
+        KEY_MCP_OBSERVATION_MAX_CHARS,
+        MAX_MCP_DESCRIPTION_MAX_CHARS,
+        MAX_MCP_OBSERVATION_MAX_CHARS,
+        MIN_MCP_DESCRIPTION_MAX_CHARS,
+        MIN_MCP_OBSERVATION_MAX_CHARS,
+        delete_platform_setting,
+        resolve_mcp_description_limits,
+        resolve_mcp_observation_limits,
+        set_platform_setting,
+        tenant_mcp_description_key,
+        tenant_mcp_observation_key,
+    )
+
+    scope = str(body.get("scope") or "tenant").strip().lower()
+    if scope not in ("platform", "tenant"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="scope must be 'platform' or 'tenant'",
+        )
+
+    is_sys = service.is_system_admin(current_user)
+    actor_id = str(current_user.id) if getattr(current_user, "id", None) is not None else None
+
+    def _validate_int(val, name: str, lo: int, hi: int, *, allow_none: bool = False) -> Optional[int]:
+        if val is None or val == "":
+            if allow_none:
+                return None
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{name} is required",
+            )
+        try:
+            n = int(val)
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{name} must be an integer",
+            )
+        if n < lo or n > hi:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{name} must be between {lo} and {hi}",
+            )
+        return n
+
+    if scope == "platform":
+        if not is_sys:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only System Admins can update platform-wide MCP runtime limits",
+            )
+        if "observation_max_chars" in body:
+            val = _validate_int(
+                body.get("observation_max_chars"),
+                "observation_max_chars",
+                MIN_MCP_OBSERVATION_MAX_CHARS,
+                MAX_MCP_OBSERVATION_MAX_CHARS,
+            )
+            await set_platform_setting(
+                db,
+                KEY_MCP_OBSERVATION_MAX_CHARS,
+                val,
+                description="Platform default max characters kept from an external MCP tool response.",
+                updated_by=actor_id,
+            )
+        if "observation_ceiling_chars" in body:
+            val = _validate_int(
+                body.get("observation_ceiling_chars"),
+                "observation_ceiling_chars",
+                MIN_MCP_OBSERVATION_MAX_CHARS,
+                MAX_MCP_OBSERVATION_MAX_CHARS,
+            )
+            await set_platform_setting(
+                db,
+                KEY_MCP_OBSERVATION_CEILING_CHARS,
+                val,
+                description="Hard upper ceiling for tenant and agent MCP observation char overrides.",
+                updated_by=actor_id,
+            )
+        if "description_max_chars" in body:
+            val = _validate_int(
+                body.get("description_max_chars"),
+                "description_max_chars",
+                MIN_MCP_DESCRIPTION_MAX_CHARS,
+                MAX_MCP_DESCRIPTION_MAX_CHARS,
+            )
+            await set_platform_setting(
+                db,
+                KEY_MCP_DESCRIPTION_MAX_CHARS,
+                val,
+                description="Platform default max characters kept from an external MCP tool description.",
+                updated_by=actor_id,
+            )
+        eff_tenant = body.get("customer_id")
+        eff_tenant = str(eff_tenant).strip() if eff_tenant and str(eff_tenant).strip() != "all" else None
+    else:
+        raw_cid = body.get("customer_id")
+        if is_sys:
+            eff_tenant = str(raw_cid).strip() if raw_cid and str(raw_cid).strip() != "all" else None
+            if not eff_tenant:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="customer_id is required for tenant scope",
+                )
+        else:
+            user_tenant = str(current_user.customer_id or "").strip()
+            if raw_cid and str(raw_cid).strip() not in ("", "all", user_tenant):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Cross-tenant access denied",
+                )
+            eff_tenant = user_tenant
+            if not eff_tenant:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="No tenant associated with user",
+                )
+
+        if "observation_max_chars" in body:
+            val = _validate_int(
+                body.get("observation_max_chars"),
+                "observation_max_chars",
+                MIN_MCP_OBSERVATION_MAX_CHARS,
+                MAX_MCP_OBSERVATION_MAX_CHARS,
+                allow_none=True,
+            )
+            key = tenant_mcp_observation_key(eff_tenant)
+            if val is None:
+                await delete_platform_setting(db, key)
+            else:
+                await set_platform_setting(
+                    db,
+                    key,
+                    val,
+                    description=f"Tenant {eff_tenant} MCP observation max chars override.",
+                    updated_by=actor_id,
+                )
+
+        if "description_max_chars" in body:
+            val = _validate_int(
+                body.get("description_max_chars"),
+                "description_max_chars",
+                MIN_MCP_DESCRIPTION_MAX_CHARS,
+                MAX_MCP_DESCRIPTION_MAX_CHARS,
+                allow_none=True,
+            )
+            key = tenant_mcp_description_key(eff_tenant)
+            if val is None:
+                await delete_platform_setting(db, key)
+            else:
+                await set_platform_setting(
+                    db,
+                    key,
+                    val,
+                    description=f"Tenant {eff_tenant} MCP description max chars override.",
+                    updated_by=actor_id,
+                )
+
+    return {
+        "status": "updated",
+        "customer_id": eff_tenant,
+        "observation": await resolve_mcp_observation_limits(db, tenant_id=eff_tenant),
+        "description": await resolve_mcp_description_limits(db, tenant_id=eff_tenant),
+    }
+
+
 @router.post("/mcp-servers", response_model=McpServerSummary, status_code=status.HTTP_201_CREATED)
 async def create_studio_mcp_server(
     body: CreateMcpServerRequest,
