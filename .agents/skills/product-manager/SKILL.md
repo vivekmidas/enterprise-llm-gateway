@@ -18,7 +18,16 @@ description: >-
 8. **Persona, Testable Criteria & Gateway Impact**: Cover all impacted personas (`system_admin`, `tenant_admin`, `workflow_designer`, `tenant_user`), user journeys, and error/empty states. Every spec must include:
    - **Atomic, testable acceptance criteria** mapped to [qa/coverage-matrix.yaml](../../../qa/coverage-matrix.yaml) (`critical` / `important`, persona, positive/negative polarity).
    - **Enterprise gateway impact check:** AuthZ/RBAC change, tenant isolation (SQL + Qdrant), audit logging, rate/cost quota impact, and expected failure modes (timeouts, provider `429`/`500`, Redis outage).
-9. **Approval & Handoff**: Once the GitHub Issue exists, `epic/` is updated, and user approves scope, switch to the feature branch, implement following root `AGENTS.md` + scoped directory rules (`backend/AGENTS.md`, `frontend/AGENTS.md`, `e2e/AGENTS.md`), and verify via the matching Tiered Verification level.
+9. **Competitor Benchmark & Modular Design Check (Every Requirement)**: Before finalizing any new feature, node, connector, or behavior change:
+   - Benchmark how leading tools (**n8n**, **Zapier**, **Dify**, **Langflow**, and domain leaders like **ServiceNow/PagerDuty** where relevant) solve the exact problem.
+   - Aim to **match or beat** their functionality — call out where our governed multi-tenant strengths (RBAC, HITL, cited RAG, MCP Hub, deterministic gates, tracing) elevate the UX.
+   - **Design modular, extensible code:** Prefer clean base classes / shared primitives (e.g., `BaseStreamListenerNode`, reusable `stream_gate`, `agent_invoke_node`) over niche single-use nodes so new brokers, providers, or domains plug in later without duplicating logic.
+10. **External Spec Review Loop (High-Risk / Multi-Node Epics)**: Before implementing complex specs (new triggers, multi-tenant state, security/HITL flows, or cross-domain connectors), run an iterative external LLM review loop (e.g., OpenAI via `OPENAI_API_KEY` read in-memory from `backend/.env` — **never** print or commit the key):
+    - Request strict JSON: `{ verdict: "CONVERGED" | "REVISE", critical_blockers[], concrete_suggestions[], node_reusability_check, summary }`.
+    - Audit existing-node reuse, DAG vs. Agent vs. Hybrid fit, contract/versioning, code-level tenant isolation, failure modes, and testability.
+    - Resolve every blocker, re-submit with prior blockers listed, and loop up to **max 3 rounds** until `CONVERGED` (0 blockers). Escalate to the user if still `REVISE` after 3 rounds.
+    - Append a concise **External Review Log** to the spec doc before handing off to build.
+11. **Approval & Handoff**: Once the GitHub Issue exists, `epic/` is updated, competitor/modularity check and external review (if required) are complete, and user approves scope, switch to the feature branch, implement following root `AGENTS.md` + scoped directory rules (`backend/AGENTS.md`, `frontend/AGENTS.md`, `e2e/AGENTS.md`), and verify via the matching Tiered Verification level.
 
 ## Testing Acceptance Criteria (Mandatory)
 
