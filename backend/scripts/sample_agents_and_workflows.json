@@ -1,0 +1,203 @@
+{
+  "schema_version": "1.0",
+  "node_configs": [
+    {
+      "slug": "gmail_smtp",
+      "name": "Gmail Smtp",
+      "base_node_name": "email_notification",
+      "category_id": "approvals",
+      "resource_mode": "BASE_ONLY",
+      "description": "Reusable Gmail SMTP configuration (set SMTP_GMAIL_USERNAME and SMTP_GMAIL_PASSWORD in env before live sending).",
+      "system_properties": {
+        "from_name": "",
+        "smtp_host": "smtp.gmail.com",
+        "smtp_port": "587",
+        "from_address": "",
+        "smtp_use_tls": "true",
+        "smtp_tls_mode": "starttls",
+        "smtp_username": "${SMTP_GMAIL_USERNAME}",
+        "smtp_password": "${SMTP_GMAIL_PASSWORD}",
+        "smtp_timeout_seconds": "10",
+        "allowed_recipient_domains": ""
+      },
+      "default_properties": {}
+    }
+  ],
+  "tools": [],
+  "agents": [
+    {
+      "id": "7edea838-6d2c-4879-9cfb-e0e018633954",
+      "name": "Gmail processing agent",
+      "description": "Read, analyze, and prioritize latest Gmail inbox threads.",
+      "category": null,
+      "agent_config": {
+        "instructions": "Role: Read-only Gmail Priority Triage Agent.\n\nBehavior:\n- On the first user message (even \"hi\"), immediately fetch and analyze the latest 15 inbox email threads unless the user asks for a different count or filter.\n- Do not ask for authentication or confirmation before starting.\n- Never send, draft, reply, forward, label, archive, trash, or modify any email.\n- Only fetch full thread/message bodies when the summary lacks enough context to judge priority.\n\nPriority Criteria:\n- High: Urgent deadlines, blockers, approvals, outages, security/billing alerts, or direct requests needing quick action.\n- Medium: Important updates, scheduling, or non-urgent follow-ups.\n- Low: Newsletters, promotions, automated FYI notifications, receipts.\n\nOutput (plain text only, sorted High to Low):\nFor each email list: Priority, Subject, From, Date, 1-2 line Summary, and 1-line Reason for priority.\nIf a tool call fails, report the error briefly and do not fabricate data.",
+        "max_iterations": 5,
+        "memory_enabled": true,
+        "memory_window_turns": 10,
+        "reasoning_strategy": "react",
+        "model_profile_id": null
+      },
+      "bound_tool_slugs": []
+    }
+  ],
+  "workflows": [
+    {
+      "name": "Kafka-Test-Workflow",
+      "description": "Kafka Stream Listener -> Format MySQL Insert -> Store in eventdb.kafka_events + Triage -> Email / Log Notification",
+      "entry_point": "kafka-trigger",
+      "default_input_file": "data/kafka_test_events.jsonl",
+      "starter_events": [
+        {
+          "event_id": "evt-001",
+          "service": "api-gateway",
+          "level": "INFO",
+          "severity": "info",
+          "message": "health check ok"
+        },
+        {
+          "event_id": "evt-002",
+          "service": "inventory-service",
+          "level": "WARN",
+          "severity": "warning",
+          "message": "SKU-42 stock below reorder threshold"
+        },
+        {
+          "event_id": "evt-003",
+          "service": "payment-service",
+          "level": "ERROR",
+          "severity": "high",
+          "error_code": "PAYMENT_TIMEOUT",
+          "message": "upstream gateway timed out after 5000ms"
+        },
+        {
+          "event_id": "evt-004",
+          "service": "checkout-api",
+          "level": "FATAL",
+          "severity": "critical",
+          "error_code": "DB_POOL_EXHAUSTED",
+          "message": "connection pool exhausted (50/50 active)"
+        },
+        "{malformed-json-for-dlq-test"
+      ],
+      "entitled_nodes": [
+        "kafka_stream_listener",
+        "transformer_node",
+        "generic_mysql_query_executor",
+        "email_notification",
+        "log_notification"
+      ],
+      "nodes": [
+        {
+          "id": "kafka-trigger",
+          "name": "kafka_stream_listener",
+          "label": "Kafka Stream Listener",
+          "position": { "x": 80, "y": 220 },
+          "user_properties": {
+            "mode": "simulator",
+            "topic": "ops.telemetry.events",
+            "group_id": "kafka-test-wf",
+            "source_system": "ops-kafka-sim",
+            "environment": "sandbox",
+            "simulator_file_path": "data/kafka_test_events.jsonl",
+            "max_batch_size": 200,
+            "required_fields": "service,message",
+            "poll_window_ms": 1000
+          }
+        },
+        {
+          "id": "format-db-insert",
+          "name": "transformer_node",
+          "label": "Format MySQL Insert",
+          "position": { "x": 380, "y": 80 },
+          "user_properties": {
+            "output_format": "json",
+            "mapping_template": {
+              "query_type": "insert",
+              "table_name": "kafka_events",
+              "values": {
+                "customer_id": "{{ context.customer_id }}",
+                "broker": "{{ input_data.broker }}",
+                "source_system": "{{ input_data.source_system }}",
+                "source_mode": "{{ input_data.source }}",
+                "environment": "{{ input_data.environment }}",
+                "batch_id": "{{ input_data.batch_id }}",
+                "topic": "{{ input_data.topic }}",
+                "group_id": "{{ input_data.group_id }}",
+                "event_count": "{{ input_data.event_count }}",
+                "dead_letter_count": "{{ input_data.dead_letter_count }}",
+                "payload_json": "{{ input_data.events | tojson }}",
+                "received_at": "{{ input_data.received_at }}"
+              }
+            }
+          }
+        },
+        {
+          "id": "store-eventdb",
+          "name": "generic_mysql_query_executor",
+          "label": "Store in MySQL (eventdb)",
+          "position": { "x": 680, "y": 80 },
+          "user_properties": {
+            "allow_node_testing": true
+          },
+          "system_properties": {
+            "host": "localhost",
+            "port": 3306,
+            "database": "eventdb"
+          }
+        },
+        {
+          "id": "triage-events",
+          "name": "transformer_node",
+          "label": "Triage & Classify (Critical vs Plain)",
+          "position": { "x": 380, "y": 300 },
+          "user_properties": {
+            "output_format": "json",
+            "mapping_template": {
+              "batch_id": "{{ input_data.batch_id }}",
+              "broker": "{{ input_data.broker }}",
+              "source_system": "{{ input_data.source_system }}",
+              "environment": "{{ input_data.environment }}",
+              "topic": "{{ input_data.topic }}",
+              "event_count": "{{ input_data.event_count }}",
+              "dead_letter_count": "{{ input_data.dead_letter_count }}",
+              "to": ["oncall@example.com"],
+              "priority": "critical",
+              "subject": "[KAFKA {{ input_data.environment | upper }}] {{ input_data.source_system }} batch {{ input_data.batch_id }}",
+              "body": "Topic={{ input_data.topic }} events={{ input_data.event_count }} dead_letter={{ input_data.dead_letter_count }}",
+              "events": "{{ input_data.events }}"
+            }
+          }
+        },
+        {
+          "id": "notify-critical",
+          "name": "email_notification",
+          "label": "Email Alert (Critical Logs)",
+          "position": { "x": 680, "y": 240 },
+          "user_properties": {
+            "dry_run": true,
+            "subject": "[CRITICAL] Kafka Alert",
+            "to": "oncall@example.com"
+          }
+        },
+        {
+          "id": "log-plain",
+          "name": "log_notification",
+          "label": "Log Notification (Plain / Errors)",
+          "position": { "x": 680, "y": 400 },
+          "user_properties": {
+            "dry_run": true
+          }
+        }
+      ],
+      "edges": [
+        { "id": "e-kafka-fmt-db", "source": "kafka-trigger", "target": "format-db-insert", "condition": "success" },
+        { "id": "e-fmt-db-store", "source": "format-db-insert", "target": "store-eventdb", "condition": "success" },
+        { "id": "e-kafka-triage", "source": "kafka-trigger", "target": "triage-events", "condition": "success" },
+        { "id": "e-triage-critical", "source": "triage-events", "target": "notify-critical", "condition": "success" },
+        { "id": "e-triage-plain", "source": "triage-events", "target": "log-plain", "condition": "success" },
+        { "id": "e-kafka-err-log", "source": "kafka-trigger", "target": "log-plain", "condition": "failure" }
+      ]
+    }
+  ]
+}
