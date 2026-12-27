@@ -3,9 +3,9 @@ Unified Studio Control Panel API Router (STORY-AGENT-001).
 Protected by default-deny `dynamic_api_guard` + `get_current_user`.
 """
 
-from typing import Literal, Optional
+from typing import Any, Dict, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Request, status
 from fastapi.responses import HTMLResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1245,6 +1245,23 @@ async def export_studio_agents_bundle(
         current_user=current_user,
         requested_customer_id=customer_id,
         include_workflows=include_workflows,
+    )
+
+
+@router.post("/agents/import-bundle", response_model=dict)
+async def import_studio_agents_bundle(
+    payload: Dict[str, Any] = Body(...),
+    customer_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.api.studio import bundle_export_service
+
+    return await bundle_export_service.import_tenant_bundle(
+        db=db,
+        current_user=current_user,
+        payload=payload,
+        requested_customer_id=customer_id,
     )
 
 

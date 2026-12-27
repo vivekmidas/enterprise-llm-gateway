@@ -132,3 +132,17 @@ def test_bundle_scrubs_secrets_and_oauth_tokens():
     req_types = {r["type"] for r in bundle["required_secrets"]}
     assert req_types == {"secret", "oauth2"}
     assert len(bundle["required_secrets"]) == 4
+
+
+def test_import_copy_collision_helpers():
+    from app.api.studio.bundle_export_service import next_unique_name, next_unique_slug
+
+    slugs = {"gmail_smtp"}
+    assert next_unique_slug("gmail_smtp", slugs) == "gmail_smtp_2"
+    assert next_unique_slug("gmail_smtp", slugs) == "gmail_smtp_3"
+    assert next_unique_slug("new_slug", slugs) == "new_slug"
+
+    names = {"gmail processing agent"}
+    assert next_unique_name("Gmail processing agent", names) == "Gmail processing agent (Copy)"
+    assert next_unique_name("Gmail processing agent", names) == "Gmail processing agent (Copy 2)"
+    assert next_unique_name("Fresh Agent", names) == "Fresh Agent"

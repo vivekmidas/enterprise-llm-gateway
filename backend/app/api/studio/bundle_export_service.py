@@ -324,3 +324,206 @@ async def export_tenant_bundle(
         agents=agents_data,
         workflows=workflows_data,
     )
+
+
+def next_unique_slug(base_slug: str, existing: set[str]) -> str:
+    """Return `base_slug` if free, else `<base_slug>_2`, `<base_slug>_3`, ..."""
+    clean = re.sub(r"[^a-z0-9_]+", "_", (base_slug or "item").lower()).strip("_") or "item"
+    if clean not in existing:
+        existing.add(clean)
+        return clean
+    counter = 2
+    while f"{clean}_{counter}" in existing:
+        counter += 1
+    candidate = f"{clean}_{counter}"
+    existing.add(candidate)
+    return candidate
+
+
+def next_unique_name(base_name: str, existing_lower: set[str]) -> str:
+    """Return `base_name` if free, else `<base_name> (Copy)`, `<base_name> (Copy 2)`, ..."""
+    clean = (base_name or "Item").strip() or "Item"
+    if clean.lower() not in existing_lower:
+        existing_lower.add(clean.lower())
+        return clean
+    candidate = f"{clean} (Copy)"
+    counter = 2
+    while candidate.lower() in existing_lower:
+        candidate = f"{clean} (Copy {counter})"
+        counter += 1
+    existing_lower.add(candidate.lower())
+    return candidate
+
+
+async def import_tenant_bundle(
+    db: AsyncSession,
+    current_user: User,
+    payload: Dict[str, Any],
+    requested_customer_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Import a `tenant_agents_bundle` JSON safely in copy mode (never overwrites or deletes).
+    Strictly enforces `tenant_admin` / `system_admin` RBAC and tenant scoping.
+    """
+    import uuid
+
+    tid = resolve_export_tenant_id(current_user, requested_customer_id)
+    uid = str(getattr(current_user, "id", "") or "") or None
+    now = datetime.now(timezone.utc).isoformat()
+
+    raw_configs = list(payload.get("node_configs") or [])
+    raw_tools = list(payload.get("tools") or [])
+    raw_agents = list(payload.get("agents") or [])
+    raw_workflows = list(payload.get("workflows") or [])
+
+    if not (raw_configs or raw_tools or raw_agents or raw_workflows):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid bundle payload: no node_configs, tools, agents, or workflows found.",
+        )
+
+    existing_cfg_rows = (
+        await db.execute(select(TenantNodeConfigDB).where(TenantNodeConfigDB.customer_id == tid))
+    ).scalars().all()
+    existing_cfg_slugs = {str(c.slug).lower() for c in existing_cfg_rows if c.slug}
+    cfg_id_by_orig_slug: Dict[str, str] = {}
+    imported_configs: List[Dict[str, str]] = []
+
+    for c in raw_configs:
+        orig_slug = str(c.get("slug") or c.get("name") or "config")
+        new_slug = next_unique_slug(orig_slug, existing_cfg_slugs)
+        row_id = str(uuid.uuid4())
+        db.add(
+            TenantNodeConfigDB(
+                id=row_id,
+                customer_id=tid,
+                base_node_name=str(c.get("base_node_name") or ""),
+                category_id=str(c.get("category_id") or "default"),
+                slug=new_slug,
+                name=str(c.get("name") or new_slug),
+                description=c.get("description"),
+                resource_mode=str(c.get("resource_mode") or "BASE_ONLY"),
+                system_properties=dict(c.get("system_properties") or {}),
+                default_properties=dict(c.get("default_properties") or {}),
+                is_enabled=True,
+                created_by=uid,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        cfg_id_by_orig_slug[orig_slug] = row_id
+        imported_configs.append({"slug": new_slug, "id": row_id})
+
+    existing_tool_rows = (
+        await db.execute(select(TenantToolDB).where(TenantToolDB.customer_id == tid))
+    ).scalars().all()
+    existing_tool_slugs = {str(t.slug).lower() for t in existing_tool_rows if t.slug}
+    tool_id_by_orig_slug: Dict[str, str] = {}
+    imported_tools: List[Dict[str, str]] = []
+
+    for t in raw_tools:
+        orig_slug = str(t.get("slug") or t.get("name") or "tool")
+        new_slug = next_unique_slug(orig_slug, existing_tool_slugs)
+        row_id = str(uuid.uuid4())
+        linked_cfg_id = cfg_id_by_orig_slug.get(str(t.get("node_config_slug") or ""))
+        db.add(
+            TenantToolDB(
+                id=row_id,
+                customer_id=tid,
+                tenant_node_config_id=linked_cfg_id,
+                base_node_name=str(t.get("base_node_name") or ""),
+                slug=new_slug,
+                name=str(t.get("name") or new_slug),
+                description=t.get("description"),
+                is_mcp_exposed=bool(t.get("is_mcp_exposed", False)),
+                status="DRAFT",
+                created_by=uid,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.add(
+            ToolVersionDB(
+                id=str(uuid.uuid4()),
+                tool_id=row_id,
+                version=1,
+                locked_inputs=dict(t.get("locked_inputs") or {}),
+                exposed_schema=dict(t.get("exposed_schema") or {}),
+                created_by=uid,
+                created_at=now,
+            )
+        )
+        tool_id_by_orig_slug[orig_slug] = row_id
+        imported_tools.append({"slug": new_slug, "id": row_id})
+
+    existing_wf_rows = (
+        await db.execute(select(WorkflowDB).where(WorkflowDB.customer_id == tid))
+    ).scalars().all()
+    existing_names = {str(w.name or "").strip().lower() for w in existing_wf_rows if w.name}
+
+    imported_agents: List[Dict[str, str]] = []
+    for a in raw_agents:
+        new_name = next_unique_name(str(a.get("name") or "Imported Agent"), existing_names)
+        row_id = str(uuid.uuid4())
+        agent_cfg = dict(a.get("agent_config") or {})
+        db.add(
+            WorkflowDB(
+                id=row_id,
+                customer_id=tid,
+                created_by=uid,
+                name=new_name,
+                description=str(a.get("description") or ""),
+                category=a.get("category"),
+                version=1,
+                is_enabled=True,
+                definition={"mode": "standalone_agent", "agent_config": agent_cfg},
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        for tslug in a.get("bound_tool_slugs") or []:
+            tid_ref = tool_id_by_orig_slug.get(str(tslug))
+            if tid_ref:
+                db.add(
+                    AgentToolBindingDB(
+                        id=str(uuid.uuid4()),
+                        customer_id=tid,
+                        target_id=row_id,
+                        tool_id=tid_ref,
+                        is_enabled=True,
+                    )
+                )
+        imported_agents.append({"name": new_name, "id": row_id})
+
+    imported_workflows: List[Dict[str, str]] = []
+    for w in raw_workflows:
+        new_name = next_unique_name(str(w.get("name") or "Imported Workflow"), existing_names)
+        row_id = str(uuid.uuid4())
+        defn = dict(w.get("definition") or {})
+        db.add(
+            WorkflowDB(
+                id=row_id,
+                customer_id=tid,
+                created_by=uid,
+                name=new_name,
+                description=str(w.get("description") or ""),
+                category=str(w.get("category") or "default"),
+                version=1,
+                is_enabled=True,
+                definition=defn,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        imported_workflows.append({"name": new_name, "id": row_id})
+
+    await db.commit()
+    total = len(imported_configs) + len(imported_tools) + len(imported_agents) + len(imported_workflows)
+    return {
+        "imported_count": total,
+        "node_configs": imported_configs,
+        "tools": imported_tools,
+        "agents": imported_agents,
+        "workflows": imported_workflows,
+        "required_secrets_reminder": list(payload.get("required_secrets") or []),
+    }
