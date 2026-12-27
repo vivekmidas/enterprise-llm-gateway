@@ -1,0 +1,85 @@
+{
+    "name": "agent_invoke_node",
+    "label": "Invoke Studio Agent",
+    "node_type": "NODE",
+    "description": "Bridges Workflow DAGs to saved Studio Agents by delegating directly to invoke_agent(..., source='workflow_dag'). Inherits tenant isolation and trace_id, propagates HITL pauses, and enforces recursion depth guards.",
+    "version": "1.0.0",
+    "category": "agents",
+    "group": "Agents",
+    "icon": "bot",
+    "color": "#7C3AED",
+    "badge": "Agent",
+    "sub_label": "Studio Agent Bridge",
+    "file_name": "agent_invoke_node.py",
+    "class_name": "AgentInvokeNode",
+    "user_properties": [
+        {
+            "key": "agent_id",
+            "type": "source",
+            "label": "Studio Agent",
+            "source": "/api/studio/agents",
+            "default": "",
+            "required": true,
+            "description": "Target published Studio Agent within the same tenant."
+        },
+        {
+            "key": "prompt_template",
+            "type": "textarea",
+            "label": "Prompt Template",
+            "default": "{{ message }}",
+            "required": false,
+            "description": "Template rendered with upstream JSON fields using {{ field }} syntax."
+        },
+        {
+            "key": "parse_json_output",
+            "type": "boolean",
+            "label": "Parse JSON Structured Output",
+            "default": true,
+            "required": false,
+            "description": "Attempt to parse the Agent's final_answer (or fenced JSON block) into structured_output."
+        },
+        {
+            "key": "max_depth",
+            "type": "number",
+            "label": "Max Recursion Depth",
+            "default": 3,
+            "required": false,
+            "description": "Maximum allowed DAG -> Agent -> Tool -> DAG nesting depth."
+        },
+        {
+            "key": "on_error",
+            "type": "choice",
+            "label": "On Agent Error",
+            "options": ["fail", "fallback_route"],
+            "default": "fail",
+            "required": false,
+            "description": "Fail the node (triggers failure edge) or succeed with status='error' so downstream fallback nodes can inspect it."
+        }
+    ],
+    "system_properties": [],
+    "input_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "message", "field_type": "string", "required": false, "description": "Optional message text passed into the Agent."},
+            {"field_name": "structured_context", "field_type": "object", "required": false, "description": "Optional structured JSON payload passed as Agent context."}
+        ],
+        "additional_fields": true
+    },
+    "output_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "schema_version", "field_type": "string", "required": true},
+            {"field_name": "agent_id", "field_type": "string", "required": true},
+            {"field_name": "status", "field_type": "string", "required": true},
+            {"field_name": "response_text", "field_type": "string", "required": true},
+            {"field_name": "structured_output", "field_type": "object", "required": false},
+            {"field_name": "tools_used", "field_type": "array", "required": true},
+            {"field_name": "paused_hitl", "field_type": "boolean", "required": true},
+            {"field_name": "pending_action_id", "field_type": "string", "required": false},
+            {"field_name": "pending_action_short_code", "field_type": "string", "required": false},
+            {"field_name": "token_usage", "field_type": "object", "required": false},
+            {"field_name": "latency_ms", "field_type": "number", "required": true}
+        ],
+        "additional_fields": true
+    }
+}
