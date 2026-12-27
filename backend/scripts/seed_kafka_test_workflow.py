@@ -22,6 +22,9 @@ Recommended DDL for `eventdb.kafka_events`:
       id BIGINT AUTO_INCREMENT PRIMARY KEY,
       customer_id VARCHAR(64) NOT NULL,
       broker VARCHAR(32) NOT NULL,
+      source_system VARCHAR(128) NOT NULL,
+      source_mode VARCHAR(32) NOT NULL,
+      environment VARCHAR(32) NOT NULL DEFAULT 'prod',
       batch_id VARCHAR(64) NOT NULL,
       topic VARCHAR(255) NOT NULL,
       group_id VARCHAR(255) NOT NULL,
@@ -30,7 +33,7 @@ Recommended DDL for `eventdb.kafka_events`:
       payload_json JSON NOT NULL,
       received_at VARCHAR(64) NOT NULL,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      INDEX idx_customer_broker_received (customer_id, broker, received_at)
+      INDEX idx_customer_source_received (customer_id, broker, source_system, received_at)
   );
 
 Usage:
@@ -98,6 +101,8 @@ def build_workflow_structure(fixture_path: Path) -> Dict[str, Any]:
                     "mode": "simulator",
                     "topic": "ops.telemetry.events",
                     "group_id": "kafka-test-wf",
+                    "source_system": "ops-kafka-sim",
+                    "environment": "sandbox",
                     "simulator_file_path": str(fixture_path),
                     "max_batch_size": 200,
                     "required_fields": "service,message",
@@ -129,6 +134,9 @@ def build_workflow_structure(fixture_path: Path) -> Dict[str, Any]:
                     "values": {
                         "customer_id": "{{ context.customer_id }}",
                         "broker": "{{ kafka-trigger.broker }}",
+                        "source_system": "{{ kafka-trigger.source_system }}",
+                        "source_mode": "{{ kafka-trigger.source }}",
+                        "environment": "{{ kafka-trigger.environment }}",
                         "batch_id": "{{ kafka-trigger.batch_id }}",
                         "topic": "{{ kafka-trigger.topic }}",
                         "group_id": "{{ kafka-trigger.group_id }}",

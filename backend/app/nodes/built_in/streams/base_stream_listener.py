@@ -308,10 +308,14 @@ class BaseStreamListenerNode(TriggerNode):
                 )
 
         valid_events, dead_letter = validate_and_partition_events(raw_items, required_fields, topic)
+        source_system = str(config.get("source_system") or f"{self.broker_name}:{topic}").strip()
+        environment = str(config.get("environment") or "prod").strip().lower()
 
         result = {
             "schema_version": "1.0",
             "broker": self.broker_name,
+            "source_system": source_system,
+            "environment": environment,
             "source": mode,
             "topic": topic,
             "group_id": scoped_gid,

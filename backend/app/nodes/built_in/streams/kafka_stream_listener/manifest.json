@@ -69,6 +69,23 @@
             "default": 1000,
             "required": false,
             "description": "Kafka getmany poll timeout per batch in milliseconds."
+        },
+        {
+            "key": "source_system",
+            "type": "string",
+            "label": "Source System / Instance Name",
+            "default": "",
+            "required": false,
+            "description": "Logical origin identifier when a tenant has multiple Kafka clusters or streams (e.g. 'orders-kafka-prod'). Defaults to '<broker>:<topic>'."
+        },
+        {
+            "key": "environment",
+            "type": "choice",
+            "label": "Environment",
+            "options": ["prod", "staging", "dev", "sandbox"],
+            "default": "prod",
+            "required": false,
+            "description": "Environment tag emitted with each batch for downstream eventdb lineage."
         }
     ],
     "system_properties": [
@@ -151,6 +168,8 @@
         "rules": [
             {"field_name": "schema_version", "field_type": "string", "required": true},
             {"field_name": "broker", "field_type": "string", "required": true},
+            {"field_name": "source_system", "field_type": "string", "required": true},
+            {"field_name": "environment", "field_type": "string", "required": true},
             {"field_name": "source", "field_type": "string", "required": true},
             {"field_name": "topic", "field_type": "string", "required": true},
             {"field_name": "group_id", "field_type": "string", "required": true},
