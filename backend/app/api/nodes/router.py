@@ -195,6 +195,7 @@ def _merge_customer_config_into_node(
     # STORY-NODE-VISIBILITY-001: Preserve global NodeDB visibility & deletion protection flags
     node["available_for_end_user"] = node.get("available_for_end_user") is not False
     node["is_protected"] = bool(node.get("is_protected", False) or node.get("name") == "base_node")
+    node["requires_tenant_config"] = bool(node.get("requires_tenant_config", True))
     return node
 
 

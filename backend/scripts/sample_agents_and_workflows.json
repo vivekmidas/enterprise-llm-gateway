@@ -21,6 +21,66 @@
         "allowed_recipient_domains": ""
       },
       "default_properties": {}
+    },
+    {
+      "slug": "events_db",
+      "name": "Events DB",
+      "base_node_name": "generic_mysql_query_executor",
+      "category_id": null,
+      "resource_mode": "RUNNABLE",
+      "description": "Tier-1 MySQL config for persisting workflow/stream events in eventdb (configure env vars before live runs).",
+      "system_properties": {
+        "host": "${EVENTS_DB_HOST}",
+        "port": 3306,
+        "database": "eventdb",
+        "username": "${EVENTS_DB_USER}",
+        "password": "${EVENTS_DB_PASSWORD}",
+        "ssl": false,
+        "connect_timeout": 10,
+        "read_timeout": 30,
+        "write_timeout": 30
+      },
+      "default_properties": {}
+    },
+    {
+      "slug": "logs_db",
+      "name": "Logs DB",
+      "base_node_name": "generic_mysql_query_executor",
+      "category_id": null,
+      "resource_mode": "RUNNABLE",
+      "description": "Tier-1 MySQL config for storing application logs in logs_db (configure env vars before live runs).",
+      "system_properties": {
+        "host": "${LOGS_DB_HOST}",
+        "port": 3306,
+        "database": "logs_db",
+        "username": "${LOGS_DB_USER}",
+        "password": "${LOGS_DB_PASSWORD}",
+        "ssl": false,
+        "connect_timeout": 10,
+        "read_timeout": 30,
+        "write_timeout": 30
+      },
+      "default_properties": {}
+    },
+    {
+      "slug": "tickets_db",
+      "name": "Tickets DB",
+      "base_node_name": "generic_mysql_query_executor",
+      "category_id": null,
+      "resource_mode": "RUNNABLE",
+      "description": "Tier-1 MySQL config for reading/updating support tickets in ticketsdb (configure env vars before live runs).",
+      "system_properties": {
+        "host": "${TICKETS_DB_HOST}",
+        "port": 3306,
+        "database": "ticketsdb",
+        "username": "${TICKETS_DB_USER}",
+        "password": "${TICKETS_DB_PASSWORD}",
+        "ssl": false,
+        "connect_timeout": 10,
+        "read_timeout": 30,
+        "write_timeout": 30
+      },
+      "default_properties": {}
     }
   ],
   "tools": [],

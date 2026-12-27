@@ -25,7 +25,11 @@
             "key": "merge_strategy",
             "type": "choice",
             "label": "Merge Strategy",
-            "options": ["overwrite", "keep_existing", "fail_on_overwrite"],
+            "options": [
+                "overwrite",
+                "keep_existing",
+                "fail_on_overwrite"
+            ],
             "default": "overwrite",
             "required": false,
             "description": "How to handle a variable name that already exists in context.state."
@@ -34,7 +38,11 @@
             "key": "on_cast_error",
             "type": "choice",
             "label": "On Type/Cast Error",
-            "options": ["fail", "use_default", "skip"],
+            "options": [
+                "fail",
+                "use_default",
+                "skip"
+            ],
             "default": "fail",
             "required": false,
             "description": "Behavior when coercing a variable value to its declared type fails."
@@ -56,5 +64,6 @@
     "output_contract": {
         "type": "object",
         "additionalProperties": true
-    }
+    },
+    "requires_tenant_config": false
 }
