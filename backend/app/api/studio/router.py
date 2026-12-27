@@ -1231,6 +1231,23 @@ async def draft_studio_agent_instructions(
     return await agents_service.draft_agent_instructions(db, current_user, body)
 
 
+@router.get("/agents/export-bundle", response_model=dict)
+async def export_studio_agents_bundle(
+    customer_id: Optional[str] = Query(default=None),
+    include_workflows: bool = Query(default=True),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.api.studio import bundle_export_service
+
+    return await bundle_export_service.export_tenant_bundle(
+        db=db,
+        current_user=current_user,
+        requested_customer_id=customer_id,
+        include_workflows=include_workflows,
+    )
+
+
 @router.get("/agents/{agent_id}", response_model=AgentConfigResponse)
 async def get_studio_agent(
     agent_id: str = Path(..., min_length=1, max_length=255),
