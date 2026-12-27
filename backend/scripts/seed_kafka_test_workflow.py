@@ -20,6 +20,8 @@ Recommended DDL for `eventdb.kafka_events`:
   CREATE DATABASE IF NOT EXISTS eventdb;
   CREATE TABLE IF NOT EXISTS eventdb.kafka_events (
       id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      customer_id VARCHAR(64) NOT NULL,
+      broker VARCHAR(32) NOT NULL,
       batch_id VARCHAR(64) NOT NULL,
       topic VARCHAR(255) NOT NULL,
       group_id VARCHAR(255) NOT NULL,
@@ -27,7 +29,8 @@ Recommended DDL for `eventdb.kafka_events`:
       dead_letter_count INT NOT NULL DEFAULT 0,
       payload_json JSON NOT NULL,
       received_at VARCHAR(64) NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_customer_broker_received (customer_id, broker, received_at)
   );
 
 Usage:
@@ -124,6 +127,8 @@ def build_workflow_structure(fixture_path: Path) -> Dict[str, Any]:
                     "query_type": "insert",
                     "table_name": "kafka_events",
                     "values": {
+                        "customer_id": "{{ context.customer_id }}",
+                        "broker": "{{ kafka-trigger.broker }}",
                         "batch_id": "{{ kafka-trigger.batch_id }}",
                         "topic": "{{ kafka-trigger.topic }}",
                         "group_id": "{{ kafka-trigger.group_id }}",
