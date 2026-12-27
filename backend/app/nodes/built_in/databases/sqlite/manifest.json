@@ -31,7 +31,7 @@
             {"field_name": "query", "field_type": "string", "required": false, "description": "Raw SQL query using :named placeholders (used when query_type is raw; SELECT * is not allowed)", "placeholder": "SELECT id, name FROM users WHERE status = :status LIMIT 100"},
             {"field_name": "params", "field_type": "object", "required": false, "description": "Runtime parameter values bound to :named placeholders in condition or raw query", "placeholder": "{\"customer_id\": \"cust_123\", \"status\": \"active\"}"}
         ],
-        "additional_fields": false
+        "additional_fields": true
     },
     "output_contract": {
         "version": "1.0",

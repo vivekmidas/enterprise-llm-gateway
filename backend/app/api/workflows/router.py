@@ -948,8 +948,24 @@ async def get_node_properties(
             
             workflow_overrides = await _load_workflow_node_properties(session, workflow_id, agent_node_id)
             agent_name = str(workflow_node.agent_name) if workflow_node.agent_name else ""
-            db_node = await _get_workflow_node_details(session, agent_name)
-            
+
+            # Resolve v2 configured tool / resource metadata from workflow definition so
+            # reopening a configured tool node loads its base node schema, resource config,
+            # and exposed_input_schema instead of returning empty values.
+            node_meta: Dict[str, Any] = {}
+            for wf_n in (workflow.nodes_structure or []):
+                n_dict = wf_n.model_dump() if hasattr(wf_n, "model_dump") else (wf_n if isinstance(wf_n, dict) else {})
+                if str(n_dict.get("id") or "") == str(agent_node_id):
+                    node_meta = n_dict.get("data") or {}
+                    break
+            base_node_name = str(node_meta.get("base_node_name") or agent_name)
+            tool_id = node_meta.get("tool_id")
+            node_config_id = node_meta.get("node_config_id") or node_meta.get("resource_id")
+
+            db_node = await _get_workflow_node_details(session, base_node_name)
+            if db_node is None and base_node_name != agent_name:
+                db_node = await _get_workflow_node_details(session, agent_name)
+
             global_system_defaults = {}
             global_user_defaults = {}
             input_contract = {}
@@ -961,11 +977,11 @@ async def get_node_properties(
                 output_contract = db_node.output_contract or {}
 
             # Merge customer overrides first (if not already done during hydration)
-            from app.models.db_models import CustomerNodeDB
+            from app.models.db_models import CustomerNodeDB, TenantNodeConfigDB, TenantToolDB, ToolVersionDB
             result = await session.execute(
                 select(CustomerNodeDB).where(
                     CustomerNodeDB.customer_id == workflow.customer_id,
-                    CustomerNodeDB.node_name == agent_name
+                    CustomerNodeDB.node_name == (db_node.name if db_node else agent_name)
                 )
             )
             cust_node = result.scalars().first()
@@ -979,7 +995,56 @@ async def get_node_properties(
                     else {}
                 )
             else:
-                tenant_overrides = raw_cust_props
+                tenant_overrides = dict(raw_cust_props)
+
+            # Hydrate tenant-scoped v2 configured tool / resource overrides & exposed schema.
+            tool_locked_props: Dict[str, Any] = {}
+            if workflow.customer_id is not None and tool_id:
+                t_row = (
+                    await session.execute(
+                        select(TenantToolDB).where(
+                            TenantToolDB.id == tool_id,
+                            TenantToolDB.customer_id == workflow.customer_id,
+                        )
+                    )
+                ).scalars().first()
+                if t_row:
+                    p_cfg = (
+                        await session.execute(
+                            select(TenantNodeConfigDB).where(
+                                TenantNodeConfigDB.id == t_row.parent_resource_id,
+                                TenantNodeConfigDB.customer_id == workflow.customer_id,
+                            )
+                        )
+                    ).scalars().first()
+                    if p_cfg and isinstance(p_cfg.system_properties, dict):
+                        tenant_overrides.update(p_cfg.system_properties)
+                    target_ver = int(node_meta.get("pinned_version_number") or t_row.active_version_number)
+                    ver_row = (
+                        await session.execute(
+                            select(ToolVersionDB).where(
+                                ToolVersionDB.tool_id == t_row.id,
+                                ToolVersionDB.version_number == target_ver,
+                            )
+                        )
+                    ).scalars().first()
+                    if ver_row:
+                        if isinstance(ver_row.locked_functional_config, dict):
+                            tool_locked_props = dict(ver_row.locked_functional_config)
+                            tenant_overrides.update(tool_locked_props)
+                        if isinstance(ver_row.exposed_input_schema, dict) and ver_row.exposed_input_schema.get("properties"):
+                            input_contract = ver_row.exposed_input_schema
+            elif workflow.customer_id is not None and node_config_id:
+                cfg_row = (
+                    await session.execute(
+                        select(TenantNodeConfigDB).where(
+                            TenantNodeConfigDB.id == node_config_id,
+                            TenantNodeConfigDB.customer_id == workflow.customer_id,
+                        )
+                    )
+                ).scalars().first()
+                if cfg_row and isinstance(cfg_row.system_properties, dict):
+                    tenant_overrides.update(cfg_row.system_properties)
             if current_user.role != "system_admin" and workflow.customer_id is not None:
                 if cust_node is not None and not cust_node.is_enabled:
                     raise HTTPException(status_code=403, detail=f"Node '{agent_name}' is disabled by your tenant administrator.")
@@ -1024,6 +1089,11 @@ async def get_node_properties(
                 for k, v in global_system_defaults.items()
                 if k not in user_defined_keys and k != "show_in_palette"
             }
+            # Surface Tier-2 locked functional config (e.g. SQL query_type, query, limit)
+            # in workflow node properties so clicking the node on the canvas shows its values.
+            for lk, lv in tool_locked_props.items():
+                if lk not in resolved_system and lk not in ("allow_node_testing", "show_in_palette"):
+                    resolved_system[lk] = lv
             
             resolved_user = {}
             for k, v in global_user_defaults.items():
@@ -1168,7 +1238,20 @@ async def get_node_properties(
                 user_schema = _schema_entries(db_node.user_properties, "user", skip_keys=hidden_admin_keys)
                 seen_user_keys = {e["key"] for e in user_schema} | hidden_admin_keys
                 property_schema.extend(user_schema)
-                property_schema.extend(_schema_entries(db_node.system_properties, "system", skip_keys=seen_user_keys))
+                sys_schema = _schema_entries(db_node.system_properties, "system", skip_keys=seen_user_keys)
+                property_schema.extend(sys_schema)
+                seen_sys_keys = {e["key"] for e in sys_schema} | seen_user_keys
+                for lk, lv in tool_locked_props.items():
+                    if lk in seen_sys_keys or lk in ("allow_node_testing", "show_in_palette"):
+                        continue
+                    property_schema.append({
+                        "key": lk,
+                        "label": lk.replace("_", " ").title(),
+                        "type": "textarea" if isinstance(lv, str) and len(lv) > 60 else "string",
+                        "value": lv,
+                        "category": "system",
+                        "read_only": True,
+                    })
 
             logger.info("get_workflow_properties_response_success", workflow_id=workflow_id)
             return {

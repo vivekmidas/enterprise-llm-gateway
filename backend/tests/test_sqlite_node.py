@@ -334,7 +334,16 @@ async def test_sqlite_input_contract_requires_only_query_type():
 
 
 @pytest.mark.asyncio
-async def test_sqlite_input_contract_rejects_unknown_and_legacy_fields():
+async def test_sqlite_input_contract_allows_extra_upstream_fields(tmp_path):
+    """Action/tool nodes ignore extra unmapped upstream keys (additional_fields: true)."""
+    db_file = tmp_path / "extra_fields.db"
+    import sqlite3
+    conn = sqlite3.connect(db_file)
+    conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+    conn.execute("INSERT INTO users (id, name) VALUES (1, 'Alice')")
+    conn.commit()
+    conn.close()
+
     node = SQLiteDBExecutor()
     inp = NodeInput(
         trace_id="test-trace-unknown-field",
@@ -344,12 +353,11 @@ async def test_sqlite_input_contract_rejects_unknown_and_legacy_fields():
             "columns": ["id"],
             "field_names": ["id"],
         }),
-        config={"path": "test.db"},
+        config={"path": str(db_file)},
     )
 
     result = await node.run(inp)
-    assert result.status == "failure"
-    assert "unsupported field(s): field_names" in result.error_message
+    assert result.status == "success"
 
 
 @pytest.mark.asyncio
