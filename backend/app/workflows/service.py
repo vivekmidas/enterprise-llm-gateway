@@ -31,16 +31,44 @@ async def save_workflow(definition: WorkflowDefinition, customer_id: Optional[st
 
     result = await save_workflow_to_store(definition, customer_id=customer_id)
     
-    # Pre-compile and cache graph if the workflow is enabled on publish/edit
+    # Pre-compile and cache graph if the workflow is enabled on publish/edit,
+    # and keep live trigger tasks (e.g. scheduler_agent) synced with is_enabled.
     if definition.is_enabled:
         try:
             await get_compiled_workflow(definition.id, str(definition.version))
             logger.info("workflow_graph_cached_on_save", workflow_id=definition.id)
         except Exception as ce:
             logger.error("failed_to_cache_workflow_on_save", workflow_id=definition.id, error=str(ce))
+        try:
+            await activate_workflow(definition)
+        except Exception as ae:
+            logger.error("failed_to_activate_workflow_on_save", workflow_id=definition.id, error=str(ae))
+    else:
+        try:
+            await deactivate_workflow(definition)
+        except Exception as de:
+            logger.error("failed_to_deactivate_workflow_on_save", workflow_id=definition.id, error=str(de))
     
     logger.info("workflow_save_completed", workflow_id=definition.id, user_id=definition.user_id)
     return result
+
+async def deactivate_workflow(workflow: WorkflowDefinition):
+    """
+    Cancels/unregisters background trigger listeners (e.g. scheduler_agent tasks)
+    for a workflow when disabled or deleted.
+    """
+    from app.nodes.registry import NodesRegistry
+    from app.nodes.base import TriggerNode
+    workflow_config = workflow.model_dump()
+    for node in workflow_config.get("nodes_structure", []):
+        node_data = node.get("data", {})
+        node_props = node_data.get("properties") or {}
+        node_type = str(node_props.get("node_type") or node.get("type") or "").lower()
+        agent_name = node_data.get("name") or node.get("name")
+        agent = NodesRegistry.get_node(agent_name)
+        if node_type.upper() in {"TRIGGER"} or isinstance(agent, TriggerNode):
+            if agent and hasattr(agent, "deactivate"):
+                await agent.deactivate(node["id"])
 
 async def activate_workflow(workflow: WorkflowDefinition):
     """
@@ -162,6 +190,11 @@ async def sync_workflows_runnability(db: AsyncSession) -> None:
 async def delete_workflow(workflow_id: str, version: Optional[str] = None, client_id: Optional[str] = None) -> bool:
     """Public service method to delete workflow"""
     logger.info("delete_workflow_request", workflow_id=workflow_id, version=version, tenant_id=client_id)
+    try:
+        wf = await load_workflow_from_store(workflow_id, version)
+        await deactivate_workflow(wf)
+    except Exception:
+        pass
     return await delete_workflow_from_store(workflow_id, version)
 
 
