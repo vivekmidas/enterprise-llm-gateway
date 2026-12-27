@@ -442,7 +442,7 @@ async def load_node_configs_to_db(configs: List[Dict[str, Any]], tenant_id: Opti
                     id=str(uuid.uuid4()),
                     customer_id=tid,
                     base_node_name=cfg["base_node_name"],
-                    category_id=cfg.get("category_id") or "default",
+                    category_id=cfg.get("category_id") or None,
                     slug=slug,
                     name=cfg.get("name") or slug,
                     description=cfg.get("description"),
