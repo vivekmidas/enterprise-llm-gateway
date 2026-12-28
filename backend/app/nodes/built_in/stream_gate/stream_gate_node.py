@@ -101,7 +101,10 @@ def _eval_rule(event: Dict[str, Any], rule: Dict[str, Any]) -> bool:
     if op == "contains":
         return str(expected).lower() in actual_str.lower()
     if op == "regex":
-        return bool(re.search(str(expected), actual_str, re.IGNORECASE))
+        pattern = str(expected)
+        if len(pattern) > 200:
+            raise ValueError("Regex rule pattern exceeds maximum allowed length (200 chars).")
+        return bool(re.search(pattern, actual_str, re.IGNORECASE))
     if op in ("gte", "lte"):
         try:
             a_num = float(actual)  # type: ignore[arg-type]
@@ -118,7 +121,11 @@ def _compute_fingerprint(event: Dict[str, Any], group_by_fields: List[str]) -> s
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def _event_severity(event: Dict[str, Any]) -> str:
+def _event_severity(event: Dict[str, Any], priority_field: str = "") -> str:
+    if priority_field:
+        val = _lookup(event, priority_field)
+        if val not in (None, ""):
+            return str(val).strip().lower()
     for key in ("severity", "level", "priority"):
         val = event.get(key)
         if val not in (None, ""):
@@ -249,10 +256,12 @@ class StreamGateNode(BaseNode):
         try:
             drop_rules = _parse_rules(config.get("drop_rules_json", []))
             keep_rules = _parse_rules(config.get("keep_rules_json", []))
+            bypass_rules = _parse_rules(config.get("bypass_rules_json", []))
         except ValueError as exc:
             return _fail(400, str(exc), "invalid_rules_json")
 
         group_by_fields = _parse_csv(config.get("group_by_fields", "service,error_code")) or ["service"]
+        priority_field = str(config.get("priority_field") or "").strip()
         min_repeat_count = max(1, int(config.get("min_repeat_count", 3)))
         severity_bypass = {s.lower() for s in _parse_csv(config.get("severity_bypass_values", "critical,sev1,fatal"))}
         cooldown_ttl = max(0, int(config.get("cooldown_ttl_seconds", 300)))
@@ -262,78 +271,81 @@ class StreamGateNode(BaseNode):
         # Step 1: Deterministic noise filtering (drop rules, then optional keep rules)
         filtered_noise_count = 0
         kept: List[Dict[str, Any]] = []
-        for ev in raw_events:
-            if not isinstance(ev, dict):
-                filtered_noise_count += 1
-                continue
-            if drop_rules and any(_eval_rule(ev, r) for r in drop_rules):
-                filtered_noise_count += 1
-                continue
-            if keep_rules and not any(_eval_rule(ev, r) for r in keep_rules):
-                filtered_noise_count += 1
-                continue
-            kept.append(ev)
+        try:
+            for ev in raw_events:
+                if not isinstance(ev, dict):
+                    filtered_noise_count += 1
+                    continue
+                if drop_rules and any(_eval_rule(ev, r) for r in drop_rules):
+                    filtered_noise_count += 1
+                    continue
+                if keep_rules and not any(_eval_rule(ev, r) for r in keep_rules):
+                    filtered_noise_count += 1
+                    continue
+                kept.append(ev)
+        except ValueError as exc:
+            return _fail(400, str(exc), "invalid_rules_json")
 
         # Step 2: Group & collapse duplicates by tenant-scoped fingerprint
         groups: Dict[str, Dict[str, Any]] = {}
-        for ev in kept:
-            fp = _compute_fingerprint(ev, group_by_fields)
-            sev = _event_severity(ev)
-            ts = ev.get("timestamp") or ev.get("received_at") or ""
+        try:
+            for ev in kept:
+                fp = _compute_fingerprint(ev, group_by_fields)
+                sev = _event_severity(ev, priority_field)
+                ts = ev.get("timestamp") or ev.get("received_at") or ""
+                rule_bypass = bool(bypass_rules and any(_eval_rule(ev, r) for r in bypass_rules))
 
-            if fp not in groups:
-                group_keys = {f: _lookup(ev, f) for f in group_by_fields}
-                groups[fp] = {
-                    "fingerprint": fp,
-                    "group_keys": group_keys,
-                    "count": 0,
-                    "severity": sev,
-                    "severity_rank": _SEVERITY_RANK.get(sev, 1),
-                    "first_seen": ts,
-                    "last_seen": ts,
-                    "sample_events": [],
-                }
+                if fp not in groups:
+                    group_keys = {f: _lookup(ev, f) for f in group_by_fields}
+                    groups[fp] = {
+                        "fingerprint": fp,
+                        "group_keys": group_keys,
+                        "count": 0,
+                        "severity": sev,
+                        "severity_rank": _SEVERITY_RANK.get(sev, 1),
+                        "rule_bypass": False,
+                        "first_seen": ts,
+                        "last_seen": ts,
+                        "sample_events": [],
+                    }
 
-            g = groups[fp]
-            g["count"] += 1
-            if _SEVERITY_RANK.get(sev, 1) > g["severity_rank"]:
-                g["severity"] = sev
-                g["severity_rank"] = _SEVERITY_RANK.get(sev, 1)
-            if ts:
-                if not g["first_seen"]:
-                    g["first_seen"] = ts
-                g["last_seen"] = ts
-            if len(g["sample_events"]) < max_samples:
-                g["sample_events"].append(ev)
+                g = groups[fp]
+                g["count"] += 1
+                if rule_bypass:
+                    g["rule_bypass"] = True
+                if _SEVERITY_RANK.get(sev, 1) > g["severity_rank"]:
+                    g["severity"] = sev
+                    g["severity_rank"] = _SEVERITY_RANK.get(sev, 1)
+                if ts:
+                    if not g["first_seen"]:
+                        g["first_seen"] = ts
+                    g["last_seen"] = ts
+                if len(g["sample_events"]) < max_samples:
+                    g["sample_events"].append(ev)
+        except ValueError as exc:
+            return _fail(400, str(exc), "invalid_rules_json")
 
-        # Step 3: Apply min_repeat_count / severity_bypass + cooldown TTL
+        # Step 3: Filter by repeat threshold / bypass, prioritize, then acquire cooldown ONLY for promoted groups
+        # (acquiring cooldown before capping would silently suppress capped bursts in subsequent batches).
         redis_client = config.get("_redis_client")
+        if redis_client is None and config.get("_ttl_store") is None:
+            try:
+                from app.core.config import get_redis_client
+                redis_client = get_redis_client()
+            except Exception:
+                redis_client = None
         ttl_store_override = config.get("_ttl_store")
         degraded_state = False
         below_threshold_count = 0
         cooldown_suppressed_count = 0
-        candidates: List[Dict[str, Any]] = []
+        eligible: List[Dict[str, Any]] = []
 
         for g in groups.values():
-            sev_match = g["severity"] in severity_bypass
+            sev_match = g["severity"] in severity_bypass or g["rule_bypass"]
             if g["count"] < min_repeat_count and not sev_match:
                 below_threshold_count += g["count"]
                 continue
-
-            scoped_key = f"stream_gate:{customer_id}:{workflow_id}:{g['fingerprint']}"
-            if ttl_store_override is not None:
-                acquired = ttl_store_override.try_acquire_cooldown(scoped_key, cooldown_ttl)
-                was_degraded = False
-            else:
-                acquired, was_degraded = await _try_acquire_cooldown(redis_client, scoped_key, cooldown_ttl)
-
-            if was_degraded:
-                degraded_state = True
-            if not acquired:
-                cooldown_suppressed_count += g["count"]
-                continue
-
-            candidates.append({
+            eligible.append({
                 "fingerprint": g["fingerprint"],
                 "service": g["group_keys"].get("service", ""),
                 "error_code": g["group_keys"].get("error_code", ""),
@@ -347,10 +359,28 @@ class StreamGateNode(BaseNode):
                 "sample_events": g["sample_events"],
             })
 
-        # Prioritize highest severity, then highest repeat count; enforce hard LLM cap
-        candidates.sort(key=lambda x: (x["severity_rank"], x["count"]), reverse=True)
-        incidents = candidates[:max_incidents]
-        capped_count = max(0, len(candidates) - len(incidents))
+        # Prioritize highest severity/priority, then highest repeat count.
+        eligible.sort(key=lambda x: (x["severity_rank"], x["count"]), reverse=True)
+        incidents: List[Dict[str, Any]] = []
+        capped_count = 0
+
+        for cand in eligible:
+            if len(incidents) >= max_incidents:
+                capped_count += 1
+                continue
+            scoped_key = f"stream_gate:{customer_id}:{workflow_id}:{cand['fingerprint']}"
+            if ttl_store_override is not None:
+                acquired = ttl_store_override.try_acquire_cooldown(scoped_key, cooldown_ttl)
+                was_degraded = False
+            else:
+                acquired, was_degraded = await _try_acquire_cooldown(redis_client, scoped_key, cooldown_ttl)
+
+            if was_degraded:
+                degraded_state = True
+            if not acquired:
+                cooldown_suppressed_count += cand["count"]
+                continue
+            incidents.append(cand)
 
         input_count = len(raw_events)
         suppressed_count = filtered_noise_count + below_threshold_count + cooldown_suppressed_count + sum(
@@ -374,6 +404,7 @@ class StreamGateNode(BaseNode):
             "schema_version": "1.0",
             "passed": passed,
             "incidents": incidents,
+            "groups": incidents,
             "incident_count": len(incidents),
             "input_event_count": input_count,
             "filtered_noise_count": filtered_noise_count,

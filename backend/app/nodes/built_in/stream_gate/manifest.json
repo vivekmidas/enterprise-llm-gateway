@@ -1,9 +1,9 @@
 {
     "name": "stream_gate",
-    "label": "Stream Filter & Dedup Gate",
+    "label": "Event Filter & Dedup Gate",
     "node_type": "NODE",
-    "description": "Reusable deterministic rule-filter, sliding-window deduplicator, and anomaly/threshold gate. Suppresses noise and collapses alert storms before invoking an LLM Agent.",
-    "version": "1.0.0",
+    "description": "Generic rule filter, deduplicator, and cooldown gate for any high-volume event stream (logs, webhooks, alerts, social feeds, finance, inventory). Collapses floods before invoking an LLM Agent.",
+    "version": "1.1.0",
     "category": "events",
     "group": "Flow Control",
     "icon": "filter",
@@ -16,10 +16,10 @@
         {
             "key": "group_by_fields",
             "type": "string",
-            "label": "Dedup Group-By Fields (comma-separated)",
+            "label": "Group By Fields (comma-separated)",
             "default": "service,error_code",
             "required": true,
-            "description": "Fields used to compute the incident deduplication fingerprint."
+            "description": "Event fields hashed together to deduplicate repeats (e.g. 'service,error_code', 'sku,warehouse', or 'source,event_type')."
         },
         {
             "key": "drop_rules_json",
@@ -27,15 +27,39 @@
             "label": "Drop Rules (JSON list)",
             "default": "[{\"field\": \"level\", \"op\": \"in\", \"value\": [\"DEBUG\", \"INFO\"]}]",
             "required": false,
-            "description": "Deterministic rules dropping noise before grouping. Supported ops: eq, neq, in, not_in, contains, regex, gte, lte."
+            "description": "Events matching any rule are dropped before grouping. Supported ops: eq, neq, in, not_in, contains, regex, gte, lte."
         },
         {
             "key": "keep_rules_json",
             "type": "textarea",
-            "label": "Keep Rules (JSON list, optional)",
+            "label": "Match / Keep Rules (JSON list, optional)",
             "default": "[]",
             "required": false,
-            "description": "If non-empty, only events matching at least one rule are kept."
+            "description": "If non-empty, only events matching at least one rule pass through (e.g. [{\"field\": \"status\", \"op\": \"contains\", \"value\": \"error\"}])."
+        },
+        {
+            "key": "priority_field",
+            "type": "string",
+            "label": "Priority Field Name (optional)",
+            "default": "",
+            "required": false,
+            "description": "Optional field used to rank groups and check bypass values (blank auto-checks severity, level, priority)."
+        },
+        {
+            "key": "bypass_rules_json",
+            "type": "textarea",
+            "label": "Immediate Bypass Rules (JSON list, optional)",
+            "default": "[]",
+            "required": false,
+            "description": "Events matching any rule skip Min Repeat Count and pass immediately (e.g. [{\"field\": \"amount\", \"op\": \"gte\", \"value\": 10000}])."
+        },
+        {
+            "key": "severity_bypass_values",
+            "type": "string",
+            "label": "Immediate Bypass Values (comma-separated)",
+            "default": "critical,sev1,fatal",
+            "required": false,
+            "description": "Priority-field values that skip Min Repeat Count immediately (e.g. 'critical,urgent,fatal')."
         },
         {
             "key": "min_repeat_count",
@@ -43,46 +67,38 @@
             "label": "Min Repeat Count to Trigger",
             "default": 3,
             "required": false,
-            "description": "Minimum occurrences inside the batch/window required to pass the gate (unless severity bypass matches)."
-        },
-        {
-            "key": "severity_bypass_values",
-            "type": "string",
-            "label": "Severity Bypass Values (comma-separated)",
-            "default": "critical,sev1,fatal",
-            "required": false,
-            "description": "Events matching any of these severity/level values bypass min_repeat_count immediately."
+            "description": "Minimum matching events per group inside the batch required before promoting downstream (unless bypassed)."
         },
         {
             "key": "cooldown_ttl_seconds",
             "type": "number",
-            "label": "Cooldown Suppression TTL (s)",
+            "label": "Cooldown Window (seconds)",
             "default": 300,
             "required": false,
-            "description": "Suppresses duplicate incidents with the same tenant-scoped fingerprint inside this window."
+            "description": "After a group is promoted, suppress duplicate promotions with the same tenant-scoped key for this many seconds (0 disables cooldown)."
         },
         {
             "key": "max_incidents_per_batch",
             "type": "number",
-            "label": "Max Incidents Per Batch (LLM Cap)",
+            "label": "Max Groups Per Batch (LLM Cap)",
             "default": 10,
             "required": false,
-            "description": "Hard cap on incidents emitted downstream to protect LLM token budgets."
+            "description": "Hard cap on deduplicated groups sent downstream per batch to protect LLM token budgets."
         },
         {
             "key": "max_samples_per_incident",
             "type": "number",
-            "label": "Sample Events Kept Per Incident",
+            "label": "Sample Events Kept Per Group",
             "default": 3,
             "required": false,
-            "description": "Maximum representative events attached to each collapsed incident."
+            "description": "Maximum representative raw events attached to each collapsed group."
         }
     ],
     "system_properties": [],
     "input_contract": {
         "version": "1.0",
         "rules": [
-            {"field_name": "events", "field_type": "array", "required": true, "description": "Incoming batch of event objects from stream_consumer_trigger or upstream node."}
+            {"field_name": "events", "field_type": "array", "required": true, "description": "Incoming batch of event objects from any streaming listener or upstream node."}
         ],
         "additional_fields": true
     },
@@ -92,6 +108,7 @@
             {"field_name": "schema_version", "field_type": "string", "required": true},
             {"field_name": "passed", "field_type": "boolean", "required": true},
             {"field_name": "incidents", "field_type": "array", "required": true},
+            {"field_name": "groups", "field_type": "array", "required": false},
             {"field_name": "incident_count", "field_type": "number", "required": true},
             {"field_name": "input_event_count", "field_type": "number", "required": true},
             {"field_name": "filtered_noise_count", "field_type": "number", "required": true},

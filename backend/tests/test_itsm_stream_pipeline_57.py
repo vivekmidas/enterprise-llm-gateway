@@ -114,6 +114,7 @@ async def test_stream_gate_collapses_alert_storm_and_isolates_tenants():
         "severity_bypass_values": "critical,sev1,fatal",
         "cooldown_ttl_seconds": 300,
         "max_incidents_per_batch": 10,
+        "_ttl_store": _LOCAL_TTL_STORE,
     }
 
     events = _payload(batch)["events"]
@@ -303,6 +304,7 @@ async def test_end_to_end_pipeline_handover_to_agent_and_hitl_gate():
                 "drop_rules_json": '[{"field": "level", "op": "in", "value": ["DEBUG", "INFO"]}]',
                 "min_repeat_count": 3,
                 "severity_bypass_values": "critical,sev1,fatal",
+                "_ttl_store": _LOCAL_TTL_STORE,
             },
         )
     )
