@@ -93,6 +93,24 @@ criteria:
     runner: cucumber
     test_ids: ["@journey @workflow-designer @feature:workflow-builder"]
 
+  - id: WF-SCHED-GEN-001
+    domain: workflow-builder
+    persona: workflow_designer
+    criticality: important
+    polarity: positive
+    summary: Generate valid interval and cron schedules from plain English with next-run preview on Scheduler Trigger
+    runner: playwright
+    test_ids: ["e2e/specs/workflow-designer/scheduler-generator.spec.ts"]
+
+  - id: WF-SCHED-GEN-002
+    domain: workflow-builder
+    persona: workflow_designer
+    criticality: important
+    polarity: negative
+    summary: Reject unrecognized schedule phrases inline, disable Apply, and keep PropertiesPanel open on Escape
+    runner: playwright
+    test_ids: ["e2e/specs/workflow-designer/scheduler-generator.spec.ts"]
+
   - id: KB-001
     domain: knowledge
     persona: tenant_user

@@ -98,3 +98,13 @@ sequenceDiagram
 *   **Metadata Logging:** Execution logs and traces store the active trigger details.
 *   **Contract Enforcement:** Missing fields on invoke lead to immediate validation failure.
 *   **Test Suite:** Unit and integration tests verify the execution paths.
+
+---
+
+## 6. Scheduler Expression Generator (`STORY-SCHED-GEN-001`)
+
+*   **Scope:** Client-side, rule-based natural-language schedule generator attached to the `cron_expression` field of `scheduler_agent` inside `PropertiesPanel.tsx` (`ScheduleGeneratorModal.tsx` + `frontend/lib/scheduleGenerator.ts`).
+*   **Behavior:** Parses plain English (and raw 5-field cron) offline into backend-compatible `cron`, `interval`, or `once` property updates with a human-readable summary and next 5 run times in the node's IANA timezone.
+*   **Validation:** Unrecognized or unsupported phrases (e.g., combining day-of-month with weekday, `"last day of month"`, or non-grid multi-times) return an inline error and disable **Apply Schedule** rather than guessing.
+*   **Atomic Apply & Keyboard UX:** Clicking **Apply Schedule** updates `schedule_mode` and its companion field(s) in one update. Pressing `Escape` inside the generator dialog closes only the nested dialog.
+*   **Coverage:** Mapped in `qa/coverage-matrix.yaml` (`WF-SCHED-GEN-001`, `WF-SCHED-GEN-002`) → `e2e/specs/workflow-designer/scheduler-generator.spec.ts`.
