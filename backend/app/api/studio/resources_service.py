@@ -773,7 +773,12 @@ async def list_v2_tools(
     if parent_resource_id:
         stmt = stmt.where(TenantToolDB.parent_resource_id == parent_resource_id)
     if category_id:
-        stmt = stmt.where(TenantToolDB.category_id == category_id)
+        stmt = stmt.join(
+            TenantNodeConfigDB,
+            TenantToolDB.parent_resource_id == TenantNodeConfigDB.id,
+        ).where(
+            func.coalesce(TenantToolDB.category_id, TenantNodeConfigDB.category_id) == category_id
+        )
     if base_node_name:
         stmt = stmt.where(
             TenantToolDB.parent_resource_id.in_(
@@ -798,7 +803,6 @@ async def list_v2_tools(
     ).mappings().all()
 
     res_ids = list({r["parent_resource_id"] for r in rows})
-    cat_ids = list({r["category_id"] for r in rows if r["category_id"]})
     author_ids = list({r["author_id"] for r in rows if r["author_id"]})
     tool_ids = [r["id"] for r in rows]
 
@@ -811,10 +815,19 @@ async def list_v2_tools(
                     TenantNodeConfigDB.slug,
                     TenantNodeConfigDB.name,
                     TenantNodeConfigDB.base_node_name,
+                    TenantNodeConfigDB.category_id,
                 ).where(TenantNodeConfigDB.id.in_(res_ids))
             )
         ).mappings().all()
         res_map = {r["id"]: dict(r) for r in r_rows}
+
+    cat_ids = list(
+        {
+            r["category_id"] or res_map.get(r["parent_resource_id"], {}).get("category_id")
+            for r in rows
+        }
+        - {None}
+    )
 
     cat_map: Dict[str, str] = {}
     if cat_ids:
@@ -850,6 +863,9 @@ async def list_v2_tools(
     items = []
     for r in rows:
         parent = res_map.get(r["parent_resource_id"], {})
+        own_cat_id = r["category_id"]
+        parent_cat_id = parent.get("category_id")
+        effective_cat_id = own_cat_id or parent_cat_id
         items.append(
             TenantToolSummary(
                 id=r["id"],
@@ -858,8 +874,9 @@ async def list_v2_tools(
                 parent_resource_slug=parent.get("slug"),
                 parent_resource_name=parent.get("name"),
                 base_node_name=parent.get("base_node_name"),
-                category_id=r["category_id"],
-                category_label=cat_map.get(r["category_id"]) if r["category_id"] else None,
+                category_id=effective_cat_id,
+                category_label=cat_map.get(effective_cat_id) if effective_cat_id else None,
+                category_inherited=(own_cat_id is None and bool(parent_cat_id)),
                 slug=r["slug"],
                 name=r["name"],
                 description=r["description"],
@@ -954,7 +971,8 @@ async def create_v2_tool(
     tool = TenantToolDB(
         customer_id=tenant_id,
         parent_resource_id=parent["id"],
-        category_id=payload.category_id or parent["category_id"],
+        # Keep NULL when unset so tools live-inherit category changes from parent Tier-1 Resource.
+        category_id=payload.category_id or None,
         slug=slug,
         name=payload.name.strip(),
         description=payload.description,
@@ -1033,15 +1051,19 @@ async def get_v2_tool(
                 TenantNodeConfigDB.slug,
                 TenantNodeConfigDB.name,
                 TenantNodeConfigDB.base_node_name,
+                TenantNodeConfigDB.category_id,
             ).where(TenantNodeConfigDB.id == row["parent_resource_id"])
         )
     ).mappings().first()
 
+    own_cat_id = row["category_id"]
+    parent_cat_id = parent["category_id"] if parent else None
+    effective_cat_id = own_cat_id or parent_cat_id
     cat_label = None
-    if row["category_id"]:
+    if effective_cat_id:
         cat_row = (
             await db.execute(
-                select(CategoryDB.label, CategoryDB.group).where(CategoryDB.id == row["category_id"])
+                select(CategoryDB.label, CategoryDB.group).where(CategoryDB.id == effective_cat_id)
             )
         ).first()
         if cat_row:
@@ -1103,8 +1125,9 @@ async def get_v2_tool(
         parent_resource_slug=parent["slug"] if parent else None,
         parent_resource_name=parent["name"] if parent else None,
         base_node_name=parent["base_node_name"] if parent else None,
-        category_id=row["category_id"],
+        category_id=effective_cat_id,
         category_label=cat_label,
+        category_inherited=(own_cat_id is None and bool(parent_cat_id)),
         slug=row["slug"],
         name=row["name"],
         description=row["description"],
@@ -1159,8 +1182,8 @@ async def update_v2_tool(
         tool.name = payload.name.strip()
     if payload.description is not None:
         tool.description = payload.description
-    if payload.category_id is not None:
-        tool.category_id = payload.category_id
+    if "category_id" in payload.model_fields_set:
+        tool.category_id = payload.category_id or None
     if payload.visibility is not None:
         tool.visibility = payload.visibility
     if payload.lifecycle_status is not None:

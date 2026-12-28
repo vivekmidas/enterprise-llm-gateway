@@ -31,16 +31,45 @@ async def save_workflow(definition: WorkflowDefinition, customer_id: Optional[st
 
     result = await save_workflow_to_store(definition, customer_id=customer_id)
     
-    # Pre-compile and cache graph if the workflow is enabled on publish/edit
+    # Pre-compile and cache graph if the workflow is enabled on publish/edit,
+    # and keep live trigger tasks (e.g. scheduler_agent) synced with is_enabled.
     if definition.is_enabled:
         try:
             await get_compiled_workflow(definition.id, str(definition.version))
             logger.info("workflow_graph_cached_on_save", workflow_id=definition.id)
         except Exception as ce:
             logger.error("failed_to_cache_workflow_on_save", workflow_id=definition.id, error=str(ce))
+        try:
+            await activate_workflow(definition)
+        except Exception as ae:
+            logger.error("failed_to_activate_workflow_on_save", workflow_id=definition.id, error=str(ae))
+    else:
+        try:
+            await deactivate_workflow(definition)
+        except Exception as de:
+            logger.error("failed_to_deactivate_workflow_on_save", workflow_id=definition.id, error=str(de))
     
     logger.info("workflow_save_completed", workflow_id=definition.id, user_id=definition.user_id)
     return result
+
+async def deactivate_workflow(workflow: WorkflowDefinition):
+    """
+    Cancels/unregisters background trigger listeners (e.g. scheduler_agent tasks)
+    for a workflow when disabled or deleted.
+    """
+    from app.nodes.registry import NodesRegistry
+    from app.nodes.base import TriggerNode
+    workflow_config = workflow.model_dump()
+    nodes = workflow_config.get("nodes_structure") or (workflow_config.get("definition") or {}).get("nodes") or []
+    for node in nodes:
+        node_data = node.get("data", {})
+        node_props = node_data.get("properties") or {}
+        node_type = str(node_props.get("node_type") or node_data.get("node_type") or node.get("type") or "").lower()
+        agent_name = node_data.get("name") or node.get("name")
+        agent = NodesRegistry.get_node(agent_name)
+        if node_type.upper() in {"TRIGGER"} or isinstance(agent, TriggerNode):
+            if agent and hasattr(agent, "deactivate"):
+                await agent.deactivate(node["id"])
 
 async def activate_workflow(workflow: WorkflowDefinition):
     """
@@ -51,14 +80,15 @@ async def activate_workflow(workflow: WorkflowDefinition):
     from app.nodes.base import TriggerNode
     logger.info("activating workflows", name=__name__)
     workflow_config = workflow.model_dump()
-    for node in workflow_config.get("nodes_structure", []):
-        logger.info("activating workflow", workflow_id=workflow_config.get("id"), node_count=workflow_config.get("nodes_structure").__len__())
+    nodes = workflow_config.get("nodes_structure") or (workflow_config.get("definition") or {}).get("nodes") or []
+    for node in nodes:
+        logger.info("activating workflow", workflow_id=workflow_config.get("id"), node_count=len(nodes))
         node_data = node.get("data", {})
         node_props =  node_data.get("properties") or {}
         n_type = node.get("type", "agent") or "agent"
         
         # Identify functional node type (Trigger/Start)
-        node_type = str(node_props.get("node_type") or node.get("type") or "").lower()
+        node_type = str(node_props.get("node_type") or node_data.get("node_type") or node.get("type") or "").lower()
         agent_name = node_data.get("name") or node.get("name")
         agent = NodesRegistry.get_node(agent_name)
         
@@ -162,6 +192,13 @@ async def sync_workflows_runnability(db: AsyncSession) -> None:
 async def delete_workflow(workflow_id: str, version: Optional[str] = None, client_id: Optional[str] = None) -> bool:
     """Public service method to delete workflow"""
     logger.info("delete_workflow_request", workflow_id=workflow_id, version=version, tenant_id=client_id)
+    wf = await load_workflow_from_store(workflow_id, version)
+    if client_id is not None and wf.customer_id is not None and str(wf.customer_id) != str(client_id):
+        raise HTTPException(status_code=403, detail="Access denied: workflow belongs to another tenant")
+    try:
+        await deactivate_workflow(wf)
+    except Exception as de:
+        logger.warning("failed_to_deactivate_workflow_on_delete", workflow_id=workflow_id, error=str(de), exc_info=True)
     return await delete_workflow_from_store(workflow_id, version)
 
 
@@ -552,27 +589,60 @@ def get_routing_decisions(trace_id: str) -> List[Dict[str, Any]]:
 
 async def populate_execution_cache(trace_id: str, customer_id: Optional[str], workflow_id: Optional[str]):
     """Pre-fetch and cache all required db models for the execution to avoid queries inside node wrapper."""
-    from app.models.db_models import CustomerNodeDB, WorkflowNodePropertyDB
-    
+    from app.models.db_models import (
+        CustomerNodeDB,
+        TenantNodeConfigDB,
+        TenantToolDB,
+        ToolVersionDB,
+        WorkflowNodePropertyDB,
+    )
+
     customer_nodes = {}
+    node_configs = {}
+    tenant_tools = {}
+    tool_versions = {}
     workflow_properties = {}
-    
+
     async with AsyncSessionLocal() as session:
         if customer_id is not None:
             stmt = select(CustomerNodeDB).where(CustomerNodeDB.customer_id == customer_id)
             res = await session.execute(stmt)
             for row in res.scalars():
                 customer_nodes[row.node_name] = row
-                
+
+            cfg_res = await session.execute(
+                select(TenantNodeConfigDB).where(TenantNodeConfigDB.customer_id == customer_id)
+            )
+            for row in cfg_res.scalars():
+                node_configs[row.id] = row
+
+            tool_res = await session.execute(
+                select(TenantToolDB).where(TenantToolDB.customer_id == customer_id)
+            )
+            tool_ids = []
+            for row in tool_res.scalars():
+                tenant_tools[row.id] = row
+                tool_ids.append(row.id)
+
+            if tool_ids:
+                ver_res = await session.execute(
+                    select(ToolVersionDB).where(ToolVersionDB.tool_id.in_(tool_ids))
+                )
+                for row in ver_res.scalars():
+                    tool_versions[(row.tool_id, int(row.version_number))] = row
+
         if workflow_id:
             stmt = select(WorkflowNodePropertyDB).where(WorkflowNodePropertyDB.workflow_id == workflow_id)
             res = await session.execute(stmt)
             for row in res.scalars():
                 workflow_properties[row.agent_node_id] = row
-                
+
     _db_cache[trace_id] = {
         "customer_nodes": customer_nodes,
-        "workflow_properties": workflow_properties
+        "node_configs": node_configs,
+        "tenant_tools": tenant_tools,
+        "tool_versions": tool_versions,
+        "workflow_properties": workflow_properties,
     }
 
 async def get_or_populate_cache(trace_id: str, customer_id: Optional[str], workflow_id: Optional[str]):
@@ -591,6 +661,7 @@ def create_node_execution_wrapper(
     node_id: str,
     agent_config: Dict[str, Any],
     node_label: Optional[str] = None,
+    node_binding: Optional[Dict[str, Any]] = None,
 ):
     """
     Standardized node execution wrapper.
@@ -640,76 +711,93 @@ def create_node_execution_wrapper(
                 elif hasattr(agent_config, "id"):
                     workflow_id = agent_config.id
 
-                # Resolve DB config using execution cache
+                # Resolve DB config using execution cache (Single SOT: EPIC-RESOURCE-001)
                 db_cache_data = await get_or_populate_cache(state.trace_id, customer_id, workflow_id)
-                cust_node = db_cache_data["customer_nodes"].get(agent_name)
+                binding = node_binding or {}
+                tool_id = binding.get("tool_id")
+                node_config_id = binding.get("node_config_id") or binding.get("resource_id")
+                pinned_version = binding.get("pinned_version_number")
+                base_node_name = binding.get("base_node_name") or agent_name
+
+                cust_node = db_cache_data["customer_nodes"].get(base_node_name)
                 wf_node_prop = db_cache_data["workflow_properties"].get(node_id)
 
                 if customer_id is not None:
                     if not cust_node or not cust_node.is_enabled:
-                        raise ValueError(f"Workflow execution halted: Node '{agent_name}' is disabled or not assigned to the customer.")
-                    # STORY-AGENT-002: Parent Base Node entitlement cascade + credential inheritance
-                    parent_base_name = getattr(agent, "parent_node_name", None) if getattr(agent, "is_configured_tool", False) else None
-                    if parent_base_name:
-                        parent_cn = db_cache_data["customer_nodes"].get(parent_base_name)
-                        if not parent_cn or not parent_cn.is_enabled:
-                            raise ValueError(
-                                f"Workflow execution halted: Parent Base Tool '{parent_base_name}' for tool '{agent_name}' is disabled or not assigned to the customer."
-                            )
+                        raise ValueError(
+                            f"Workflow execution halted: Base Node '{base_node_name}' is disabled or not assigned to the customer."
+                        )
+
+                def _parse_json_dict(raw: Any) -> Dict[str, Any]:
+                    if isinstance(raw, str):
+                        try:
+                            raw = json.loads(raw)
+                        except Exception:
+                            return {}
+                    return dict(raw) if isinstance(raw, dict) else {}
 
                 # ==============================================================================
-                # PROPERTIES RESOLUTION ORDER: WORKFLOW_NODE_PROPERTIES > NODE_PROPERTIES > SYSTEM_LEVEL_PROPERTIES
-                # EPIC-NLP-001 / STORY-NLP-SPACY-003: For nlp_query_analyzer, customer_nodes
-                # only gates `is_enabled`; NLP configs resolve strictly from workflow_node_properties.
+                # SINGLE-SOT PROPERTY RESOLUTION (EPIC-RESOURCE-001, zero legacy fallback):
+                #   Base Node defaults < TenantNodeConfig.system_properties
+                #   < ToolVersion.locked_functional_config < WorkflowNodeProperty (narrowing only)
                 # ==============================================================================
                 effective_config = dict(node_config or {})
-                # EPIC-LLM-001: Protect locked system_properties from CustomerNodeDB overrides as well,
-                # allowing only user_properties and explicitly `tenant_editable` system keys (e.g. llm_profile_id).
-                from app.nodes.properties import get_tenant_editable_system_keys, property_entries_to_dict
-                raw_node_def = agent.get_node_definition() if hasattr(agent, "get_node_definition") else {}
-                tenant_editable_sys_keys = get_tenant_editable_system_keys(raw_node_def.get("system_properties"))
+                from app.nodes.properties import property_entries_to_dict
                 sys_props_map = property_entries_to_dict(getattr(agent, "system_properties", None))
                 user_props_map = property_entries_to_dict(getattr(agent, "user_properties", None))
                 sys_only_keys = set(sys_props_map.keys()) - set(user_props_map.keys())
-                locked_sys_keys = sys_only_keys - tenant_editable_sys_keys
+                locked_keys = set(sys_only_keys)
 
-                parent_base_name = getattr(agent, "parent_node_name", None) if getattr(agent, "is_configured_tool", False) else None
-                parent_cn = db_cache_data["customer_nodes"].get(parent_base_name) if (parent_base_name and customer_id is not None) else None
-                for cn_source in (parent_cn, cust_node):
-                    if cn_source and cn_source.properties and agent_name != "nlp_query_analyzer":
-                        cust_props = cn_source.properties
-                        if isinstance(cust_props, str):
-                            try:
-                                cust_props = json.loads(cust_props)
-                            except Exception:
-                                cust_props = {}
-                        if isinstance(cust_props, dict):
-                            safe_cust_props = {
-                                k: v for k, v in cust_props.items()
-                                if k not in locked_sys_keys and v != "••••••••"
-                            }
-                            effective_config.update(safe_cust_props)
+                if tool_id:
+                    t_row = db_cache_data.get("tenant_tools", {}).get(tool_id)
+                    if not t_row or not t_row.is_enabled:
+                        raise ValueError(
+                            f"Workflow execution halted: Tool '{tool_id}' is missing, disabled, or not owned by this tenant."
+                        )
+                    parent_cfg = db_cache_data.get("node_configs", {}).get(t_row.parent_resource_id)
+                    if not parent_cfg or not parent_cfg.is_enabled:
+                        raise ValueError(
+                            f"Workflow execution halted: Parent Node Config for tool '{t_row.slug}' is missing or disabled."
+                        )
+                    target_ver = int(pinned_version or t_row.active_version_number)
+                    ver_row = db_cache_data.get("tool_versions", {}).get((tool_id, target_ver))
+                    if not ver_row:
+                        raise ValueError(
+                            f"Workflow execution halted: Tool '{t_row.slug}' version v{target_ver} not found."
+                        )
+                    parent_sys_props = _parse_json_dict(parent_cfg.system_properties)
+                    for k, v in parent_sys_props.items():
+                        if v != "••••••••":
+                            effective_config[k] = v
+                            locked_keys.add(k)
+                    tool_locked_props = _parse_json_dict(ver_row.locked_functional_config)
+                    for k, v in tool_locked_props.items():
+                        if k not in locked_keys and v != "••••••••":
+                            effective_config[k] = v
+                            locked_keys.add(k)
+                elif node_config_id:
+                    cfg_row = db_cache_data.get("node_configs", {}).get(node_config_id)
+                    if not cfg_row or not cfg_row.is_enabled:
+                        raise ValueError(
+                            f"Workflow execution halted: Node Config '{node_config_id}' is missing, disabled, or not owned by this tenant."
+                        )
+                    if cfg_row.resource_mode != "RUNNABLE":
+                        raise ValueError(
+                            f"Workflow execution halted: Node Config '{cfg_row.slug}' is BASE_ONLY and cannot be executed directly in a workflow."
+                        )
+                    cfg_sys_props = _parse_json_dict(cfg_row.system_properties)
+                    for k, v in cfg_sys_props.items():
+                        if v != "••••••••":
+                            effective_config[k] = v
+                            locked_keys.add(k)
 
                 if wf_node_prop and wf_node_prop.properties:
-                    wf_props = wf_node_prop.properties
-                    if isinstance(wf_props, str):
-                        try:
-                            wf_props = json.loads(wf_props)
-                        except Exception:
-                            wf_props = {}
-                    if isinstance(wf_props, dict):
-                        # ======================================================
-                        # BLOCK COMMENT: PROTECT SYSTEM-ONLY PROPERTIES AT RUNTIME
-                        # Reference: EPIC-NODE-SOT-001 / STORY-MANIFEST-LOCK-001
-                        # Description:
-                        #     Prevents workflow instance overrides from mutating
-                        #     system_properties keys not declared in user_properties.
-                        # ======================================================
-                        safe_wf_props = {
-                            k: v for k, v in wf_props.items()
-                            if k not in sys_only_keys and v != "••••••••"
-                        }
-                        effective_config.update(safe_wf_props)
+                    wf_props = _parse_json_dict(wf_node_prop.properties)
+                    safe_wf_props = {
+                        k: v for k, v in wf_props.items()
+                        if k not in locked_keys and v != "••••••••"
+                    }
+                    effective_config.update(safe_wf_props)
                 # ==============================================================================
 
                 # ==============================================================================
@@ -975,23 +1063,31 @@ def build_workflow_graph(agent_config: Dict[str, Any], entry_targets: Optional[L
             node_type = "NODE"
 
         agent_name = node_data.get("name") or node.get("name")
-        if not agent_name and raw_type == "LLM":
-            agent_name = "llm_node" 
-            
+        base_node_name = node_data.get("base_node_name") or agent_name
+        if not base_node_name and raw_type == "LLM":
+            base_node_name = "llm_node"
+            agent_name = "llm_node"
+
         from app.nodes.registry import NodesRegistry
-        agent = NodesRegistry.get_node(agent_name)
+        agent = NodesRegistry.get_node(base_node_name)
         if not agent:
-            logger.error("building_workflow_graph:agent_not_found in nodes_registry, passing thru as empty agent", agent_name=agent_name)
+            logger.error("building_workflow_graph:agent_not_found in nodes_registry, passing thru as empty agent", agent_name=base_node_name)
             from app.nodes.base import BaseNode, NodeOutput
             class PassthroughNode(BaseNode):
                 async def execute(self, inp): 
                     return NodeOutput(trace_id=inp.trace_id, data=inp.data)
                 async def init(self): pass
                 async def validate_input(self, inp): return None
-            agent = PassthroughNode(name=agent_name or "passthrough")
+            agent = PassthroughNode(name=base_node_name or "passthrough")
 
         node_config = node_props or {}
         canvas_label = node_data.get("label") or node.get("label")
+        node_binding = {
+            "tool_id": node_data.get("tool_id"),
+            "node_config_id": node_data.get("node_config_id") or node_data.get("resource_id"),
+            "pinned_version_number": node_data.get("pinned_version_number"),
+            "base_node_name": base_node_name,
+        }
 
         node_wrapper = create_node_execution_wrapper(
             agent,
@@ -999,6 +1095,7 @@ def build_workflow_graph(agent_config: Dict[str, Any], entry_targets: Optional[L
             node_id=agent_node_id,
             agent_config=agent_config,
             node_label=canvas_label,
+            node_binding=node_binding,
         )
         logger.info("building_workflow_graph:adding_node_to_graph", agent_node_id=agent_node_id, agent_name=agent_name, tenant_id=agent_config.get("customer_id"),version=agent_config.get("version"),workflow_id=agent_config.get("id"))
     
@@ -1102,20 +1199,21 @@ async def discover_and_compile_workflow(workflow_id: str, version: Optional[str]
     4. Compile graph
     5. Cache compiled workflow details
     """
-    from app.models.db_models import CustomerNodeDB
+    from app.models.db_models import CustomerNodeDB, TenantNodeConfigDB, TenantToolDB
     from app.nodes.registry import NodesRegistry
-    
+
     logger.info("discovering_and_compiling_workflow", workflow_id=workflow_id, version=version, tenant_id=customer_id)
     workflow_def = await load_workflow_from_store(workflow_id, version, customer_id)
     agent_config = workflow_def.model_dump()
-    #customer_id = agent_config.get("customer_id")
     nodes_raw = agent_config.get("nodes_structure", [])
 
     # Get registered node names
     registered_node_names = set(NodesRegistry._nodes.keys())
 
-    # Get enabled nodes for this customer if customer_id exists
+    # Get tenant entitlements and v2 Node Configs / Tools (Single SOT: EPIC-RESOURCE-001)
     customer_nodes = {}
+    node_configs = {}
+    tenant_tools = {}
     if customer_id is not None:
         async with AsyncSessionLocal() as session:
             stmt = select(CustomerNodeDB).where(CustomerNodeDB.customer_id == customer_id)
@@ -1123,38 +1221,70 @@ async def discover_and_compile_workflow(workflow_id: str, version: Optional[str]
             for row in res.scalars():
                 customer_nodes[row.node_name] = row
 
+            cfg_res = await session.execute(
+                select(TenantNodeConfigDB).where(TenantNodeConfigDB.customer_id == customer_id)
+            )
+            for row in cfg_res.scalars():
+                node_configs[row.id] = row
+
+            tool_res = await session.execute(
+                select(TenantToolDB).where(TenantToolDB.customer_id == customer_id)
+            )
+            for row in tool_res.scalars():
+                tenant_tools[row.id] = row
+
     for node in nodes_raw:
         node_data = node.get("data", {})
         agent_name = node_data.get("name") or node.get("name")
-        if not agent_name:
+        tool_id = node_data.get("tool_id")
+        node_config_id = node_data.get("node_config_id") or node_data.get("resource_id")
+        base_node_name = node_data.get("base_node_name") or agent_name
+        if not base_node_name:
             raw_type = str(node_data.get("node_type") or node.get("type") or "NODE").upper()
             if raw_type == "LLM":
-                agent_name = "llm_node"
+                base_node_name = "llm_node"
 
         raw_type = str(node_data.get("node_type") or node.get("type") or "NODE").upper()
         is_trigger_or_conditional = raw_type in {"START", "TRIGGER", "CONDITION", "CONDITIONAL"} or agent_name == "Start"
 
-        if agent_name and not is_trigger_or_conditional:
-            # 1. Executable check
-            if agent_name not in registered_node_names:
-                logger.error("node_not_executable", agent_name=agent_name, workflow_id=workflow_id)
-                raise ValueError(f"Workflow compilation failed: Node '{agent_name}' is not registered or executable.")
-
-            # 2. Enabled check (with STORY-AGENT-002 parent Base Node cascade)
+        if base_node_name and not is_trigger_or_conditional:
+            # 1. Validate v2 binding (Tier-2 Tool or RUNNABLE Tier-1 Node Config)
             if customer_id is not None:
-                cust_node = customer_nodes.get(agent_name)
-                if not cust_node or not cust_node.is_enabled:
-                    logger.error("node_disabled_for_customer", agent_name=agent_name, tenant_id=customer_id, workflow_id=workflow_id)
-                    raise ValueError(f"Workflow compilation failed: Node '{agent_name}' is disabled or not assigned to the customer.")
-                reg_agent = NodesRegistry.get_node(agent_name)
-                if reg_agent and getattr(reg_agent, "is_configured_tool", False) and getattr(reg_agent, "parent_node_name", None):
-                    p_name = str(reg_agent.parent_node_name)
-                    p_cn = customer_nodes.get(p_name)
-                    if not p_cn or not p_cn.is_enabled:
-                        logger.error("parent_base_node_disabled_for_customer", agent_name=agent_name, parent_node=p_name, tenant_id=customer_id, workflow_id=workflow_id)
+                if tool_id:
+                    t_row = tenant_tools.get(tool_id)
+                    if not t_row or not t_row.is_enabled:
                         raise ValueError(
-                            f"Workflow compilation failed: Parent Base Tool '{p_name}' for tool '{agent_name}' is disabled or not assigned to the customer."
+                            f"Workflow compilation failed: Tool '{tool_id}' is missing, disabled, or not owned by this tenant."
                         )
+                    p_cfg = node_configs.get(t_row.parent_resource_id)
+                    if not p_cfg or not p_cfg.is_enabled:
+                        raise ValueError(
+                            f"Workflow compilation failed: Parent Node Config for tool '{t_row.slug}' is missing or disabled."
+                        )
+                    base_node_name = p_cfg.base_node_name
+                elif node_config_id:
+                    cfg_row = node_configs.get(node_config_id)
+                    if not cfg_row or not cfg_row.is_enabled:
+                        raise ValueError(
+                            f"Workflow compilation failed: Node Config '{node_config_id}' is missing, disabled, or not owned by this tenant."
+                        )
+                    if cfg_row.resource_mode != "RUNNABLE":
+                        raise ValueError(
+                            f"Workflow compilation failed: Node Config '{cfg_row.slug}' is BASE_ONLY and cannot be used directly in a DAG."
+                        )
+                    base_node_name = cfg_row.base_node_name
+
+            # 2. Executable check on Base Node blueprint
+            if base_node_name not in registered_node_names:
+                logger.error("node_not_executable", agent_name=base_node_name, workflow_id=workflow_id)
+                raise ValueError(f"Workflow compilation failed: Node '{base_node_name}' is not registered or executable.")
+
+            # 3. Tenant entitlement gate (customer_nodes.is_enabled only)
+            if customer_id is not None:
+                cust_node = customer_nodes.get(base_node_name)
+                if not cust_node or not cust_node.is_enabled:
+                    logger.error("node_disabled_for_customer", agent_name=base_node_name, tenant_id=customer_id, workflow_id=workflow_id)
+                    raise ValueError(f"Workflow compilation failed: Node '{base_node_name}' is disabled or not assigned to the customer.")
 
     # Build Graph
     graph = build_workflow_graph(agent_config)

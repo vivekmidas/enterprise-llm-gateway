@@ -150,6 +150,16 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
                 content={"detail": "Missing token"}
             )
 
+        def _clear_and_401(detail: str):
+            resp = cors_json_response(
+                request=request,
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                content={"detail": detail},
+            )
+            if request.cookies.get("token"):
+                resp.delete_cookie(key="token", path="/", httponly=True, samesite="lax")
+            return resp
+
         try:
             payload = jwt.decode(
                 token,
@@ -170,31 +180,15 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
             }
 
         except jwt.ExpiredSignatureError:
-            return cors_json_response(
-                request=request,
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                content={"detail": "Token has expired"}
-            )
+            return _clear_and_401("Token has expired")
         except jwt.InvalidTokenError as e:
             logger.warning("Invalid token: %s", str(e))
-            return cors_json_response(
-                request=request,
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                content={"detail": "Invalid token"}
-            )
+            return _clear_and_401("Invalid token")
         except jwt.PyJWTError as e:
             logger.error("invalid_token", error=str(e))
-            return cors_json_response(
-                request=request,
-                status_code=401,
-                content={"detail": "Invalid token"}
-            )
+            return _clear_and_401("Invalid token")
         except Exception as e:  # Catch unexpected errors
             logger.error("Token validation error", exc_info=True)
-            return cors_json_response(
-                request=request,
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                content={"detail": "Authentication failed"}
-            )
+            return _clear_and_401("Authentication failed")
 
         return await call_next(request)

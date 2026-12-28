@@ -359,6 +359,8 @@ class DBExecutor(BaseNode, abc.ABC):
         connection_config = config.get("connection") or config
 
         def get_field(key: str):
+            if config.get(key) is not None and config.get(key) != "":
+                return config.get(key)
             if isinstance(data, dict) and data.get(key) is not None:
                 return data.get(key)
             return config.get(key)
@@ -370,10 +372,18 @@ class DBExecutor(BaseNode, abc.ABC):
         condition = get_field("condition")
         limit = get_field("limit")
         raw_query = get_field("query")
-        # Runtime params take precedence; merge config defaults if both are dicts.
+        # Bind :named params from config defaults, flat runtime fields (v2 tool mapping),
+        # and explicit nested data["params"] (highest precedence).
+        _reserved_sql_keys = {"query_type", "table_name", "columns", "values", "condition", "limit", "query", "params"}
         cfg_params = config.get("params") if isinstance(config.get("params"), dict) else {}
+        flat_rt = (
+            {k: v for k, v in data.items() if k not in _reserved_sql_keys}
+            if isinstance(data, dict)
+            else {}
+        )
         rt_params = data.get("params") if isinstance(data, dict) and isinstance(data.get("params"), dict) else {}
-        params = {**cfg_params, **rt_params} if (cfg_params or rt_params) else None
+        merged_params = {**cfg_params, **flat_rt, **rt_params}
+        params = merged_params if merged_params else None
 
         conn = None
         try:

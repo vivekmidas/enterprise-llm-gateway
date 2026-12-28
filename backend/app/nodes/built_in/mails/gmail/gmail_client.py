@@ -1,10 +1,6 @@
 import base64
 from typing import Dict, Any, List, Optional
 
-from google.oauth2.credentials import Credentials
-from google.auth.transport.requests import Request
-from googleapiclient.discovery import build
-
 
 class GmailClient:
     SCOPES = [
@@ -32,6 +28,16 @@ class GmailClient:
     # -------------------------------------------------------------------------
 
     def authenticate(self):
+        # Lazy import so app startup and non-Gmail modules do not require optional Google deps.
+        try:
+            from google.auth.transport.requests import Request
+            from google.oauth2.credentials import Credentials
+        except ImportError as exc:
+            raise ImportError(
+                "Gmail OAuth requires optional dependencies from "
+                "backend/app/nodes/built_in/mails/gmail/requirements.txt"
+            ) from exc
+
         creds = Credentials(
             token=self.access_token,
             refresh_token=self.refresh_token,
@@ -56,6 +62,14 @@ class GmailClient:
     def service(self):
         if self._service:
             return self._service
+
+        try:
+            from googleapiclient.discovery import build
+        except ImportError as exc:
+            raise ImportError(
+                "Gmail API client requires optional dependencies from "
+                "backend/app/nodes/built_in/mails/gmail/requirements.txt"
+            ) from exc
 
         creds = self.authenticate()
 

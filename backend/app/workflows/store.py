@@ -195,30 +195,9 @@ async def get_workflow_node_properties(workflow_id: str, agent_node_id: str) -> 
         
         system_node_properties = await _get_workflow_node_details(session, workflow_node.agent_name)
 
-        # Load tenant overrides (inheriting parent Base Node tenant credentials for Configured Tools)
+        # Single SOT (EPIC-RESOURCE-001): tenant properties come strictly from
+        # TenantNodeConfigDB / ToolVersionDB (legacy CustomerNodeDB.properties removed).
         tenant_overrides = {}
-        if customer_id is not None and workflow_node.agent_name:
-            from app.models.db_models import CustomerNodeDB
-            parent_base_name = getattr(system_node_properties, "parent_node_name", None) if (system_node_properties and getattr(system_node_properties, "is_configured_tool", False)) else None
-            if parent_base_name:
-                p_res = await session.execute(
-                    select(CustomerNodeDB).where(
-                        CustomerNodeDB.customer_id == customer_id,
-                        CustomerNodeDB.node_name == parent_base_name,
-                    )
-                )
-                p_cn = p_res.scalar_one_or_none()
-                if p_cn and p_cn.properties:
-                    tenant_overrides.update(p_cn.properties)
-            cust_res = await session.execute(
-                select(CustomerNodeDB).where(
-                    CustomerNodeDB.customer_id == customer_id,
-                    CustomerNodeDB.node_name == workflow_node.agent_name
-                )
-            )
-            cust_node = cust_res.scalar_one_or_none()
-            if cust_node and cust_node.properties:
-                tenant_overrides.update(cust_node.properties)
 
         workflow_overrides = await _load_workflow_node_properties(session, workflow_id, agent_node_id)
         
@@ -470,43 +449,64 @@ async def _hydrate_workflow_definition(
         for transient_key in TRANSIENT_NODE_DATA_KEYS:
             data.pop(transient_key, None)
         agent_name = data.get("name") or n_dict.get("name")
+        base_node_name = data.get("base_node_name") or agent_name
+        tool_id = data.get("tool_id")
+        node_config_id = data.get("node_config_id") or data.get("resource_id")
 
-        catalog_result = await session.execute(select(NodeDB).where(NodeDB.name == agent_name))
+        catalog_result = await session.execute(select(NodeDB).where(NodeDB.name == base_node_name))
         catalog_node = catalog_result.scalars().first()
         global_system_defaults = property_entries_to_dict(catalog_node.system_properties) if catalog_node else {}
         global_user_defaults = _default_properties_from_node_definition(catalog_node)
-        
-        cust_node = None
-        tenant_overrides = {}
-        # Merge customer admin overrides if customer_id is provided
-        # EPIC-NLP-001 / STORY-NLP-SPACY-003: customer_nodes strictly gates is_enabled for nlp_query_analyzer;
-        # all NLP node configurations live in workflow_node_properties.
-        if customer_id is not None and agent_name:
-            from app.models.db_models import CustomerNodeDB
-            parent_base_name = getattr(catalog_node, "parent_node_name", None) if (catalog_node and getattr(catalog_node, "is_configured_tool", False)) else None
-            if parent_base_name:
-                p_res = await session.execute(
-                    select(CustomerNodeDB).where(
-                        CustomerNodeDB.customer_id == customer_id,
-                        CustomerNodeDB.node_name == parent_base_name,
-                    )
-                )
-                p_cn = p_res.scalars().first()
-                if p_cn and p_cn.properties:
-                    tenant_overrides.update(p_cn.properties)
-            result = await session.execute(
-                select(CustomerNodeDB).where(
-                    CustomerNodeDB.customer_id == customer_id,
-                    CustomerNodeDB.node_name == agent_name
-                )
-            )
-            cust_node = result.scalars().first()
-            if cust_node and cust_node.properties and agent_name != "nlp_query_analyzer":
-                tenant_overrides.update(cust_node.properties)
 
-        # EPIC-PROPS-CONTRACT-001 / STORY-PROPS-001:
-        # System properties provide baseline defaults; tenant_admin overrides in CustomerNodeDB.properties
-        # apply to system_properties as well so locked tenant boundaries take effect at runtime.
+        # Single SOT (EPIC-RESOURCE-001): resolve tenant config strictly from
+        # TenantNodeConfigDB / ToolVersionDB; legacy CustomerNodeDB.properties removed.
+        tenant_overrides = {}
+        if customer_id is not None:
+            from app.models.db_models import TenantNodeConfigDB, TenantToolDB, ToolVersionDB
+
+            if tool_id:
+                t_row = (
+                    await session.execute(
+                        select(TenantToolDB).where(
+                            TenantToolDB.id == tool_id,
+                            TenantToolDB.customer_id == customer_id,
+                        )
+                    )
+                ).scalars().first()
+                if t_row:
+                    p_cfg = (
+                        await session.execute(
+                            select(TenantNodeConfigDB).where(
+                                TenantNodeConfigDB.id == t_row.parent_resource_id,
+                                TenantNodeConfigDB.customer_id == customer_id,
+                            )
+                        )
+                    ).scalars().first()
+                    if p_cfg and isinstance(p_cfg.system_properties, dict):
+                        tenant_overrides.update(p_cfg.system_properties)
+                    target_ver = int(data.get("pinned_version_number") or t_row.active_version_number)
+                    ver_row = (
+                        await session.execute(
+                            select(ToolVersionDB).where(
+                                ToolVersionDB.tool_id == t_row.id,
+                                ToolVersionDB.version_number == target_ver,
+                            )
+                        )
+                    ).scalars().first()
+                    if ver_row and isinstance(ver_row.locked_functional_config, dict):
+                        tenant_overrides.update(ver_row.locked_functional_config)
+            elif node_config_id:
+                cfg_row = (
+                    await session.execute(
+                        select(TenantNodeConfigDB).where(
+                            TenantNodeConfigDB.id == node_config_id,
+                            TenantNodeConfigDB.customer_id == customer_id,
+                        )
+                    )
+                ).scalars().first()
+                if cfg_row and isinstance(cfg_row.system_properties, dict):
+                    tenant_overrides.update(cfg_row.system_properties)
+
         user_defined_keys = set(global_user_defaults.keys())
         resolved_system = {
             k: (tenant_overrides[k] if k in tenant_overrides and tenant_overrides[k] not in (None, "") else v)

@@ -1,3 +1,4 @@
+import json
 from typing import Any, Dict, Optional
 import mysql.connector
 from ..base import DBExecutor
@@ -66,7 +67,11 @@ class GenericMySQLDBExecutor(DBExecutor):
         try:
             cursor = connection.cursor(dictionary=True)
             if params is not None and len(params) > 0:
-                cursor.execute(query, params)
+                safe_params = [
+                    json.dumps(p) if isinstance(p, (dict, list)) else p
+                    for p in params
+                ]
+                cursor.execute(query, safe_params)
             else:
                 cursor.execute(query)
 

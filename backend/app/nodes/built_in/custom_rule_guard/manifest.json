@@ -15,5 +15,6 @@
     "user_properties": {},
     "system_properties": {},
     "input_contract": {},
-    "output_contract": {}
+    "output_contract": {},
+    "requires_tenant_config": false
 }

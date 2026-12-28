@@ -1,0 +1,185 @@
+{
+    "name": "kafka_stream_listener",
+    "label": "Kafka Stream Listener",
+    "node_type": "TRIGGER",
+    "description": "Listens to Apache Kafka topics (extends BaseStreamListenerNode) with lazy aiokafka import, tenant-scoped consumer groups, topic allowlist, backoff retries, DLQ partitioning, explicit offset commit, and JSONL simulator mode.",
+    "version": "1.0.0",
+    "category": "events",
+    "group": "Triggers",
+    "icon": "activity",
+    "color": "#0EA5E9",
+    "badge": "Trigger",
+    "sub_label": "Kafka",
+    "file_name": "kafka_stream_listener.py",
+    "class_name": "KafkaStreamListener",
+    "user_properties": [
+        {
+            "key": "mode",
+            "type": "choice",
+            "label": "Source Mode",
+            "options": ["simulator", "kafka"],
+            "default": "simulator",
+            "required": true,
+            "description": "Use 'simulator' for local JSONL/inline testing without Kafka, or 'kafka' for live broker consumption."
+        },
+        {
+            "key": "topic",
+            "type": "string",
+            "label": "Kafka Topic",
+            "default": "ops.telemetry.events",
+            "required": true,
+            "description": "Kafka topic name (checked against tenant allowed_topics in live mode)."
+        },
+        {
+            "key": "group_id",
+            "type": "string",
+            "label": "Consumer Group ID",
+            "default": "itsm-triage",
+            "required": true,
+            "description": "Logical consumer group ID (auto-prefixed with tenant_<customer_id>_)."
+        },
+        {
+            "key": "simulator_file_path",
+            "type": "string",
+            "label": "Simulator JSONL Path",
+            "default": "",
+            "required": false,
+            "description": "Optional path to a local JSONL fixture when mode='simulator'."
+        },
+        {
+            "key": "max_batch_size",
+            "type": "number",
+            "label": "Max Batch Size",
+            "default": 200,
+            "required": false,
+            "description": "Maximum events emitted per batch."
+        },
+        {
+            "key": "required_fields",
+            "type": "string",
+            "label": "Required Event Fields (comma-separated)",
+            "default": "service,message",
+            "required": false,
+            "description": "Events missing any required field route to dead_letter[]."
+        },
+        {
+            "key": "poll_window_ms",
+            "type": "number",
+            "label": "Poll Window (ms)",
+            "default": 1000,
+            "required": false,
+            "description": "Kafka getmany poll timeout per batch in milliseconds."
+        },
+        {
+            "key": "source_system",
+            "type": "string",
+            "label": "Source System / Instance Name",
+            "default": "",
+            "required": false,
+            "description": "Logical origin identifier when a tenant has multiple Kafka clusters or streams (e.g. 'orders-kafka-prod'). Defaults to '<broker>:<topic>'."
+        },
+        {
+            "key": "environment",
+            "type": "choice",
+            "label": "Environment",
+            "options": ["prod", "staging", "dev", "sandbox"],
+            "default": "prod",
+            "required": false,
+            "description": "Environment tag emitted with each batch for downstream eventdb lineage."
+        }
+    ],
+    "system_properties": [
+        {
+            "key": "bootstrap_servers",
+            "type": "string",
+            "label": "Kafka Bootstrap Servers",
+            "default": "",
+            "description": "Comma-separated Kafka broker host:port list (required for mode='kafka')."
+        },
+        {
+            "key": "allowed_topics",
+            "type": "string",
+            "label": "Allowed Topics (comma-separated)",
+            "default": "",
+            "description": "Tenant topic allowlist enforced in Kafka mode."
+        },
+        {
+            "key": "max_retries",
+            "type": "number",
+            "label": "Kafka Connect Max Retries",
+            "default": 5,
+            "description": "Max exponential-backoff attempts before returning BROKER_UNAVAILABLE."
+        },
+        {
+            "key": "initial_retry_delay_seconds",
+            "type": "number",
+            "label": "Initial Retry Delay (s)",
+            "default": 1.0,
+            "description": "Initial reconnect backoff delay."
+        },
+        {
+            "key": "max_retry_delay_seconds",
+            "type": "number",
+            "label": "Max Retry Delay (s)",
+            "default": 30.0,
+            "description": "Maximum reconnect backoff delay."
+        },
+        {
+            "key": "security_protocol",
+            "type": "choice",
+            "label": "Security Protocol",
+            "options": ["PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"],
+            "default": "PLAINTEXT",
+            "description": "Transport security protocol for Kafka broker connections (use SASL_SSL for managed clouds like Confluent/MSK)."
+        },
+        {
+            "key": "sasl_mechanism",
+            "type": "choice",
+            "label": "SASL Mechanism",
+            "options": ["", "PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"],
+            "default": "",
+            "description": "Optional SASL auth mechanism when security_protocol uses SASL."
+        },
+        {
+            "key": "sasl_username",
+            "type": "string",
+            "label": "SASL Username",
+            "default": "",
+            "description": "Optional SASL username (stored in admin-managed system properties)."
+        },
+        {
+            "key": "sasl_password",
+            "type": "password",
+            "label": "SASL Password",
+            "default": "",
+            "description": "Optional SASL password/secret (never logged or emitted downstream)."
+        }
+    ],
+    "input_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "events", "field_type": "array", "required": false, "description": "Optional inline event batch (simulator mode)."},
+            {"field_name": "simulator_file_path", "field_type": "string", "required": false, "description": "Optional JSONL fixture override path."}
+        ],
+        "additional_fields": true
+    },
+    "output_contract": {
+        "version": "1.0",
+        "rules": [
+            {"field_name": "schema_version", "field_type": "string", "required": true},
+            {"field_name": "broker", "field_type": "string", "required": true},
+            {"field_name": "source_system", "field_type": "string", "required": true},
+            {"field_name": "environment", "field_type": "string", "required": true},
+            {"field_name": "source", "field_type": "string", "required": true},
+            {"field_name": "topic", "field_type": "string", "required": true},
+            {"field_name": "group_id", "field_type": "string", "required": true},
+            {"field_name": "batch_id", "field_type": "string", "required": true},
+            {"field_name": "events", "field_type": "array", "required": true},
+            {"field_name": "dead_letter", "field_type": "array", "required": true},
+            {"field_name": "event_count", "field_type": "number", "required": true},
+            {"field_name": "dead_letter_count", "field_type": "number", "required": true},
+            {"field_name": "received_at", "field_type": "string", "required": true}
+        ],
+        "additional_fields": true
+    }
+}

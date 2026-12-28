@@ -906,3 +906,109 @@ async def test_phase_c_hitl_pending_actions_sla_expiry_mttr_and_publish(phase_a_
         json={"decision": "APPROVED"},
     )
     assert res_idor.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_tier2_tool_live_category_inheritance(phase_a_env):
+    client, tokens = phase_a_env
+
+    # Create three categories for inheritance / override checks
+    cat_ids = []
+    for label, group in [("Support", "support_live"), ("Billing", "billing_live"), ("HR", "hr_live")]:
+        c_res = await client.post(
+            "/api/categories",
+            headers=tokens["tadmin_a"],
+            json={"label": label, "group": group, "icon": "Folder", "color": "#6366f1"},
+        )
+        assert c_res.status_code in (200, 201), c_res.text
+        cat_ids.append(c_res.json()["id"])
+    cat_support, cat_billing, cat_hr = cat_ids
+
+    # Create Tier-1 resource in Support
+    r_res = await client.post(
+        "/api/studio/node-configs",
+        headers=tokens["tadmin_a"],
+        json={
+            "base_node_name": "mysql",
+            "name": "Ops DB",
+            "slug": "ops_db_cat_inherit",
+            "category_id": cat_support,
+            "resource_mode": "BASE_ONLY",
+            "system_properties": {"host": "db.internal", "password": "secret"},
+        },
+    )
+    assert r_res.status_code == 201, r_res.text
+    res_id = r_res.json()["id"]
+
+    # Create Tier-2 tool without category_id -> live-inherits Support
+    t_res = await client.post(
+        "/api/studio/v2/tools",
+        headers=tokens["designer_a"],
+        json={
+            "parent_resource_id": res_id,
+            "name": "List Open Tickets",
+            "slug": "list_open_tickets_inherit",
+            "locked_functional_config": {"table": "tickets", "query": "SELECT * FROM tickets"},
+        },
+    )
+    assert t_res.status_code == 201, t_res.text
+    tool_id = t_res.json()["id"]
+    assert t_res.json()["category_id"] == cat_support
+    assert t_res.json()["category_inherited"] is True
+
+    # Move Tier-1 resource to Billing -> tool reflects Billing live (detail, list, filter)
+    u_res = await client.put(
+        f"/api/studio/node-configs/{res_id}",
+        headers=tokens["tadmin_a"],
+        json={"category_id": cat_billing},
+    )
+    assert u_res.status_code == 200, u_res.text
+
+    detail = await client.get(f"/api/studio/v2/tools/{tool_id}", headers=tokens["designer_a"])
+    assert detail.status_code == 200
+    assert detail.json()["category_id"] == cat_billing
+    assert detail.json()["category_label"] == "Billing"
+    assert detail.json()["category_inherited"] is True
+
+    filtered_old = await client.get(
+        f"/api/studio/v2/tools?category_id={cat_support}",
+        headers=tokens["designer_a"],
+    )
+    assert all(item["id"] != tool_id for item in filtered_old.json()["items"])
+
+    filtered_new = await client.get(
+        f"/api/studio/v2/tools?category_id={cat_billing}",
+        headers=tokens["designer_a"],
+    )
+    matched = [item for item in filtered_new.json()["items"] if item["id"] == tool_id]
+    assert len(matched) == 1
+    assert matched[0]["category_inherited"] is True
+
+    # Override tool to HR -> moving Tier-1 back to Support leaves tool in HR
+    ov_res = await client.put(
+        f"/api/studio/v2/tools/{tool_id}",
+        headers=tokens["designer_a"],
+        json={"category_id": cat_hr},
+    )
+    assert ov_res.status_code == 200
+    assert ov_res.json()["category_id"] == cat_hr
+    assert ov_res.json()["category_inherited"] is False
+
+    await client.put(
+        f"/api/studio/node-configs/{res_id}",
+        headers=tokens["tadmin_a"],
+        json={"category_id": cat_support},
+    )
+    after_parent_move = await client.get(f"/api/studio/v2/tools/{tool_id}", headers=tokens["designer_a"])
+    assert after_parent_move.json()["category_id"] == cat_hr
+    assert after_parent_move.json()["category_inherited"] is False
+
+    # Clear override (category_id: null) -> reverts to live-inheriting Support
+    clr_res = await client.put(
+        f"/api/studio/v2/tools/{tool_id}",
+        headers=tokens["designer_a"],
+        json={"category_id": None},
+    )
+    assert clr_res.status_code == 200
+    assert clr_res.json()["category_id"] == cat_support
+    assert clr_res.json()["category_inherited"] is True
