@@ -359,3 +359,92 @@ async def test_kafka_stream_listener_runs_inside_real_workflow_dag(tmp_path: Pat
     assert "trigger-1" in fail_ids
     assert "err-branch" in fail_ids
     assert "ok-branch" not in fail_ids
+
+
+@pytest.mark.asyncio
+async def test_workflow_service_propagates_customer_id_before_node_input_copy(tmp_path, monkeypatch):
+    """Regression: NodeInput copies context dict; customer_id must be injected before construction."""
+    from types import SimpleNamespace
+    from app.nodes.registry import NodesRegistry
+    from app.workflows import service as wf_service
+    from app.workflows.executor import WorkflowExecutor
+
+    fixture = tmp_path / "sched_events.jsonl"
+    fixture.write_text(
+        json.dumps({"service": "auth", "message": "ok", "level": "INFO"}) + "\n",
+        encoding="utf-8",
+    )
+
+    captured_ctx = {}
+
+    class _CaptureCtxNode(BaseNode):
+        name = "dag_capture_ctx_sched"
+        category = "custom"
+        node_type = "custom"
+
+        async def init(self):
+            pass
+
+        async def validate_input(self, inp: NodeInput):
+            return None
+
+        async def execute(self, inp: NodeInput) -> NodeOutput:
+            captured_ctx.update(inp.context or {})
+            payload = json.loads(inp.data) if isinstance(inp.data, str) else (inp.data or {})
+            return NodeOutput(trace_id=inp.trace_id, data=json.dumps(payload), response=payload, status="success")
+
+    listener = KafkaStreamListener()
+    listener.name = "kafka_stream_listener"
+    await NodesRegistry.register(listener)
+    await NodesRegistry.register(_CaptureCtxNode())
+
+    async def _fake_cache(_trace_id, _customer_id, _workflow_id):
+        enabled = SimpleNamespace(is_enabled=True)
+        return {
+            "customer_nodes": {"kafka_stream_listener": enabled, "dag_capture_ctx_sched": enabled},
+            "workflow_properties": {},
+            "tenant_node_configs": {},
+            "tenant_tools": {},
+        }
+
+    monkeypatch.setattr(wf_service, "get_or_populate_cache", _fake_cache)
+
+    # Deliberately omit customer_id from node config AND execution context (mirrors scheduler_agent)
+    wf_config = {
+        "id": f"wf-sched-ctx-{uuid.uuid4()}",
+        "name": "Scheduler-Context-Regression",
+        "version": 1,
+        "customer_id": "tenant-sched",
+        "nodes_structure": [
+            {
+                "id": "trigger-1",
+                "type": "custom",
+                "name": "kafka_stream_listener",
+                "config": {
+                    "mode": "simulator",
+                    "topic": "ops.telemetry.events",
+                    "group_id": "sched-test",
+                    "simulator_file_path": str(fixture),
+                },
+            },
+            {"id": "capture", "type": "custom", "name": "dag_capture_ctx_sched", "config": {}},
+        ],
+        "edges": [{"source": "trigger-1", "target": "capture", "condition": "success"}],
+    }
+
+    result = await WorkflowExecutor(wf_config).execute_async(
+        input_content=json.dumps({}),
+        trace_id=f"trace-sched-ctx-{uuid.uuid4()}",
+        context={
+            "metadata": {"source": "scheduler_agent"},
+            "user_data": {"id": "user-sched-1", "customer_id": "tenant-sched", "status": True, "role": "system_admin"},
+        },
+    )
+
+    executed_ids = [r["node_id"] for r in result.get("agents_executed", [])]
+    assert "trigger-1" in executed_ids
+    assert "capture" in executed_ids
+    assert captured_ctx.get("customer_id") == "tenant-sched"
+    assert captured_ctx.get("workflow_id") == wf_config["id"]
+    assert captured_ctx.get("node_id") == "capture"
+

@@ -859,6 +859,12 @@ def create_node_execution_wrapper(
                 # derived from state.agents_executed (avoids duplicating node I/O in state.context).
                 run_context = dict(state.context or {})
                 run_context["nodes"] = _build_nodes_io_map(state)
+                # Populate identifiers BEFORE constructing NodeInput — Pydantic v2 copies
+                # dicts at model creation, so post-init mutation would not reach the node.
+                run_context.setdefault("node_id", node_id)
+                run_context.setdefault("workflow_id", workflow_id)
+                if customer_id and not run_context.get("customer_id"):
+                    run_context["customer_id"] = customer_id
 
                 resolved_label = (
                     (wf_node_prop.label if wf_node_prop and wf_node_prop.label else None)
@@ -878,9 +884,6 @@ def create_node_execution_wrapper(
                 ) 
 
                 # Call run() to leverage the standardized wrapper (logging, validation, timing)
-                run_context.setdefault("node_id", node_id)
-                run_context.setdefault("workflow_id", workflow_id)
-                run_context.setdefault("customer_id", customer_id)
                 result = await agent.run(agent_input)
 
                 span.set_attribute("node.status", str(result.status))
