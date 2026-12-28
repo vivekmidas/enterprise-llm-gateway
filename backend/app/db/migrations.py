@@ -2041,7 +2041,7 @@ async def seed_rbac(db: AsyncSession, force: bool = False) -> None:
         await reload_route_permissions_cache(db)
     except Exception:
         pass
-    logger.info("rbac_seeded", force=force)
+    logger.info("rbac_seeded (force=%s)", force)
 
 
 async def seed_provider_presets(db: AsyncSession, force: bool = False) -> int:
@@ -2085,7 +2085,7 @@ async def seed_provider_presets(db: AsyncSession, force: bool = False) -> int:
 
     if count > 0:
         await db.commit()
-        logger.info("provider_presets_seeded", count=count, force=force)
+        logger.info("provider_presets_seeded (count=%s, force=%s)", count, force)
 
     return count
 
@@ -2186,7 +2186,7 @@ async def seed_all_domains(
                 session.add(existing_schema)
 
     await session.commit()
-    logger.info("domains_seeded", force=force)
+    logger.info("domains_seeded (force=%s)", force)
 
 
 async def seed_default_customer_and_admin(
@@ -2447,7 +2447,7 @@ async def run_migrations(
     """
     from app.core.database import AsyncSessionLocal
 
-    logger.info("running_unified_database_migrations_and_seeds", force=force)
+    logger.info("running_unified_database_migrations_and_seeds (force=%s)", force)
     await run_schema_migrations(target_engine=target_engine)
 
     close_session = False
@@ -2460,7 +2460,7 @@ async def run_migrations(
         await seed_categories_and_backfill_nodes(db=session, force=force)
         await seed_provider_presets(db=session, force=force)
         await seed_all_domains(session=session, admin_user_id=admin_user_id, force=force)
-        logger.info("unified_database_migrations_and_seeds_completed", force=force)
+        logger.info("unified_database_migrations_and_seeds_completed (force=%s)", force)
     finally:
         if close_session:
             await session.close()

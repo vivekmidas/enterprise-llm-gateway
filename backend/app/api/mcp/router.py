@@ -16,7 +16,7 @@ import json
 from typing import Any, Dict, Optional
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,6 +48,42 @@ def _rpc_error(req_id: Any, code: int, message: str) -> Dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
+async def _collect_mcp_tools(db: AsyncSession, current_user: User, tenant_id: Optional[str]) -> list[Dict[str, Any]]:
+    """Single source of truth for MCP-exposed tools (Tier-2 v2 first, legacy fallback)."""
+    seen: set[str] = set()
+    mcp_tools: list[Dict[str, Any]] = []
+
+    if tenant_id is not None:
+        v2_specs = await resources_service.list_mcp_v2_tools(
+            db=db, current_user=current_user, requested_customer_id=tenant_id
+        )
+        for spec in v2_specs:
+            slug = spec.get("name")
+            if slug and slug not in seen:
+                seen.add(slug)
+                mcp_tools.append(spec)
+
+    tools = await tools_service.list_configured_tool_summaries(
+        db=db, current_user=current_user, target_tenant_id=tenant_id, mcp_only=True
+    )
+    # Tenant tools first so they win duplicate slugs over system-wide tools
+    for t in sorted(tools, key=lambda x: 0 if x.scope == "tenant" else 1):
+        if not t.is_enabled or t.slug in seen:
+            continue
+        seen.add(t.slug)
+        mcp_tools.append(t.mcp_tool_spec)
+    return mcp_tools
+
+
+async def _collect_mcp_resources(db: AsyncSession, current_user: User, tenant_id: Optional[str]) -> list[Dict[str, Any]]:
+    """Single source of truth for MCP-exposed read-only context resources."""
+    if tenant_id is None:
+        return []
+    return await context_resources_service.list_mcp_context_resources(
+        db=db, current_user=current_user, requested_customer_id=tenant_id
+    )
+
+
 async def _handle_single(msg: Any, current_user: User, db: AsyncSession) -> Optional[Dict[str, Any]]:
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
         return _rpc_error(msg.get("id") if isinstance(msg, dict) else None, -32600, "Invalid Request")
@@ -69,13 +105,7 @@ async def _handle_single(msg: Any, current_user: User, db: AsyncSession) -> Opti
             }
         elif method == "resources/list":
             tenant_id = str(current_user.customer_id) if current_user.customer_id is not None else None
-            if tenant_id is None:
-                result = {"resources": []}
-            else:
-                mcp_resources = await context_resources_service.list_mcp_context_resources(
-                    db=db, current_user=current_user, requested_customer_id=tenant_id
-                )
-                result = {"resources": mcp_resources}
+            result = {"resources": await _collect_mcp_resources(db, current_user, tenant_id)}
         elif method == "resources/templates/list":
             # Phase 2 will add dynamic URI templates (RECORD_TEMPLATE)
             result = {"resourceTemplates": []}
@@ -101,31 +131,7 @@ async def _handle_single(msg: Any, current_user: User, db: AsyncSession) -> Opti
             result = {}
         elif method == "tools/list":
             tenant_id = str(current_user.customer_id) if current_user.customer_id is not None else None
-            seen: set[str] = set()
-            mcp_tools = []
-
-            # EPIC-RESOURCE-001: Tier-2 Versioned Tools (`tenant_tools`) win first
-            if tenant_id is not None:
-                v2_specs = await resources_service.list_mcp_v2_tools(
-                    db=db, current_user=current_user, requested_customer_id=tenant_id
-                )
-                for spec in v2_specs:
-                    slug = spec.get("name")
-                    if slug and slug not in seen:
-                        seen.add(slug)
-                        mcp_tools.append(spec)
-
-            # Backward-compatible fallback for legacy Configured Tools
-            tools = await tools_service.list_configured_tool_summaries(
-                db=db, current_user=current_user, target_tenant_id=tenant_id, mcp_only=True
-            )
-            # Tenant tools first so they win duplicate slugs over system-wide tools
-            for t in sorted(tools, key=lambda x: 0 if x.scope == "tenant" else 1):
-                if not t.is_enabled or t.slug in seen:
-                    continue
-                seen.add(t.slug)
-                mcp_tools.append(t.mcp_tool_spec)
-            result = {"tools": mcp_tools}
+            result = {"tools": await _collect_mcp_tools(db, current_user, tenant_id)}
         elif method == "tools/call":
             from app.core.telemetry import telemetry_span
 
@@ -226,6 +232,83 @@ async def mcp_endpoint(
     if resp is None:
         return Response(status_code=202)
     return JSONResponse(resp, headers={"MCP-Protocol-Version": MCP_PROTOCOL_VERSION})
+
+
+@router.get("/details")
+async def get_mcp_connection_details(
+    request: Request,
+    customer_id: Optional[str] = Query(default=None, max_length=64),
+    current_user: User = Depends(require_mcp_access),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Return tenant-scoped Gateway MCP connection details, copyable client snippets,
+    and the currently shared (`is_mcp_exposed=True`, enabled) tools and resources.
+
+    Tenant identity for `POST /api/mcp` is always derived from the Bearer token.
+    Non-system-admin callers may only inspect their own tenant.
+    """
+    is_sysadmin = tools_service._is_sys_admin(current_user)
+    caller_tenant = str(current_user.customer_id) if current_user.customer_id is not None else None
+
+    if customer_id is not None and customer_id.strip():
+        requested = customer_id.strip()
+        if not is_sysadmin and requested != caller_tenant:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access Denied: cannot inspect MCP details for another tenant",
+            )
+        tenant_id = requested
+    else:
+        tenant_id = caller_tenant
+
+    mcp_tools = await _collect_mcp_tools(db, current_user, tenant_id)
+    mcp_resources = await _collect_mcp_resources(db, current_user, tenant_id)
+
+    base_url = str(request.base_url).rstrip("/")
+    endpoint_url = f"{base_url}/api/mcp"
+
+    mcp_json_obj = {
+        "mcpServers": {
+            "enterprise-llm-gateway": {
+                "type": "http",
+                "url": endpoint_url,
+                "headers": {
+                    "Authorization": "Bearer gw_live_<YOUR_API_KEY>",
+                },
+            }
+        }
+    }
+    curl_tools_list = (
+        f'curl -X POST "{endpoint_url}" \\\n'
+        f'  -H "Content-Type: application/json" \\\n'
+        f'  -H "Authorization: Bearer gw_live_<YOUR_API_KEY>" \\\n'
+        f'  -d \'{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{}}}}\''
+    )
+
+    return {
+        "endpoint_url": endpoint_url,
+        "endpoint_path": "/api/mcp",
+        "transport": "streamable-http",
+        "method": "POST",
+        "protocol_version": MCP_PROTOCOL_VERSION,
+        "server_info": SERVER_INFO,
+        "tenant_id": tenant_id,
+        "auth": {
+            "type": "bearer",
+            "header": "Authorization: Bearer <JWT | gw_live_ API Key>",
+            "api_key_note": "Create a tenant-scoped gw_live_ key under /admin/api-keys.",
+            "permission_required": "studio:hub:mcp_call",
+        },
+        "tools_count": len(mcp_tools),
+        "tools": mcp_tools,
+        "resources_count": len(mcp_resources),
+        "resources": mcp_resources,
+        "snippets": {
+            "mcp_json": json.dumps(mcp_json_obj, indent=2),
+            "curl_tools_list": curl_tools_list,
+        },
+    }
 
 
 @router.get("")

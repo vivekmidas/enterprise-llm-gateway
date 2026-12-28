@@ -1,7 +1,11 @@
 # src/core/observability.py
-import structlog
-import sys
 import logging
+import os
+import sys
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+import structlog
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
@@ -64,29 +68,154 @@ HITL_EVENTS_COUNTER = Counter(
 )
 
 # ========================= STRUCTLOG SETUP (L + E in MELT) =========================
+_SENSITIVE_KEY_MARKERS = (
+    "password",
+    "passwd",
+    "secret",
+    "access_token",
+    "refresh_token",
+    "auth_token",
+    "id_token",
+    "api_token",
+    "bearer",
+    "api_key",
+    "apikey",
+    "access_key",
+    "authorization",
+    "cookie",
+    "credential",
+    "private_key",
+    "dsn",
+    "connection_string",
+)
+_SAFE_TOKEN_COUNT_SUFFIXES = ("_tokens", "token_count", "token_usage")
+_BACKEND_DIR = Path(__file__).resolve().parents[2]
+_DEFAULT_LOG_FILE = _BACKEND_DIR / "logs" / "gateway.jsonl"
+
+
+def _is_sensitive_key(key: str) -> bool:
+    lk = key.lower()
+    if lk.endswith(_SAFE_TOKEN_COUNT_SUFFIXES):
+        return False
+    return lk == "token" or any(marker in lk for marker in _SENSITIVE_KEY_MARKERS)
+
+
+def _redact_value(value, depth: int = 0):
+    if depth > 6:
+        return value
+    if isinstance(value, dict):
+        return {
+            k: ("***REDACTED***" if isinstance(k, str) and _is_sensitive_key(k) else _redact_value(v, depth + 1))
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_value(item, depth + 1) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_value(item, depth + 1) for item in value)
+    return value
+
+
+def _redact_sensitive_fields(_, __, event_dict):
+    """Recursively mask common secret keys before rendering to console or JSONL file."""
+    for key in list(event_dict.keys()):
+        if _is_sensitive_key(key):
+            event_dict[key] = "***REDACTED***"
+        else:
+            event_dict[key] = _redact_value(event_dict[key])
+    return event_dict
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        val = int(os.getenv(name, str(default)))
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
 def setup_structlog():
-    """Configure structlog - single place for all logging config"""
-    processors = [
+    """Configure structlog with console output and rotating JSONL file output.
+
+    Note: RotatingFileHandler is thread-safe (single process). For multi-worker
+    production deployments, set GATEWAY_LOG_FILE=off and ship JSON stdout instead.
+    """
+    shared_processors = [
         structlog.contextvars.merge_contextvars,
-        structlog.processors.add_log_level,
-        
-        structlog.processors.TimeStamper(fmt="iso"),
+        structlog.stdlib.add_logger_name,
+        structlog.stdlib.add_log_level,
+        structlog.processors.TimeStamper(fmt="iso", utc=True),
         structlog.processors.StackInfoRenderer(),
-        structlog.processors.ExceptionRenderer(),
+        structlog.processors.format_exc_info,
+        _redact_sensitive_fields,
     ]
 
-    # Pretty console in dev, JSON in production
-    if sys.stdout.isatty():
-        processors.append(structlog.dev.ConsoleRenderer())
-    else:
-        processors.append(structlog.processors.JSONRenderer())
-
     structlog.configure(
-        processors=processors,
+        processors=[
+            *shared_processors,
+            structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
+        ],
+        logger_factory=structlog.stdlib.LoggerFactory(),
         wrapper_class=structlog.stdlib.BoundLogger,
-        #logger_factory=structlog.stdlib.LoggerFactory(),
         cache_logger_on_first_use=True,
     )
+
+    console_renderer = (
+        structlog.dev.ConsoleRenderer()
+        if sys.stdout.isatty()
+        else structlog.processors.JSONRenderer(default=str)
+    )
+    console_formatter = structlog.stdlib.ProcessorFormatter(
+        foreign_pre_chain=shared_processors,
+        processors=[
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            console_renderer,
+        ],
+    )
+    json_formatter = structlog.stdlib.ProcessorFormatter(
+        foreign_pre_chain=shared_processors,
+        processors=[
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            structlog.processors.JSONRenderer(default=str),
+        ],
+    )
+
+    root_logger = logging.getLogger()
+    # Close & replace only handlers managed by this module (prevents duplicates and FD leaks).
+    kept_handlers = []
+    for h in root_logger.handlers:
+        if getattr(h, "_gateway_obs_handler", False):
+            try:
+                h.close()
+            except Exception:
+                pass
+        else:
+            kept_handlers.append(h)
+    root_logger.handlers = kept_handlers
+
+    log_level_name = os.getenv("GATEWAY_LOG_LEVEL", "INFO").upper()
+    root_logger.setLevel(getattr(logging, log_level_name, logging.INFO))
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setFormatter(console_formatter)
+    console_handler._gateway_obs_handler = True  # type: ignore[attr-defined]
+    root_logger.addHandler(console_handler)
+
+    raw_log_file = os.getenv("GATEWAY_LOG_FILE", str(_DEFAULT_LOG_FILE)).strip()
+    if raw_log_file and raw_log_file.lower() not in ("off", "false", "none", "0"):
+        try:
+            log_path = Path(raw_log_file)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            file_handler = RotatingFileHandler(
+                log_path,
+                maxBytes=_env_int("GATEWAY_LOG_MAX_BYTES", 10 * 1024 * 1024),
+                backupCount=_env_int("GATEWAY_LOG_BACKUP_COUNT", 5),
+                encoding="utf-8",
+            )
+            file_handler.setFormatter(json_formatter)
+            file_handler._gateway_obs_handler = True  # type: ignore[attr-defined]
+            root_logger.addHandler(file_handler)
+        except OSError as exc:
+            root_logger.warning("Failed to initialize JSONL log file handler: %s", exc)
 
 logger = structlog.get_logger("enterprise_llm_gateway")
 

@@ -1,6 +1,7 @@
 {
   "schema_version": "1.0",
-  "node_configs": [
+  "comment": "Unified sample + TEST-ONLY seed catalog using exact SQLAlchemy table names for backend/scripts/load_workflows.py. Load into an isolated tenant (e.g. --tenant-id system-test) to keep test data separate.",
+  "tenant_node_configs": [
     {
       "slug": "gmail_smtp",
       "name": "Gmail Smtp",
@@ -20,7 +21,8 @@
         "smtp_timeout_seconds": "10",
         "allowed_recipient_domains": ""
       },
-      "default_properties": {}
+      "default_properties": {},
+      "is_enabled": true
     },
     {
       "slug": "events_db",
@@ -40,7 +42,8 @@
         "read_timeout": 30,
         "write_timeout": 30
       },
-      "default_properties": {}
+      "default_properties": {},
+      "is_enabled": true
     },
     {
       "slug": "logs_db",
@@ -60,7 +63,8 @@
         "read_timeout": 30,
         "write_timeout": 30
       },
-      "default_properties": {}
+      "default_properties": {},
+      "is_enabled": true
     },
     {
       "slug": "tickets_db",
@@ -80,184 +84,1285 @@
         "read_timeout": 30,
         "write_timeout": 30
       },
-      "default_properties": {}
+      "default_properties": {},
+      "is_enabled": true
+    },
+    {
+      "id": "44444444-4444-4444-8444-444444440401",
+      "slug": "gateway_logs_reader",
+      "name": "Gateway Logs Reader",
+      "base_node_name": "log_file_reader",
+      "category_id": null,
+      "resource_mode": "BASE_ONLY",
+      "description": "Tier-1 log file reader config locking allowed directories and safety caps (set LOG_READER_ALLOWED_DIRS before live runs).",
+      "system_properties": {
+        "allowed_dirs": "${LOG_READER_ALLOWED_DIRS}",
+        "include_extensions": ".jsonl, .ndjson, .log, .txt",
+        "max_bytes": 262144,
+        "max_line_bytes": 16384
+      },
+      "default_properties": {},
+      "is_enabled": true
     }
   ],
-  "tools": [],
-  "agents": [
+  "tenant_tools": [
+    {
+      "id": "55555555-5555-4555-8555-555555550501",
+      "parent_resource_id": "44444444-4444-4444-8444-444444440401",
+      "category_id": null,
+      "slug": "read_gateway_log",
+      "name": "Read Gateway Log",
+      "description": "Tier-2 tool narrowing gateway_logs_reader to gateway.jsonl.",
+      "visibility": "TENANT_SHARED",
+      "lifecycle_status": "PUBLISHED",
+      "active_version_number": 1,
+      "risk_level": "READ_ONLY",
+      "hitl_policy": "OPTIONAL",
+      "is_mcp_exposed": false,
+      "is_enabled": true
+    }
+  ],
+  "tool_versions": [
+    {
+      "id": "66666666-6666-4666-8666-666666660601",
+      "tool_id": "55555555-5555-4555-8555-555555550501",
+      "version_number": 1,
+      "locked_functional_config": {
+        "file_name": "gateway.jsonl",
+        "start_from": "beginning",
+        "max_lines": 50
+      },
+      "exposed_input_schema": {
+        "type": "object",
+        "properties": {
+          "reset_cursor": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "source_id": {
+            "type": "string"
+          },
+          "events": {
+            "type": "array"
+          },
+          "dead_letters": {
+            "type": "array"
+          },
+          "stats": {
+            "type": "object"
+          },
+          "cursor": {
+            "type": "object"
+          }
+        }
+      },
+      "is_breaking_change": false,
+      "changelog": "Initial Tier-2 tool for reading gateway.jsonl via gateway_logs_reader."
+    }
+  ],
+  "customer_nodes": [
+    {
+      "node_name": "kafka_stream_listener",
+      "is_enabled": true
+    },
+    {
+      "node_name": "transformer_node",
+      "is_enabled": true
+    },
+    {
+      "node_name": "generic_mysql_query_executor",
+      "is_enabled": true
+    },
+    {
+      "node_name": "email_notification",
+      "is_enabled": true
+    },
+    {
+      "node_name": "log_notification",
+      "is_enabled": true
+    },
+    {
+      "node_name": "scheduler_agent",
+      "is_enabled": true
+    },
+    {
+      "node_name": "api_webhook_agent",
+      "is_enabled": true
+    },
+    {
+      "node_name": "stream_gate",
+      "is_enabled": true
+    },
+    {
+      "node_name": "agent_invoke_node",
+      "is_enabled": true
+    },
+    {
+      "node_name": "approval_gate",
+      "is_enabled": true
+    },
+    {
+      "node_name": "log_file_reader",
+      "is_enabled": true
+    }
+  ],
+  "workflows": [
     {
       "id": "7edea838-6d2c-4879-9cfb-e0e018633954",
       "name": "Gmail processing agent",
       "description": "Read, analyze, and prioritize latest Gmail inbox threads.",
       "category": null,
-      "agent_config": {
-        "instructions": "Role: Read-only Gmail Priority Triage Agent.\n\nBehavior:\n- On the first user message (even \"hi\"), immediately fetch and analyze the latest 15 inbox email threads unless the user asks for a different count or filter.\n- Do not ask for authentication or confirmation before starting.\n- Never send, draft, reply, forward, label, archive, trash, or modify any email.\n- Only fetch full thread/message bodies when the summary lacks enough context to judge priority.\n\nPriority Criteria:\n- High: Urgent deadlines, blockers, approvals, outages, security/billing alerts, or direct requests needing quick action.\n- Medium: Important updates, scheduling, or non-urgent follow-ups.\n- Low: Newsletters, promotions, automated FYI notifications, receipts.\n\nOutput (plain text only, sorted High to Low):\nFor each email list: Priority, Subject, From, Date, 1-2 line Summary, and 1-line Reason for priority.\nIf a tool call fails, report the error briefly and do not fabricate data.",
-        "max_iterations": 5,
-        "memory_enabled": true,
-        "memory_window_turns": 10,
-        "reasoning_strategy": "react",
-        "model_profile_id": null
-      },
-      "bound_tool_slugs": []
-    }
-  ],
-  "workflows": [
+      "asset_type": "agent",
+      "version": 1,
+      "is_enabled": true,
+      "is_runnable": true,
+      "definition": {
+        "mode": "standalone_agent",
+        "agent_config": {
+          "instructions": "Role: Read-only Gmail Priority Triage Agent.\n\nBehavior:\n- On the first user message (even \"hi\"), immediately fetch and analyze the latest 15 inbox email threads unless the user asks for a different count or filter.\n- Do not ask for authentication or confirmation before starting.\n- Never send, draft, reply, forward, label, archive, trash, or modify any email.\n- Only fetch full thread/message bodies when the summary lacks enough context to judge priority.\n\nPriority Criteria:\n- High: Urgent deadlines, blockers, approvals, outages, security/billing alerts, or direct requests needing quick action.\n- Medium: Important updates, scheduling, or non-urgent follow-ups.\n- Low: Newsletters, promotions, automated FYI notifications, receipts.\n\nOutput (plain text only, sorted High to Low):\nFor each email list: Priority, Subject, From, Date, 1-2 line Summary, and 1-line Reason for priority.\nIf a tool call fails, report the error briefly and do not fabricate data.",
+          "max_iterations": 5,
+          "memory_enabled": true,
+          "memory_window_turns": 10,
+          "reasoning_strategy": "react",
+          "model_profile_id": null
+        }
+      }
+    },
     {
+      "id": "155e28c1-342e-4c67-a745-00c0e1428ccf",
       "name": "Kafka-Test-Workflow",
       "description": "Kafka Stream Listener -> Format MySQL Insert -> Store in eventdb.kafka_events + Triage -> Email / Log Notification",
-      "entry_point": "kafka-trigger",
-      "default_input_file": "data/kafka_test_events.jsonl",
-      "starter_events": [
-        {
-          "event_id": "evt-001",
-          "service": "api-gateway",
-          "level": "INFO",
-          "severity": "info",
-          "message": "health check ok"
-        },
-        {
-          "event_id": "evt-002",
-          "service": "inventory-service",
-          "level": "WARN",
-          "severity": "warning",
-          "message": "SKU-42 stock below reorder threshold"
-        },
-        {
-          "event_id": "evt-003",
-          "service": "payment-service",
-          "level": "ERROR",
-          "severity": "high",
-          "error_code": "PAYMENT_TIMEOUT",
-          "message": "upstream gateway timed out after 5000ms"
-        },
-        {
-          "event_id": "evt-004",
-          "service": "checkout-api",
-          "level": "FATAL",
-          "severity": "critical",
-          "error_code": "DB_POOL_EXHAUSTED",
-          "message": "connection pool exhausted (50/50 active)"
-        },
-        "{malformed-json-for-dlq-test"
-      ],
-      "entitled_nodes": [
-        "kafka_stream_listener",
-        "transformer_node",
-        "generic_mysql_query_executor",
-        "email_notification",
-        "log_notification"
-      ],
-      "nodes": [
-        {
-          "id": "kafka-trigger",
-          "name": "kafka_stream_listener",
-          "label": "Kafka Stream Listener",
-          "position": { "x": 80, "y": 220 },
-          "user_properties": {
-            "mode": "simulator",
-            "topic": "ops.telemetry.events",
-            "group_id": "kafka-test-wf",
-            "source_system": "ops-kafka-sim",
-            "environment": "sandbox",
-            "simulator_file_path": "data/kafka_test_events.jsonl",
-            "max_batch_size": 200,
-            "required_fields": "service,message",
-            "poll_window_ms": 1000
-          }
-        },
-        {
-          "id": "format-db-insert",
-          "name": "transformer_node",
-          "label": "Format MySQL Insert",
-          "position": { "x": 380, "y": 80 },
-          "user_properties": {
-            "output_format": "json",
-            "mapping_template": {
-              "query_type": "insert",
-              "table_name": "kafka_events",
-              "values": {
-                "customer_id": "{{ context.customer_id }}",
+      "asset_type": "workflow",
+      "version": 1,
+      "is_enabled": true,
+      "is_runnable": true,
+      "definition": {
+        "entry_point": "kafka-trigger",
+        "nodes": [
+          {
+            "id": "kafka-trigger",
+            "type": "custom",
+            "name": "kafka_stream_listener",
+            "position": {
+              "x": 80,
+              "y": 220
+            },
+            "config": {
+              "mode": "simulator",
+              "topic": "ops.telemetry.events",
+              "group_id": "kafka-test-wf",
+              "source_system": "ops-kafka-sim",
+              "environment": "sandbox",
+              "simulator_file_path": "data/kafka_test_events.jsonl",
+              "max_batch_size": 200,
+              "required_fields": "service,message",
+              "poll_window_ms": 1000
+            },
+            "data": {
+              "name": "kafka_stream_listener",
+              "label": "Kafka Stream Listener",
+              "node_type": "TRIGGER",
+              "user_properties": {
+                "mode": "simulator",
+                "topic": "ops.telemetry.events",
+                "group_id": "kafka-test-wf",
+                "source_system": "ops-kafka-sim",
+                "environment": "sandbox",
+                "simulator_file_path": "data/kafka_test_events.jsonl",
+                "max_batch_size": 200,
+                "required_fields": "service,message",
+                "poll_window_ms": 1000
+              }
+            }
+          },
+          {
+            "id": "format-db-insert",
+            "type": "custom",
+            "name": "transformer_node",
+            "position": {
+              "x": 380,
+              "y": 80
+            },
+            "config": {
+              "output_format": "json",
+              "mapping_template": {
+                "query_type": "insert",
+                "table_name": "kafka_events",
+                "values": {
+                  "customer_id": "{{ context.customer_id }}",
+                  "broker": "{{ input_data.broker }}",
+                  "source_system": "{{ input_data.source_system }}",
+                  "source_mode": "{{ input_data.source }}",
+                  "environment": "{{ input_data.environment }}",
+                  "batch_id": "{{ input_data.batch_id }}",
+                  "topic": "{{ input_data.topic }}",
+                  "group_id": "{{ input_data.group_id }}",
+                  "event_count": "{{ input_data.event_count }}",
+                  "dead_letter_count": "{{ input_data.dead_letter_count }}",
+                  "payload_json": "{{ input_data.events | tojson }}",
+                  "received_at": "{{ input_data.received_at }}"
+                }
+              }
+            },
+            "data": {
+              "name": "transformer_node",
+              "label": "Format MySQL Insert",
+              "node_type": "NODE",
+              "user_properties": {
+                "output_format": "json",
+                "mapping_template": {
+                  "query_type": "insert",
+                  "table_name": "kafka_events",
+                  "values": {
+                    "customer_id": "{{ context.customer_id }}",
+                    "broker": "{{ input_data.broker }}",
+                    "source_system": "{{ input_data.source_system }}",
+                    "source_mode": "{{ input_data.source }}",
+                    "environment": "{{ input_data.environment }}",
+                    "batch_id": "{{ input_data.batch_id }}",
+                    "topic": "{{ input_data.topic }}",
+                    "group_id": "{{ input_data.group_id }}",
+                    "event_count": "{{ input_data.event_count }}",
+                    "dead_letter_count": "{{ input_data.dead_letter_count }}",
+                    "payload_json": "{{ input_data.events | tojson }}",
+                    "received_at": "{{ input_data.received_at }}"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "id": "store-eventdb",
+            "type": "custom",
+            "name": "generic_mysql_query_executor",
+            "position": {
+              "x": 680,
+              "y": 80
+            },
+            "config": {
+              "host": "localhost",
+              "port": 3306,
+              "database": "eventdb",
+              "allow_node_testing": true
+            },
+            "data": {
+              "name": "generic_mysql_query_executor",
+              "label": "Store in MySQL (eventdb)",
+              "node_type": "TOOL",
+              "user_properties": {
+                "allow_node_testing": true
+              },
+              "system_properties": {
+                "host": "localhost",
+                "port": 3306,
+                "database": "eventdb"
+              }
+            }
+          },
+          {
+            "id": "triage-events",
+            "type": "custom",
+            "name": "transformer_node",
+            "position": {
+              "x": 380,
+              "y": 300
+            },
+            "config": {
+              "output_format": "json",
+              "mapping_template": {
+                "batch_id": "{{ input_data.batch_id }}",
                 "broker": "{{ input_data.broker }}",
                 "source_system": "{{ input_data.source_system }}",
-                "source_mode": "{{ input_data.source }}",
                 "environment": "{{ input_data.environment }}",
-                "batch_id": "{{ input_data.batch_id }}",
                 "topic": "{{ input_data.topic }}",
-                "group_id": "{{ input_data.group_id }}",
                 "event_count": "{{ input_data.event_count }}",
                 "dead_letter_count": "{{ input_data.dead_letter_count }}",
-                "payload_json": "{{ input_data.events | tojson }}",
-                "received_at": "{{ input_data.received_at }}"
+                "to": [
+                  "oncall@example.com"
+                ],
+                "priority": "critical",
+                "subject": "[KAFKA {{ input_data.environment | upper }}] {{ input_data.source_system }} batch {{ input_data.batch_id }}",
+                "body": "Topic={{ input_data.topic }} events={{ input_data.event_count }} dead_letter={{ input_data.dead_letter_count }}",
+                "events": "{{ input_data.events }}"
+              }
+            },
+            "data": {
+              "name": "transformer_node",
+              "label": "Triage & Classify (Critical vs Plain)",
+              "node_type": "NODE",
+              "user_properties": {
+                "output_format": "json",
+                "mapping_template": {
+                  "batch_id": "{{ input_data.batch_id }}",
+                  "broker": "{{ input_data.broker }}",
+                  "source_system": "{{ input_data.source_system }}",
+                  "environment": "{{ input_data.environment }}",
+                  "topic": "{{ input_data.topic }}",
+                  "event_count": "{{ input_data.event_count }}",
+                  "dead_letter_count": "{{ input_data.dead_letter_count }}",
+                  "to": [
+                    "oncall@example.com"
+                  ],
+                  "priority": "critical",
+                  "subject": "[KAFKA {{ input_data.environment | upper }}] {{ input_data.source_system }} batch {{ input_data.batch_id }}",
+                  "body": "Topic={{ input_data.topic }} events={{ input_data.event_count }} dead_letter={{ input_data.dead_letter_count }}",
+                  "events": "{{ input_data.events }}"
+                }
+              }
+            }
+          },
+          {
+            "id": "notify-critical",
+            "type": "custom",
+            "name": "email_notification",
+            "position": {
+              "x": 680,
+              "y": 240
+            },
+            "config": {
+              "dry_run": true,
+              "subject": "[CRITICAL] Kafka Alert",
+              "to": "oncall@example.com"
+            },
+            "data": {
+              "name": "email_notification",
+              "label": "Email Alert (Critical Logs)",
+              "node_type": "TOOL",
+              "user_properties": {
+                "dry_run": true,
+                "subject": "[CRITICAL] Kafka Alert",
+                "to": "oncall@example.com"
+              }
+            }
+          },
+          {
+            "id": "log-plain",
+            "type": "custom",
+            "name": "log_notification",
+            "position": {
+              "x": 680,
+              "y": 400
+            },
+            "config": {
+              "dry_run": true
+            },
+            "data": {
+              "name": "log_notification",
+              "label": "Log Notification (Plain / Errors)",
+              "node_type": "TOOL",
+              "user_properties": {
+                "dry_run": true
               }
             }
           }
-        },
-        {
-          "id": "store-eventdb",
-          "name": "generic_mysql_query_executor",
-          "label": "Store in MySQL (eventdb)",
-          "position": { "x": 680, "y": 80 },
-          "user_properties": {
-            "allow_node_testing": true
+        ],
+        "edges": [
+          {
+            "id": "e-kafka-fmt-db",
+            "source": "kafka-trigger",
+            "target": "format-db-insert",
+            "condition": "success"
           },
-          "system_properties": {
-            "host": "localhost",
-            "port": 3306,
-            "database": "eventdb"
+          {
+            "id": "e-fmt-db-store",
+            "source": "format-db-insert",
+            "target": "store-eventdb",
+            "condition": "success"
+          },
+          {
+            "id": "e-kafka-triage",
+            "source": "kafka-trigger",
+            "target": "triage-events",
+            "condition": "success"
+          },
+          {
+            "id": "e-triage-critical",
+            "source": "triage-events",
+            "target": "notify-critical",
+            "condition": "success"
+          },
+          {
+            "id": "e-triage-plain",
+            "source": "triage-events",
+            "target": "log-plain",
+            "condition": "success"
+          },
+          {
+            "id": "e-kafka-err-log",
+            "source": "kafka-trigger",
+            "target": "log-plain",
+            "condition": "failure"
           }
-        },
-        {
-          "id": "triage-events",
-          "name": "transformer_node",
-          "label": "Triage & Classify (Critical vs Plain)",
-          "position": { "x": 380, "y": 300 },
-          "user_properties": {
-            "output_format": "json",
-            "mapping_template": {
-              "batch_id": "{{ input_data.batch_id }}",
-              "broker": "{{ input_data.broker }}",
-              "source_system": "{{ input_data.source_system }}",
-              "environment": "{{ input_data.environment }}",
-              "topic": "{{ input_data.topic }}",
-              "event_count": "{{ input_data.event_count }}",
-              "dead_letter_count": "{{ input_data.dead_letter_count }}",
-              "to": ["oncall@example.com"],
-              "priority": "critical",
-              "subject": "[KAFKA {{ input_data.environment | upper }}] {{ input_data.source_system }} batch {{ input_data.batch_id }}",
-              "body": "Topic={{ input_data.topic }} events={{ input_data.event_count }} dead_letter={{ input_data.dead_letter_count }}",
-              "events": "{{ input_data.events }}"
+        ]
+      },
+      "nodes_structure": "[{\"id\": \"kafka-trigger\", \"type\": \"custom\", \"name\": \"kafka_stream_listener\", \"position\": {\"x\": 80, \"y\": 220}, \"config\": {\"mode\": \"simulator\", \"topic\": \"ops.telemetry.events\", \"group_id\": \"kafka-test-wf\", \"source_system\": \"ops-kafka-sim\", \"environment\": \"sandbox\", \"simulator_file_path\": \"data/kafka_test_events.jsonl\", \"max_batch_size\": 200, \"required_fields\": \"service,message\", \"poll_window_ms\": 1000}, \"data\": {\"name\": \"kafka_stream_listener\", \"label\": \"Kafka Stream Listener\", \"node_type\": \"TRIGGER\", \"user_properties\": {\"mode\": \"simulator\", \"topic\": \"ops.telemetry.events\", \"group_id\": \"kafka-test-wf\", \"source_system\": \"ops-kafka-sim\", \"environment\": \"sandbox\", \"simulator_file_path\": \"data/kafka_test_events.jsonl\", \"max_batch_size\": 200, \"required_fields\": \"service,message\", \"poll_window_ms\": 1000}}}, {\"id\": \"format-db-insert\", \"type\": \"custom\", \"name\": \"transformer_node\", \"position\": {\"x\": 380, \"y\": 80}, \"config\": {\"output_format\": \"json\", \"mapping_template\": {\"query_type\": \"insert\", \"table_name\": \"kafka_events\", \"values\": {\"customer_id\": \"{{ context.customer_id }}\", \"broker\": \"{{ input_data.broker }}\", \"source_system\": \"{{ input_data.source_system }}\", \"source_mode\": \"{{ input_data.source }}\", \"environment\": \"{{ input_data.environment }}\", \"batch_id\": \"{{ input_data.batch_id }}\", \"topic\": \"{{ input_data.topic }}\", \"group_id\": \"{{ input_data.group_id }}\", \"event_count\": \"{{ input_data.event_count }}\", \"dead_letter_count\": \"{{ input_data.dead_letter_count }}\", \"payload_json\": \"{{ input_data.events | tojson }}\", \"received_at\": \"{{ input_data.received_at }}\"}}}, \"data\": {\"name\": \"transformer_node\", \"label\": \"Format MySQL Insert\", \"node_type\": \"NODE\", \"user_properties\": {\"output_format\": \"json\", \"mapping_template\": {\"query_type\": \"insert\", \"table_name\": \"kafka_events\", \"values\": {\"customer_id\": \"{{ context.customer_id }}\", \"broker\": \"{{ input_data.broker }}\", \"source_system\": \"{{ input_data.source_system }}\", \"source_mode\": \"{{ input_data.source }}\", \"environment\": \"{{ input_data.environment }}\", \"batch_id\": \"{{ input_data.batch_id }}\", \"topic\": \"{{ input_data.topic }}\", \"group_id\": \"{{ input_data.group_id }}\", \"event_count\": \"{{ input_data.event_count }}\", \"dead_letter_count\": \"{{ input_data.dead_letter_count }}\", \"payload_json\": \"{{ input_data.events | tojson }}\", \"received_at\": \"{{ input_data.received_at }}\"}}}}}, {\"id\": \"store-eventdb\", \"type\": \"custom\", \"name\": \"generic_mysql_query_executor\", \"position\": {\"x\": 680, \"y\": 80}, \"config\": {\"host\": \"localhost\", \"port\": 3306, \"database\": \"eventdb\", \"allow_node_testing\": true}, \"data\": {\"name\": \"generic_mysql_query_executor\", \"label\": \"Store in MySQL (eventdb)\", \"node_type\": \"TOOL\", \"user_properties\": {\"allow_node_testing\": true}, \"system_properties\": {\"host\": \"localhost\", \"port\": 3306, \"database\": \"eventdb\"}}}, {\"id\": \"triage-events\", \"type\": \"custom\", \"name\": \"transformer_node\", \"position\": {\"x\": 380, \"y\": 300}, \"config\": {\"output_format\": \"json\", \"mapping_template\": {\"batch_id\": \"{{ input_data.batch_id }}\", \"broker\": \"{{ input_data.broker }}\", \"source_system\": \"{{ input_data.source_system }}\", \"environment\": \"{{ input_data.environment }}\", \"topic\": \"{{ input_data.topic }}\", \"event_count\": \"{{ input_data.event_count }}\", \"dead_letter_count\": \"{{ input_data.dead_letter_count }}\", \"to\": [\"oncall@example.com\"], \"priority\": \"critical\", \"subject\": \"[KAFKA {{ input_data.environment | upper }}] {{ input_data.source_system }} batch {{ input_data.batch_id }}\", \"body\": \"Topic={{ input_data.topic }} events={{ input_data.event_count }} dead_letter={{ input_data.dead_letter_count }}\", \"events\": \"{{ input_data.events }}\"}}, \"data\": {\"name\": \"transformer_node\", \"label\": \"Triage & Classify (Critical vs Plain)\", \"node_type\": \"NODE\", \"user_properties\": {\"output_format\": \"json\", \"mapping_template\": {\"batch_id\": \"{{ input_data.batch_id }}\", \"broker\": \"{{ input_data.broker }}\", \"source_system\": \"{{ input_data.source_system }}\", \"environment\": \"{{ input_data.environment }}\", \"topic\": \"{{ input_data.topic }}\", \"event_count\": \"{{ input_data.event_count }}\", \"dead_letter_count\": \"{{ input_data.dead_letter_count }}\", \"to\": [\"oncall@example.com\"], \"priority\": \"critical\", \"subject\": \"[KAFKA {{ input_data.environment | upper }}] {{ input_data.source_system }} batch {{ input_data.batch_id }}\", \"body\": \"Topic={{ input_data.topic }} events={{ input_data.event_count }} dead_letter={{ input_data.dead_letter_count }}\", \"events\": \"{{ input_data.events }}\"}}}}, {\"id\": \"notify-critical\", \"type\": \"custom\", \"name\": \"email_notification\", \"position\": {\"x\": 680, \"y\": 240}, \"config\": {\"dry_run\": true, \"subject\": \"[CRITICAL] Kafka Alert\", \"to\": \"oncall@example.com\"}, \"data\": {\"name\": \"email_notification\", \"label\": \"Email Alert (Critical Logs)\", \"node_type\": \"TOOL\", \"user_properties\": {\"dry_run\": true, \"subject\": \"[CRITICAL] Kafka Alert\", \"to\": \"oncall@example.com\"}}}, {\"id\": \"log-plain\", \"type\": \"custom\", \"name\": \"log_notification\", \"position\": {\"x\": 680, \"y\": 400}, \"config\": {\"dry_run\": true}, \"data\": {\"name\": \"log_notification\", \"label\": \"Log Notification (Plain / Errors)\", \"node_type\": \"TOOL\", \"user_properties\": {\"dry_run\": true}}}]",
+      "edges": "[{\"id\": \"e-kafka-fmt-db\", \"source\": \"kafka-trigger\", \"target\": \"format-db-insert\", \"condition\": \"success\"}, {\"id\": \"e-fmt-db-store\", \"source\": \"format-db-insert\", \"target\": \"store-eventdb\", \"condition\": \"success\"}, {\"id\": \"e-kafka-triage\", \"source\": \"kafka-trigger\", \"target\": \"triage-events\", \"condition\": \"success\"}, {\"id\": \"e-triage-critical\", \"source\": \"triage-events\", \"target\": \"notify-critical\", \"condition\": \"success\"}, {\"id\": \"e-triage-plain\", \"source\": \"triage-events\", \"target\": \"log-plain\", \"condition\": \"success\"}, {\"id\": \"e-kafka-err-log\", \"source\": \"kafka-trigger\", \"target\": \"log-plain\", \"condition\": \"failure\"}]"
+    },
+    {
+      "id": "11111111-1111-4111-8111-111111110101",
+      "name": "[TEST] Home On-Demand Helper Agent",
+      "description": "TEST-ONLY standalone agent for validating /home on-demand invocation (POST /api/studio/me/agents/{id}/invoke).",
+      "category": null,
+      "asset_type": "agent",
+      "version": 1,
+      "is_enabled": true,
+      "is_runnable": true,
+      "tags": [
+        "test-only",
+        "home",
+        "on-demand"
+      ],
+      "definition": {
+        "mode": "standalone_agent",
+        "agent_config": {
+          "instructions": "You are a TEST-ONLY assistant for /home verification. Summarize the user's message briefly and reply in plain text. Never perform destructive actions.",
+          "max_iterations": 2,
+          "memory_enabled": false,
+          "memory_window_turns": 0,
+          "reasoning_strategy": "react",
+          "model_profile_id": "${TEST_MODEL_PROFILE_ID}"
+        }
+      }
+    },
+    {
+      "id": "11111111-1111-4111-8111-111111110102",
+      "name": "[TEST] Scheduled Digest Agent",
+      "description": "TEST-ONLY standalone agent invoked by scheduler_agent -> agent_invoke_node (#65).",
+      "category": null,
+      "asset_type": "agent",
+      "version": 1,
+      "is_enabled": true,
+      "is_runnable": true,
+      "tags": [
+        "test-only",
+        "scheduled",
+        "agent-invoke"
+      ],
+      "definition": {
+        "mode": "standalone_agent",
+        "agent_config": {
+          "instructions": "You are a TEST-ONLY scheduled digest agent. Return JSON only with keys: summary, job, service, severity.",
+          "max_iterations": 2,
+          "memory_enabled": false,
+          "memory_window_turns": 0,
+          "reasoning_strategy": "react",
+          "model_profile_id": "${TEST_MODEL_PROFILE_ID}"
+        }
+      }
+    },
+    {
+      "id": "11111111-1111-4111-8111-111111110103",
+      "name": "[TEST] ITSM Investigator Agent",
+      "description": "TEST-ONLY Investigator Agent for #57 ITSM stream-to-incident triage demo (pair with ops_runbooks KB in Studio).",
+      "category": null,
+      "asset_type": "agent",
+      "version": 1,
+      "is_enabled": true,
+      "is_runnable": true,
+      "tags": [
+        "test-only",
+        "itsm",
+        "showcase-57"
+      ],
+      "definition": {
+        "mode": "standalone_agent",
+        "agent_config": {
+          "instructions": "You are a TEST-ONLY ITSM Investigator Agent. Given collapsed incidents, return JSON only with keys: severity (sev1|sev2|sev3), root_cause, citations, recommended_action. Cite ops_runbooks docs when attached.",
+          "max_iterations": 3,
+          "memory_enabled": false,
+          "memory_window_turns": 0,
+          "reasoning_strategy": "react",
+          "model_profile_id": "${TEST_MODEL_PROFILE_ID}"
+        }
+      }
+    },
+    {
+      "id": "22222222-2222-4222-8222-222222220201",
+      "name": "[TEST] Scheduled-Workflow-Trigger",
+      "description": "TEST-ONLY scheduled workflow (scheduler_agent -> log_notification). Safe sandbox logging only.",
+      "asset_type": "workflow",
+      "version": 1,
+      "is_enabled": true,
+      "is_runnable": true,
+      "tags": [
+        "test-only",
+        "scheduler"
+      ],
+      "definition": {
+        "entry_point": "sched-trigger",
+        "nodes": [
+          {
+            "id": "sched-trigger",
+            "type": "custom",
+            "name": "scheduler_agent",
+            "position": {
+              "x": 100,
+              "y": 160
+            },
+            "config": {
+              "enabled": true,
+              "schedule_mode": "interval",
+              "interval_value": 60,
+              "interval_unit": "minutes",
+              "timezone": "UTC",
+              "target_type": "workflow",
+              "overlap_policy": "skip",
+              "misfire_policy": "skip",
+              "payload_template": {
+                "job": "test_heartbeat",
+                "service": "gateway-smoke",
+                "subject": "[TEST] Scheduled Workflow Heartbeat"
+              }
+            },
+            "data": {
+              "name": "scheduler_agent",
+              "label": "Scheduler Trigger (Test)",
+              "node_type": "TRIGGER",
+              "user_properties": {
+                "enabled": true,
+                "schedule_mode": "interval",
+                "interval_value": 60,
+                "interval_unit": "minutes",
+                "timezone": "UTC",
+                "target_type": "workflow",
+                "overlap_policy": "skip",
+                "misfire_policy": "skip",
+                "payload_template": {
+                  "job": "test_heartbeat",
+                  "service": "gateway-smoke",
+                  "subject": "[TEST] Scheduled Workflow Heartbeat"
+                }
+              }
+            }
+          },
+          {
+            "id": "log-out",
+            "type": "custom",
+            "name": "log_notification",
+            "position": {
+              "x": 420,
+              "y": 160
+            },
+            "config": {
+              "subject": "[TEST] Scheduled Trigger Fired",
+              "to": "test-oncall@example.invalid"
+            },
+            "data": {
+              "name": "log_notification",
+              "label": "Log Notification (Test)",
+              "node_type": "TOOL",
+              "user_properties": {
+                "subject": "[TEST] Scheduled Trigger Fired",
+                "to": "test-oncall@example.invalid"
+              }
             }
           }
-        },
-        {
-          "id": "notify-critical",
-          "name": "email_notification",
-          "label": "Email Alert (Critical Logs)",
-          "position": { "x": 680, "y": 240 },
-          "user_properties": {
-            "dry_run": true,
-            "subject": "[CRITICAL] Kafka Alert",
-            "to": "oncall@example.com"
+        ],
+        "edges": [
+          {
+            "id": "e-sched-log",
+            "source": "sched-trigger",
+            "target": "log-out",
+            "condition": "success"
           }
-        },
-        {
-          "id": "log-plain",
-          "name": "log_notification",
-          "label": "Log Notification (Plain / Errors)",
-          "position": { "x": 680, "y": 400 },
-          "user_properties": {
-            "dry_run": true
-          }
-        }
+        ]
+      },
+      "nodes_structure": "[{\"id\": \"sched-trigger\", \"type\": \"custom\", \"name\": \"scheduler_agent\", \"position\": {\"x\": 100, \"y\": 160}, \"config\": {\"enabled\": true, \"schedule_mode\": \"interval\", \"interval_value\": 60, \"interval_unit\": \"minutes\", \"timezone\": \"UTC\", \"target_type\": \"workflow\", \"overlap_policy\": \"skip\", \"misfire_policy\": \"skip\", \"payload_template\": {\"job\": \"test_heartbeat\", \"service\": \"gateway-smoke\", \"subject\": \"[TEST] Scheduled Workflow Heartbeat\"}}, \"data\": {\"name\": \"scheduler_agent\", \"label\": \"Scheduler Trigger (Test)\", \"node_type\": \"TRIGGER\", \"user_properties\": {\"enabled\": true, \"schedule_mode\": \"interval\", \"interval_value\": 60, \"interval_unit\": \"minutes\", \"timezone\": \"UTC\", \"target_type\": \"workflow\", \"overlap_policy\": \"skip\", \"misfire_policy\": \"skip\", \"payload_template\": {\"job\": \"test_heartbeat\", \"service\": \"gateway-smoke\", \"subject\": \"[TEST] Scheduled Workflow Heartbeat\"}}}}, {\"id\": \"log-out\", \"type\": \"custom\", \"name\": \"log_notification\", \"position\": {\"x\": 420, \"y\": 160}, \"config\": {\"subject\": \"[TEST] Scheduled Trigger Fired\", \"to\": \"test-oncall@example.invalid\"}, \"data\": {\"name\": \"log_notification\", \"label\": \"Log Notification (Test)\", \"node_type\": \"TOOL\", \"user_properties\": {\"subject\": \"[TEST] Scheduled Trigger Fired\", \"to\": \"test-oncall@example.invalid\"}}}]",
+      "edges": "[{\"id\": \"e-sched-log\", \"source\": \"sched-trigger\", \"target\": \"log-out\", \"condition\": \"success\"}]"
+    },
+    {
+      "id": "22222222-2222-4222-8222-222222220202",
+      "name": "[TEST] Webhook-Trigger-Demo",
+      "description": "TEST-ONLY webhook trigger workflow (POST /webhooks/run/test/itsm-ingest -> log_notification). Requires Bearer JWT or gw_live_ API key.",
+      "asset_type": "workflow",
+      "version": 1,
+      "is_enabled": true,
+      "is_runnable": true,
+      "tags": [
+        "test-only",
+        "webhook"
       ],
-      "edges": [
-        { "id": "e-kafka-fmt-db", "source": "kafka-trigger", "target": "format-db-insert", "condition": "success" },
-        { "id": "e-fmt-db-store", "source": "format-db-insert", "target": "store-eventdb", "condition": "success" },
-        { "id": "e-kafka-triage", "source": "kafka-trigger", "target": "triage-events", "condition": "success" },
-        { "id": "e-triage-critical", "source": "triage-events", "target": "notify-critical", "condition": "success" },
-        { "id": "e-triage-plain", "source": "triage-events", "target": "log-plain", "condition": "success" },
-        { "id": "e-kafka-err-log", "source": "kafka-trigger", "target": "log-plain", "condition": "failure" }
-      ]
+      "definition": {
+        "entry_point": "wh-trigger",
+        "nodes": [
+          {
+            "id": "wh-trigger",
+            "type": "custom",
+            "name": "api_webhook_agent",
+            "position": {
+              "x": 100,
+              "y": 160
+            },
+            "config": {
+              "base_path": "test/itsm-ingest",
+              "allowed_methods": [
+                "POST"
+              ]
+            },
+            "data": {
+              "name": "api_webhook_agent",
+              "label": "API Webhook (test/itsm-ingest)",
+              "node_type": "TRIGGER",
+              "user_properties": {
+                "base_path": "test/itsm-ingest",
+                "allowed_methods": [
+                  "POST"
+                ]
+              }
+            }
+          },
+          {
+            "id": "wh-log",
+            "type": "custom",
+            "name": "log_notification",
+            "position": {
+              "x": 420,
+              "y": 160
+            },
+            "config": {
+              "subject": "[TEST] Webhook Trigger Received",
+              "to": "test-webhook@example.invalid"
+            },
+            "data": {
+              "name": "log_notification",
+              "label": "Log Webhook Payload (Test)",
+              "node_type": "TOOL",
+              "user_properties": {
+                "subject": "[TEST] Webhook Trigger Received",
+                "to": "test-webhook@example.invalid"
+              }
+            }
+          }
+        ],
+        "edges": [
+          {
+            "id": "e-wh-log",
+            "source": "wh-trigger",
+            "target": "wh-log",
+            "condition": "success"
+          }
+        ]
+      },
+      "nodes_structure": "[{\"id\": \"wh-trigger\", \"type\": \"custom\", \"name\": \"api_webhook_agent\", \"position\": {\"x\": 100, \"y\": 160}, \"config\": {\"base_path\": \"test/itsm-ingest\", \"allowed_methods\": [\"POST\"]}, \"data\": {\"name\": \"api_webhook_agent\", \"label\": \"API Webhook (test/itsm-ingest)\", \"node_type\": \"TRIGGER\", \"user_properties\": {\"base_path\": \"test/itsm-ingest\", \"allowed_methods\": [\"POST\"]}}}, {\"id\": \"wh-log\", \"type\": \"custom\", \"name\": \"log_notification\", \"position\": {\"x\": 420, \"y\": 160}, \"config\": {\"subject\": \"[TEST] Webhook Trigger Received\", \"to\": \"test-webhook@example.invalid\"}, \"data\": {\"name\": \"log_notification\", \"label\": \"Log Webhook Payload (Test)\", \"node_type\": \"TOOL\", \"user_properties\": {\"subject\": \"[TEST] Webhook Trigger Received\", \"to\": \"test-webhook@example.invalid\"}}}]",
+      "edges": "[{\"id\": \"e-wh-log\", \"source\": \"wh-trigger\", \"target\": \"wh-log\", \"condition\": \"success\"}]"
+    },
+    {
+      "id": "22222222-2222-4222-8222-222222220203",
+      "name": "[TEST] Scheduled-Agent-Invoke",
+      "description": "TEST-ONLY scheduled agent bridge (scheduler_agent -> agent_invoke_node -> log_notification).",
+      "asset_type": "workflow",
+      "version": 1,
+      "is_enabled": true,
+      "is_runnable": true,
+      "tags": [
+        "test-only",
+        "scheduler",
+        "agent-invoke"
+      ],
+      "definition": {
+        "entry_point": "sched-agent-trigger",
+        "nodes": [
+          {
+            "id": "sched-agent-trigger",
+            "type": "custom",
+            "name": "scheduler_agent",
+            "position": {
+              "x": 80,
+              "y": 160
+            },
+            "config": {
+              "enabled": true,
+              "schedule_mode": "interval",
+              "interval_value": 60,
+              "interval_unit": "minutes",
+              "timezone": "UTC",
+              "target_type": "agent",
+              "overlap_policy": "skip",
+              "misfire_policy": "skip",
+              "payload_template": {
+                "job": "daily_digest",
+                "service": "checkout-api"
+              }
+            },
+            "data": {
+              "name": "scheduler_agent",
+              "label": "Scheduler Trigger (Test Agent)",
+              "node_type": "TRIGGER",
+              "user_properties": {
+                "enabled": true,
+                "schedule_mode": "interval",
+                "interval_value": 60,
+                "interval_unit": "minutes",
+                "timezone": "UTC",
+                "target_type": "agent",
+                "overlap_policy": "skip",
+                "misfire_policy": "skip",
+                "payload_template": {
+                  "job": "daily_digest",
+                  "service": "checkout-api"
+                }
+              }
+            }
+          },
+          {
+            "id": "invoke-digest",
+            "type": "custom",
+            "name": "agent_invoke_node",
+            "position": {
+              "x": 380,
+              "y": 160
+            },
+            "config": {
+              "agent_id": "11111111-1111-4111-8111-111111110102",
+              "prompt_template": "Run {{ job }} for service {{ service }}",
+              "parse_json_output": true,
+              "max_depth": 3,
+              "on_error": "fail"
+            },
+            "data": {
+              "name": "agent_invoke_node",
+              "label": "Invoke Scheduled Digest Agent",
+              "node_type": "NODE",
+              "user_properties": {
+                "agent_id": "11111111-1111-4111-8111-111111110102",
+                "prompt_template": "Run {{ job }} for service {{ service }}",
+                "parse_json_output": true,
+                "max_depth": 3,
+                "on_error": "fail"
+              }
+            }
+          },
+          {
+            "id": "digest-log",
+            "type": "custom",
+            "name": "log_notification",
+            "position": {
+              "x": 680,
+              "y": 160
+            },
+            "config": {
+              "subject": "[TEST] Scheduled Digest Complete",
+              "to": "test-digest@example.invalid"
+            },
+            "data": {
+              "name": "log_notification",
+              "label": "Log Digest Result (Test)",
+              "node_type": "TOOL",
+              "user_properties": {
+                "subject": "[TEST] Scheduled Digest Complete",
+                "to": "test-digest@example.invalid"
+              }
+            }
+          }
+        ],
+        "edges": [
+          {
+            "id": "e-sa-invoke",
+            "source": "sched-agent-trigger",
+            "target": "invoke-digest",
+            "condition": "success"
+          },
+          {
+            "id": "e-sa-log",
+            "source": "invoke-digest",
+            "target": "digest-log",
+            "condition": "success"
+          }
+        ]
+      },
+      "nodes_structure": "[{\"id\": \"sched-agent-trigger\", \"type\": \"custom\", \"name\": \"scheduler_agent\", \"position\": {\"x\": 80, \"y\": 160}, \"config\": {\"enabled\": true, \"schedule_mode\": \"interval\", \"interval_value\": 60, \"interval_unit\": \"minutes\", \"timezone\": \"UTC\", \"target_type\": \"agent\", \"overlap_policy\": \"skip\", \"misfire_policy\": \"skip\", \"payload_template\": {\"job\": \"daily_digest\", \"service\": \"checkout-api\"}}, \"data\": {\"name\": \"scheduler_agent\", \"label\": \"Scheduler Trigger (Test Agent)\", \"node_type\": \"TRIGGER\", \"user_properties\": {\"enabled\": true, \"schedule_mode\": \"interval\", \"interval_value\": 60, \"interval_unit\": \"minutes\", \"timezone\": \"UTC\", \"target_type\": \"agent\", \"overlap_policy\": \"skip\", \"misfire_policy\": \"skip\", \"payload_template\": {\"job\": \"daily_digest\", \"service\": \"checkout-api\"}}}}, {\"id\": \"invoke-digest\", \"type\": \"custom\", \"name\": \"agent_invoke_node\", \"position\": {\"x\": 380, \"y\": 160}, \"config\": {\"agent_id\": \"11111111-1111-4111-8111-111111110102\", \"prompt_template\": \"Run {{ job }} for service {{ service }}\", \"parse_json_output\": true, \"max_depth\": 3, \"on_error\": \"fail\"}, \"data\": {\"name\": \"agent_invoke_node\", \"label\": \"Invoke Scheduled Digest Agent\", \"node_type\": \"NODE\", \"user_properties\": {\"agent_id\": \"11111111-1111-4111-8111-111111110102\", \"prompt_template\": \"Run {{ job }} for service {{ service }}\", \"parse_json_output\": true, \"max_depth\": 3, \"on_error\": \"fail\"}}}, {\"id\": \"digest-log\", \"type\": \"custom\", \"name\": \"log_notification\", \"position\": {\"x\": 680, \"y\": 160}, \"config\": {\"subject\": \"[TEST] Scheduled Digest Complete\", \"to\": \"test-digest@example.invalid\"}, \"data\": {\"name\": \"log_notification\", \"label\": \"Log Digest Result (Test)\", \"node_type\": \"TOOL\", \"user_properties\": {\"subject\": \"[TEST] Scheduled Digest Complete\", \"to\": \"test-digest@example.invalid\"}}}]",
+      "edges": "[{\"id\": \"e-sa-invoke\", \"source\": \"sched-agent-trigger\", \"target\": \"invoke-digest\", \"condition\": \"success\"}, {\"id\": \"e-sa-log\", \"source\": \"invoke-digest\", \"target\": \"digest-log\", \"condition\": \"success\"}]"
+    },
+    {
+      "id": "22222222-2222-4222-8222-222222220204",
+      "name": "[TEST] ITSM-Stream-Triage-57",
+      "description": "TEST-ONLY #57 ITSM stream-to-incident triage demo (simulator mode, zero external Kafka required).",
+      "asset_type": "workflow",
+      "version": 1,
+      "is_enabled": true,
+      "is_runnable": true,
+      "tags": [
+        "test-only",
+        "itsm",
+        "showcase-57"
+      ],
+      "definition": {
+        "entry_point": "itsm-kafka-sim",
+        "nodes": [
+          {
+            "id": "itsm-kafka-sim",
+            "type": "custom",
+            "name": "kafka_stream_listener",
+            "position": {
+              "x": 60,
+              "y": 180
+            },
+            "config": {
+              "mode": "simulator",
+              "topic": "itsm.alerts.sim",
+              "group_id": "test-itsm-triage-57",
+              "source_system": "itsm-sim",
+              "environment": "test",
+              "simulator_file_path": "data/showcase/itsm/stream_events.jsonl",
+              "max_batch_size": 200,
+              "required_fields": "service,message",
+              "poll_window_ms": 1000
+            },
+            "data": {
+              "name": "kafka_stream_listener",
+              "label": "Kafka Listener (Simulator)",
+              "node_type": "TRIGGER",
+              "user_properties": {
+                "mode": "simulator",
+                "topic": "itsm.alerts.sim",
+                "group_id": "test-itsm-triage-57",
+                "source_system": "itsm-sim",
+                "environment": "test",
+                "simulator_file_path": "data/showcase/itsm/stream_events.jsonl",
+                "max_batch_size": 200,
+                "required_fields": "service,message",
+                "poll_window_ms": 1000
+              }
+            }
+          },
+          {
+            "id": "itsm-gate",
+            "type": "custom",
+            "name": "stream_gate",
+            "position": {
+              "x": 340,
+              "y": 180
+            },
+            "config": {
+              "group_by_fields": "service,error_code",
+              "drop_rules_json": "[{\"field\": \"level\", \"op\": \"in\", \"value\": [\"DEBUG\", \"INFO\"]}]",
+              "keep_rules_json": "[]",
+              "min_repeat_count": 3,
+              "severity_bypass_values": "critical,sev1,fatal",
+              "cooldown_ttl_seconds": 300,
+              "max_incidents_per_batch": 10,
+              "max_samples_per_incident": 3
+            },
+            "data": {
+              "name": "stream_gate",
+              "label": "Stream Filter & Dedup Gate",
+              "node_type": "NODE",
+              "user_properties": {
+                "group_by_fields": "service,error_code",
+                "drop_rules_json": "[{\"field\": \"level\", \"op\": \"in\", \"value\": [\"DEBUG\", \"INFO\"]}]",
+                "keep_rules_json": "[]",
+                "min_repeat_count": 3,
+                "severity_bypass_values": "critical,sev1,fatal",
+                "cooldown_ttl_seconds": 300,
+                "max_incidents_per_batch": 10,
+                "max_samples_per_incident": 3
+              }
+            }
+          },
+          {
+            "id": "itsm-investigator",
+            "type": "custom",
+            "name": "agent_invoke_node",
+            "position": {
+              "x": 620,
+              "y": 180
+            },
+            "config": {
+              "agent_id": "11111111-1111-4111-8111-111111110103",
+              "prompt_template": "Investigate collapsed incidents: {{ incidents }}",
+              "parse_json_output": true,
+              "max_depth": 3,
+              "on_error": "fail"
+            },
+            "data": {
+              "name": "agent_invoke_node",
+              "label": "ITSM Investigator Agent",
+              "node_type": "NODE",
+              "user_properties": {
+                "agent_id": "11111111-1111-4111-8111-111111110103",
+                "prompt_template": "Investigate collapsed incidents: {{ incidents }}",
+                "parse_json_output": true,
+                "max_depth": 3,
+                "on_error": "fail"
+              }
+            }
+          },
+          {
+            "id": "itsm-hitl",
+            "type": "custom",
+            "name": "approval_gate",
+            "position": {
+              "x": 900,
+              "y": 180
+            },
+            "config": {
+              "title": "[TEST] Approve Sev-1 Incident Action",
+              "summary_template": "Review ITSM triage output before alerting or remediation.",
+              "approval_rules": [
+                {
+                  "label": "Sev-1 requires admin approval",
+                  "condition": "severity == 'sev1'",
+                  "action": "require_approval",
+                  "approver_type": "role",
+                  "approver_role": "tenant_admin",
+                  "sla_seconds": 1800
+                }
+              ],
+              "default_approver_type": "role",
+              "default_approver_role": "tenant_admin",
+              "default_sla_seconds": 1800,
+              "on_expire_action": "expired",
+              "allow_hold": true,
+              "allow_escalate": true
+            },
+            "data": {
+              "name": "approval_gate",
+              "label": "Sev-1 Approval Gate (HITL)",
+              "node_type": "NODE",
+              "user_properties": {
+                "title": "[TEST] Approve Sev-1 Incident Action",
+                "summary_template": "Review ITSM triage output before alerting or remediation.",
+                "approval_rules": [
+                  {
+                    "label": "Sev-1 requires admin approval",
+                    "condition": "severity == 'sev1'",
+                    "action": "require_approval",
+                    "approver_type": "role",
+                    "approver_role": "tenant_admin",
+                    "sla_seconds": 1800
+                  }
+                ],
+                "default_approver_type": "role",
+                "default_approver_role": "tenant_admin",
+                "default_sla_seconds": 1800,
+                "on_expire_action": "expired",
+                "allow_hold": true,
+                "allow_escalate": true
+              }
+            }
+          },
+          {
+            "id": "itsm-log",
+            "type": "custom",
+            "name": "log_notification",
+            "position": {
+              "x": 1180,
+              "y": 180
+            },
+            "config": {
+              "subject": "[TEST] ITSM Triage Result",
+              "to": "test-itsm@example.invalid"
+            },
+            "data": {
+              "name": "log_notification",
+              "label": "Log Incident Outcome (Test)",
+              "node_type": "TOOL",
+              "user_properties": {
+                "subject": "[TEST] ITSM Triage Result",
+                "to": "test-itsm@example.invalid"
+              }
+            }
+          }
+        ],
+        "edges": [
+          {
+            "id": "e-itsm-gate",
+            "source": "itsm-kafka-sim",
+            "target": "itsm-gate",
+            "condition": "success"
+          },
+          {
+            "id": "e-itsm-inv",
+            "source": "itsm-gate",
+            "target": "itsm-investigator",
+            "condition": "success"
+          },
+          {
+            "id": "e-itsm-hitl",
+            "source": "itsm-investigator",
+            "target": "itsm-hitl",
+            "condition": "success"
+          },
+          {
+            "id": "e-itsm-log",
+            "source": "itsm-hitl",
+            "target": "itsm-log",
+            "condition": "success"
+          },
+          {
+            "id": "e-itsm-dlq-log",
+            "source": "itsm-kafka-sim",
+            "target": "itsm-log",
+            "condition": "failure"
+          }
+        ]
+      },
+      "nodes_structure": "[{\"id\": \"itsm-kafka-sim\", \"type\": \"custom\", \"name\": \"kafka_stream_listener\", \"position\": {\"x\": 60, \"y\": 180}, \"config\": {\"mode\": \"simulator\", \"topic\": \"itsm.alerts.sim\", \"group_id\": \"test-itsm-triage-57\", \"source_system\": \"itsm-sim\", \"environment\": \"test\", \"simulator_file_path\": \"data/showcase/itsm/stream_events.jsonl\", \"max_batch_size\": 200, \"required_fields\": \"service,message\", \"poll_window_ms\": 1000}, \"data\": {\"name\": \"kafka_stream_listener\", \"label\": \"Kafka Listener (Simulator)\", \"node_type\": \"TRIGGER\", \"user_properties\": {\"mode\": \"simulator\", \"topic\": \"itsm.alerts.sim\", \"group_id\": \"test-itsm-triage-57\", \"source_system\": \"itsm-sim\", \"environment\": \"test\", \"simulator_file_path\": \"data/showcase/itsm/stream_events.jsonl\", \"max_batch_size\": 200, \"required_fields\": \"service,message\", \"poll_window_ms\": 1000}}}, {\"id\": \"itsm-gate\", \"type\": \"custom\", \"name\": \"stream_gate\", \"position\": {\"x\": 340, \"y\": 180}, \"config\": {\"group_by_fields\": \"service,error_code\", \"drop_rules_json\": \"[{\\\"field\\\": \\\"level\\\", \\\"op\\\": \\\"in\\\", \\\"value\\\": [\\\"DEBUG\\\", \\\"INFO\\\"]}]\", \"keep_rules_json\": \"[]\", \"min_repeat_count\": 3, \"severity_bypass_values\": \"critical,sev1,fatal\", \"cooldown_ttl_seconds\": 300, \"max_incidents_per_batch\": 10, \"max_samples_per_incident\": 3}, \"data\": {\"name\": \"stream_gate\", \"label\": \"Stream Filter & Dedup Gate\", \"node_type\": \"NODE\", \"user_properties\": {\"group_by_fields\": \"service,error_code\", \"drop_rules_json\": \"[{\\\"field\\\": \\\"level\\\", \\\"op\\\": \\\"in\\\", \\\"value\\\": [\\\"DEBUG\\\", \\\"INFO\\\"]}]\", \"keep_rules_json\": \"[]\", \"min_repeat_count\": 3, \"severity_bypass_values\": \"critical,sev1,fatal\", \"cooldown_ttl_seconds\": 300, \"max_incidents_per_batch\": 10, \"max_samples_per_incident\": 3}}}, {\"id\": \"itsm-investigator\", \"type\": \"custom\", \"name\": \"agent_invoke_node\", \"position\": {\"x\": 620, \"y\": 180}, \"config\": {\"agent_id\": \"11111111-1111-4111-8111-111111110103\", \"prompt_template\": \"Investigate collapsed incidents: {{ incidents }}\", \"parse_json_output\": true, \"max_depth\": 3, \"on_error\": \"fail\"}, \"data\": {\"name\": \"agent_invoke_node\", \"label\": \"ITSM Investigator Agent\", \"node_type\": \"NODE\", \"user_properties\": {\"agent_id\": \"11111111-1111-4111-8111-111111110103\", \"prompt_template\": \"Investigate collapsed incidents: {{ incidents }}\", \"parse_json_output\": true, \"max_depth\": 3, \"on_error\": \"fail\"}}}, {\"id\": \"itsm-hitl\", \"type\": \"custom\", \"name\": \"approval_gate\", \"position\": {\"x\": 900, \"y\": 180}, \"config\": {\"title\": \"[TEST] Approve Sev-1 Incident Action\", \"summary_template\": \"Review ITSM triage output before alerting or remediation.\", \"approval_rules\": [{\"label\": \"Sev-1 requires admin approval\", \"condition\": \"severity == 'sev1'\", \"action\": \"require_approval\", \"approver_type\": \"role\", \"approver_role\": \"tenant_admin\", \"sla_seconds\": 1800}], \"default_approver_type\": \"role\", \"default_approver_role\": \"tenant_admin\", \"default_sla_seconds\": 1800, \"on_expire_action\": \"expired\", \"allow_hold\": true, \"allow_escalate\": true}, \"data\": {\"name\": \"approval_gate\", \"label\": \"Sev-1 Approval Gate (HITL)\", \"node_type\": \"NODE\", \"user_properties\": {\"title\": \"[TEST] Approve Sev-1 Incident Action\", \"summary_template\": \"Review ITSM triage output before alerting or remediation.\", \"approval_rules\": [{\"label\": \"Sev-1 requires admin approval\", \"condition\": \"severity == 'sev1'\", \"action\": \"require_approval\", \"approver_type\": \"role\", \"approver_role\": \"tenant_admin\", \"sla_seconds\": 1800}], \"default_approver_type\": \"role\", \"default_approver_role\": \"tenant_admin\", \"default_sla_seconds\": 1800, \"on_expire_action\": \"expired\", \"allow_hold\": true, \"allow_escalate\": true}}}, {\"id\": \"itsm-log\", \"type\": \"custom\", \"name\": \"log_notification\", \"position\": {\"x\": 1180, \"y\": 180}, \"config\": {\"subject\": \"[TEST] ITSM Triage Result\", \"to\": \"test-itsm@example.invalid\"}, \"data\": {\"name\": \"log_notification\", \"label\": \"Log Incident Outcome (Test)\", \"node_type\": \"TOOL\", \"user_properties\": {\"subject\": \"[TEST] ITSM Triage Result\", \"to\": \"test-itsm@example.invalid\"}}}]",
+      "edges": "[{\"id\": \"e-itsm-gate\", \"source\": \"itsm-kafka-sim\", \"target\": \"itsm-gate\", \"condition\": \"success\"}, {\"id\": \"e-itsm-inv\", \"source\": \"itsm-gate\", \"target\": \"itsm-investigator\", \"condition\": \"success\"}, {\"id\": \"e-itsm-hitl\", \"source\": \"itsm-investigator\", \"target\": \"itsm-hitl\", \"condition\": \"success\"}, {\"id\": \"e-itsm-log\", \"source\": \"itsm-hitl\", \"target\": \"itsm-log\", \"condition\": \"success\"}, {\"id\": \"e-itsm-dlq-log\", \"source\": \"itsm-kafka-sim\", \"target\": \"itsm-log\", \"condition\": \"failure\"}]"
+    },
+    {
+      "id": "22222222-2222-4222-8222-222222220205",
+      "name": "[TEST] ITSM-Log-File-Triage",
+      "description": "TEST-ONLY gateway log triage workflow (read_gateway_log [Tier-2] -> stream_gate -> agent_invoke_node [ITSM Investigator] -> log_notification).",
+      "asset_type": "workflow",
+      "version": "1.0",
+      "tags": [
+        "test",
+        "itsm",
+        "log-file-reader",
+        "dogfood"
+      ],
+      "nodes_structure": "[{\"id\": \"log-reader\", \"type\": \"custom\", \"name\": \"read_gateway_log\", \"position\": {\"x\": 60, \"y\": 180}, \"config\": {}, \"data\": {\"name\": \"read_gateway_log\", \"base_node_name\": \"log_file_reader\", \"tool_id\": \"55555555-5555-4555-8555-555555550501\", \"pinned_version_number\": 1, \"label\": \"Read Gateway Log\", \"node_type\": \"TOOL\", \"user_properties\": {}}}, {\"id\": \"log-gate\", \"type\": \"custom\", \"name\": \"stream_gate\", \"position\": {\"x\": 340, \"y\": 180}, \"config\": {\"group_by_fields\": \"logger,level\", \"drop_rules_json\": \"[]\", \"keep_rules_json\": \"[]\", \"min_repeat_count\": 1, \"cooldown_ttl_seconds\": 60, \"max_incidents_per_batch\": 10, \"max_samples_per_incident\": 3}, \"data\": {\"name\": \"stream_gate\", \"label\": \"Event Filter & Dedup Gate\", \"node_type\": \"NODE\", \"user_properties\": {\"group_by_fields\": \"logger,level\", \"drop_rules_json\": \"[]\", \"keep_rules_json\": \"[]\", \"min_repeat_count\": 1, \"cooldown_ttl_seconds\": 60, \"max_incidents_per_batch\": 10, \"max_samples_per_incident\": 3}}}, {\"id\": \"log-investigator\", \"type\": \"custom\", \"name\": \"agent_invoke_node\", \"position\": {\"x\": 620, \"y\": 180}, \"config\": {\"agent_id\": \"11111111-1111-4111-8111-111111110103\", \"prompt_template\": \"Analyze gateway log events: {{ incidents }}\", \"parse_json_output\": true, \"max_depth\": 3, \"on_error\": \"fail\"}, \"data\": {\"name\": \"agent_invoke_node\", \"label\": \"ITSM Investigator Agent\", \"node_type\": \"NODE\", \"user_properties\": {\"agent_id\": \"11111111-1111-4111-8111-111111110103\", \"prompt_template\": \"Analyze gateway log events: {{ incidents }}\", \"parse_json_output\": true, \"max_depth\": 3, \"on_error\": \"fail\"}}}, {\"id\": \"log-notify\", \"type\": \"custom\", \"name\": \"log_notification\", \"position\": {\"x\": 900, \"y\": 180}, \"config\": {\"subject\": \"[TEST] Gateway Log Triage Result\", \"to\": \"test-itsm@example.invalid\"}, \"data\": {\"name\": \"log_notification\", \"label\": \"Log Triage Outcome (Test)\", \"node_type\": \"TOOL\", \"user_properties\": {\"subject\": \"[TEST] Gateway Log Triage Result\", \"to\": \"test-itsm@example.invalid\"}}}]",
+      "edges": "[{\"id\": \"e-log-gate\", \"source\": \"log-reader\", \"target\": \"log-gate\", \"condition\": \"success\"}, {\"id\": \"e-log-inv\", \"source\": \"log-gate\", \"target\": \"log-investigator\", \"condition\": \"success\"}, {\"id\": \"e-log-notify\", \"source\": \"log-investigator\", \"target\": \"log-notify\", \"condition\": \"success\"}]",
+      "is_enabled": true,
+      "is_runnable": true,
+      "definition": {
+        "entry_point": "log-reader",
+        "nodes": [
+          {
+            "id": "log-reader",
+            "type": "custom",
+            "name": "read_gateway_log",
+            "position": {
+              "x": 60,
+              "y": 180
+            },
+            "config": {},
+            "data": {
+              "name": "read_gateway_log",
+              "base_node_name": "log_file_reader",
+              "tool_id": "55555555-5555-4555-8555-555555550501",
+              "pinned_version_number": 1,
+              "label": "Read Gateway Log",
+              "node_type": "TOOL",
+              "user_properties": {}
+            }
+          },
+          {
+            "id": "log-gate",
+            "type": "custom",
+            "name": "stream_gate",
+            "position": {
+              "x": 340,
+              "y": 180
+            },
+            "config": {
+              "group_by_fields": "logger,level",
+              "drop_rules_json": "[]",
+              "keep_rules_json": "[]",
+              "min_repeat_count": 1,
+              "cooldown_ttl_seconds": 60,
+              "max_incidents_per_batch": 10,
+              "max_samples_per_incident": 3
+            },
+            "data": {
+              "name": "stream_gate",
+              "label": "Event Filter & Dedup Gate",
+              "node_type": "NODE",
+              "user_properties": {
+                "group_by_fields": "logger,level",
+                "drop_rules_json": "[]",
+                "keep_rules_json": "[]",
+                "min_repeat_count": 1,
+                "cooldown_ttl_seconds": 60,
+                "max_incidents_per_batch": 10,
+                "max_samples_per_incident": 3
+              }
+            }
+          },
+          {
+            "id": "log-investigator",
+            "type": "custom",
+            "name": "agent_invoke_node",
+            "position": {
+              "x": 620,
+              "y": 180
+            },
+            "config": {
+              "agent_id": "11111111-1111-4111-8111-111111110103",
+              "prompt_template": "Analyze gateway log events: {{ incidents }}",
+              "parse_json_output": true,
+              "max_depth": 3,
+              "on_error": "fail"
+            },
+            "data": {
+              "name": "agent_invoke_node",
+              "label": "ITSM Investigator Agent",
+              "node_type": "NODE",
+              "user_properties": {
+                "agent_id": "11111111-1111-4111-8111-111111110103",
+                "prompt_template": "Analyze gateway log events: {{ incidents }}",
+                "parse_json_output": true,
+                "max_depth": 3,
+                "on_error": "fail"
+              }
+            }
+          },
+          {
+            "id": "log-notify",
+            "type": "custom",
+            "name": "log_notification",
+            "position": {
+              "x": 900,
+              "y": 180
+            },
+            "config": {
+              "subject": "[TEST] Gateway Log Triage Result",
+              "to": "test-itsm@example.invalid"
+            },
+            "data": {
+              "name": "log_notification",
+              "label": "Log Triage Outcome (Test)",
+              "node_type": "TOOL",
+              "user_properties": {
+                "subject": "[TEST] Gateway Log Triage Result",
+                "to": "test-itsm@example.invalid"
+              }
+            }
+          }
+        ],
+        "edges": [
+          {
+            "id": "e-log-gate",
+            "source": "log-reader",
+            "target": "log-gate",
+            "condition": "success"
+          },
+          {
+            "id": "e-log-inv",
+            "source": "log-gate",
+            "target": "log-investigator",
+            "condition": "success"
+          },
+          {
+            "id": "e-log-notify",
+            "source": "log-investigator",
+            "target": "log-notify",
+            "condition": "success"
+          }
+        ]
+      }
+    }
+  ],
+  "workflow_node_properties": [
+    {
+      "id": "8a1c6f10-4b22-4c18-9e2a-000000000001",
+      "workflow_id": "155e28c1-342e-4c67-a745-00c0e1428ccf",
+      "agent_node_id": "kafka-trigger",
+      "agent_name": "kafka_stream_listener",
+      "label": "Kafka Stream Listener",
+      "properties": {
+        "mode": "simulator",
+        "topic": "ops.telemetry.events",
+        "group_id": "kafka-test-wf",
+        "source_system": "ops-kafka-sim",
+        "environment": "sandbox",
+        "simulator_file_path": "data/kafka_test_events.jsonl",
+        "max_batch_size": 200,
+        "required_fields": "service,message",
+        "poll_window_ms": 1000
+      }
+    },
+    {
+      "id": "33333333-3333-4333-8333-333333330301",
+      "workflow_id": "22222222-2222-4222-8222-222222220201",
+      "agent_node_id": "sched-trigger",
+      "agent_name": "scheduler_agent",
+      "label": "Scheduler Trigger (Test)",
+      "properties": {
+        "enabled": true,
+        "schedule_mode": "interval",
+        "interval_value": 60,
+        "interval_unit": "minutes",
+        "timezone": "UTC",
+        "target_type": "workflow",
+        "overlap_policy": "skip",
+        "misfire_policy": "skip",
+        "payload_template": {
+          "job": "test_heartbeat",
+          "service": "gateway-smoke",
+          "subject": "[TEST] Scheduled Workflow Heartbeat"
+        }
+      }
+    },
+    {
+      "id": "33333333-3333-4333-8333-333333330302",
+      "workflow_id": "22222222-2222-4222-8222-222222220202",
+      "agent_node_id": "wh-trigger",
+      "agent_name": "api_webhook_agent",
+      "label": "API Webhook (test/itsm-ingest)",
+      "properties": {
+        "base_path": "test/itsm-ingest",
+        "allowed_methods": [
+          "POST"
+        ]
+      }
+    },
+    {
+      "id": "33333333-3333-4333-8333-333333330303",
+      "workflow_id": "22222222-2222-4222-8222-222222220203",
+      "agent_node_id": "sched-agent-trigger",
+      "agent_name": "scheduler_agent",
+      "label": "Scheduler Trigger (Test Agent)",
+      "properties": {
+        "enabled": true,
+        "schedule_mode": "interval",
+        "interval_value": 60,
+        "interval_unit": "minutes",
+        "timezone": "UTC",
+        "target_type": "agent",
+        "overlap_policy": "skip",
+        "misfire_policy": "skip",
+        "payload_template": {
+          "job": "daily_digest",
+          "service": "checkout-api"
+        }
+      }
+    },
+    {
+      "id": "33333333-3333-4333-8333-333333330304",
+      "workflow_id": "22222222-2222-4222-8222-222222220204",
+      "agent_node_id": "itsm-kafka-sim",
+      "agent_name": "kafka_stream_listener",
+      "label": "Kafka Listener (Simulator)",
+      "properties": {
+        "mode": "simulator",
+        "topic": "itsm.alerts.sim",
+        "group_id": "test-itsm-triage-57",
+        "source_system": "itsm-sim",
+        "environment": "test",
+        "simulator_file_path": "data/showcase/itsm/stream_events.jsonl",
+        "max_batch_size": 200,
+        "required_fields": "service,message",
+        "poll_window_ms": 1000
+      }
+    },
+    {
+      "id": "33333333-3333-4333-8333-333333330305",
+      "workflow_id": "22222222-2222-4222-8222-222222220205",
+      "agent_node_id": "log-reader",
+      "agent_name": "read_gateway_log",
+      "label": "Read Gateway Log",
+      "properties": {}
+    },
+    {
+      "id": "33333333-3333-4333-8333-333333330306",
+      "workflow_id": "22222222-2222-4222-8222-222222220205",
+      "agent_node_id": "log-investigator",
+      "agent_name": "agent_invoke_node",
+      "label": "ITSM Investigator Agent",
+      "properties": {
+        "agent_id": "11111111-1111-4111-8111-111111110103",
+        "prompt_template": "Analyze gateway log events: {{ incidents }}",
+        "parse_json_output": true,
+        "max_depth": 3,
+        "on_error": "fail"
+      }
     }
   ]
 }

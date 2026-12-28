@@ -159,6 +159,7 @@ class TenantToolSummary(BaseModel):
     base_node_name: Optional[str] = None
     category_id: Optional[str] = None
     category_label: Optional[str] = None
+    category_inherited: bool = False
     slug: str
     name: str
     description: Optional[str] = None

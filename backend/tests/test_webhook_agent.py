@@ -6,30 +6,30 @@ from app.nodes.registry import NodesRegistry
 
 @pytest.mark.asyncio
 async def test_webhook_agent_signature_validation():
-    # 1. Test when no token is configured (should allow access)
+    """
+    Gateway auth (JWT / gw_live_ API key) runs upstream in dynamic_api_guard;
+    WebhookAgent.validate_request enforces non-empty Bearer Authorization header.
+    """
     agent = WebhookAgent()
     agent.properties = {}
-    
+
     mock_request = MagicMock(spec=Request)
+
+    # 1. Missing Authorization header -> reject
     mock_request.headers = {}
-    
-    is_valid = await agent.validate_request(mock_request, "some_payload")
-    assert is_valid is True
+    assert await agent.validate_request(mock_request, "some_payload") is False
 
-    # 2. Test when token is configured but none is provided (should reject)
-    agent.properties = {"auth_token": "my-secret-token"}
-    is_valid = await agent.validate_request(mock_request, "some_payload")
-    assert is_valid is False
+    # 2. Non-Bearer scheme -> reject
+    mock_request.headers = {"Authorization": "Basic abc123"}
+    assert await agent.validate_request(mock_request, "some_payload") is False
 
-    # 3. Test when correct token is provided in headers (should authorize)
-    mock_request.headers = {"Authorization": "Bearer my-secret-token"}
-    is_valid = await agent.validate_request(mock_request, "some_payload")
-    assert is_valid is True
+    # 3. Empty Bearer token -> reject
+    mock_request.headers = {"Authorization": "Bearer   "}
+    assert await agent.validate_request(mock_request, "some_payload") is False
 
-    # 4. Test when incorrect token is provided (should reject)
-    mock_request.headers = {"Authorization": "Bearer wrong-token"}
-    is_valid = await agent.validate_request(mock_request, "some_payload")
-    assert is_valid is False
+    # 4. Non-empty Bearer token -> allow (actual JWT/key verified by dynamic_api_guard)
+    mock_request.headers = {"Authorization": "Bearer gw_live_example_key"}
+    assert await agent.validate_request(mock_request, "some_payload") is True
 
 
 def test_registry_property_merge_logic():
