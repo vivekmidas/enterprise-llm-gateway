@@ -1,7 +1,12 @@
 # Mock presidio and spacy libraries to prevent network calls and spaCy downloads during test runs
+import os
 import sys
 import re
 from unittest.mock import MagicMock
+
+# Isolate pytest Redis writes (traces, caches) from the live app DB (default DB 0).
+# Uses setdefault so explicit REDIS_DB=<n> env overrides still work in CI.
+os.environ.setdefault("REDIS_DB", "15")
 
 class MockRecognizerResult:
     def __init__(self, entity_type: str, start: int, end: int, score: float = 0.85):
