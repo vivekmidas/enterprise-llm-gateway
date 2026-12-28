@@ -1,0 +1,98 @@
+{
+  "name": "log_file_reader",
+  "label": "Network / Local File Reader",
+  "node_type": "NODE",
+  "description": "Incrementally tails structured log files (JSONL/NDJSON/text) from Tier-1 allowlisted local paths, mounted drives, or UNC network shares (\\\\server\\share\\... or //server/share/...) with inode/fingerprint/offset cursor tracking and rotation detection. Use via Tier-1 tenant_node_configs + Tier-2 tenant_tools.",
+  "version": "1.2.0",
+  "category": "book",
+  "group": "Storage",
+  "icon": "file-text",
+  "color": "#0EA5E9",
+  "badge": "FILE",
+  "sub_label": "Network / Local",
+  "file_name": "log_file_reader_node.py",
+  "class_name": "LogFileReaderNode",
+  "user_properties": [
+    {
+      "key": "file_name",
+      "type": "string",
+      "label": "File Name",
+      "default": "",
+      "required": true,
+      "description": "Exact file name (or relative subpath) to read. Resolved strictly against the first directory in Tier-1 allowed_dirs (no searching). Absolute or UNC paths must stay inside allowed_dirs."
+    },
+    {
+      "key": "start_from",
+      "type": "select",
+      "label": "Initial Read Position",
+      "default": "end",
+      "options": ["end", "beginning"],
+      "required": false,
+      "description": "Where to start when no saved cursor exists. 'end' avoids replay floods after Redis restarts; 'beginning' reads existing lines."
+    },
+    {
+      "key": "max_lines",
+      "type": "integer",
+      "label": "Max Lines Per Run",
+      "default": 200,
+      "required": false,
+      "description": "Maximum number of complete lines to read per poll (1-2000)."
+    },
+    {
+      "key": "allow_node_testing",
+      "label": "Allow Node Testing",
+      "value": true,
+      "default": true
+    }
+  ],
+  "system_properties": [
+    {
+      "key": "allowed_dirs",
+      "type": "string",
+      "label": "Allowed Directories",
+      "default": "",
+      "required": true,
+      "description": "Comma-separated allowlisted directories, mounted drives (/mnt/..., /Volumes/...), or UNC network shares (\\\\server\\share\\... or //server/share/...). Required on Tier-1 tenant_node_configs."
+    },
+    {
+      "key": "include_extensions",
+      "type": "string",
+      "label": "Allowed Extensions",
+      "default": ".jsonl, .ndjson, .log, .txt",
+      "required": false,
+      "description": "Comma-separated list of permitted file extensions."
+    },
+    {
+      "key": "max_bytes",
+      "type": "integer",
+      "label": "Max Bytes Per Run",
+      "default": 262144,
+      "required": false,
+      "description": "Maximum bytes read from the file in a single run (default 256 KB)."
+    },
+    {
+      "key": "max_line_bytes",
+      "type": "integer",
+      "label": "Max Single Line Bytes",
+      "default": 16384,
+      "required": false,
+      "description": "Maximum length of a single line before truncating to prevent memory spikes (default 16 KB)."
+    }
+  ],
+  "input_contract": {
+    "type": "object",
+    "properties": {
+      "reset_cursor": { "type": "boolean", "default": false }
+    }
+  },
+  "output_contract": {
+    "type": "object",
+    "properties": {
+      "source_id": { "type": "string" },
+      "events": { "type": "array" },
+      "dead_letters": { "type": "array" },
+      "stats": { "type": "object" },
+      "cursor": { "type": "object" }
+    }
+  }
+}

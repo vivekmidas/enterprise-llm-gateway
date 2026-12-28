@@ -60,13 +60,16 @@ async def deactivate_workflow(workflow: WorkflowDefinition):
     from app.nodes.registry import NodesRegistry
     from app.nodes.base import TriggerNode
     workflow_config = workflow.model_dump()
-    for node in workflow_config.get("nodes_structure", []):
+    nodes = workflow_config.get("nodes_structure") or (workflow_config.get("definition") or {}).get("nodes") or []
+    for node in nodes:
         node_data = node.get("data", {})
         node_props = node_data.get("properties") or {}
-        node_type = str(node_props.get("node_type") or node.get("type") or "").lower()
+        node_type = str(node_props.get("node_type") or node_data.get("node_type") or node.get("type") or "").lower()
         agent_name = node_data.get("name") or node.get("name")
+        if not agent_name:
+            continue
         agent = NodesRegistry.get_node(agent_name)
-        if node_type.upper() in {"TRIGGER"} or isinstance(agent, TriggerNode):
+        if node_type.upper() == "TRIGGER" or isinstance(agent, TriggerNode):
             if agent and hasattr(agent, "deactivate"):
                 await agent.deactivate(node["id"])
 
@@ -79,14 +82,15 @@ async def activate_workflow(workflow: WorkflowDefinition):
     from app.nodes.base import TriggerNode
     logger.info("activating workflows", name=__name__)
     workflow_config = workflow.model_dump()
-    for node in workflow_config.get("nodes_structure", []):
-        logger.info("activating workflow", workflow_id=workflow_config.get("id"), node_count=workflow_config.get("nodes_structure").__len__())
+    nodes = workflow_config.get("nodes_structure") or (workflow_config.get("definition") or {}).get("nodes") or []
+    for node in nodes:
+        logger.info("activating workflow", workflow_id=workflow_config.get("id"), node_count=len(nodes))
         node_data = node.get("data", {})
         node_props =  node_data.get("properties") or {}
         n_type = node.get("type", "agent") or "agent"
         
         # Identify functional node type (Trigger/Start)
-        node_type = str(node_props.get("node_type") or node.get("type") or "").lower()
+        node_type = str(node_props.get("node_type") or node_data.get("node_type") or node.get("type") or "").lower()
         agent_name = node_data.get("name") or node.get("name")
         agent = NodesRegistry.get_node(agent_name)
         
@@ -190,12 +194,21 @@ async def sync_workflows_runnability(db: AsyncSession) -> None:
 async def delete_workflow(workflow_id: str, version: Optional[str] = None, client_id: Optional[str] = None) -> bool:
     """Public service method to delete workflow"""
     logger.info("delete_workflow_request", workflow_id=workflow_id, version=version, tenant_id=client_id)
-    try:
-        wf = await load_workflow_from_store(workflow_id, version)
-        await deactivate_workflow(wf)
-    except Exception:
-        pass
-    return await delete_workflow_from_store(workflow_id, version)
+    wf = await load_workflow_from_store(workflow_id, version, customer_id=client_id)
+    if client_id is not None and wf.customer_id is not None and str(wf.customer_id) != str(client_id):
+        raise HTTPException(status_code=403, detail="Access denied: workflow belongs to another tenant")
+    deleted = await delete_workflow_from_store(workflow_id, version)
+    if deleted:
+        try:
+            await deactivate_workflow(wf)
+        except Exception as de:
+            logger.warning(
+                "failed_to_deactivate_workflow_on_delete",
+                workflow_id=workflow_id,
+                error=str(de),
+                exc_info=True,
+            )
+    return deleted
 
 
 async def get_workflow(workflow_id: str, version: Optional[str] = None) -> WorkflowDefinition:

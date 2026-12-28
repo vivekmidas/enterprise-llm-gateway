@@ -17,3 +17,5 @@ mysql_data/
 *.tar
 *.tar.gz
 e2e/reports/
+logs/
+backend/logs/
