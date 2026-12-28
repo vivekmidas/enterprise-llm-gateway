@@ -1076,6 +1076,8 @@ async def run_workflow_execution(
         "api_key_id": caller_api_key_id,
     }
     context: Dict[str, Any] = {
+        "customer_id": str(workflow_customer_id or current_user.customer_id or "").strip() or None,
+        "workflow_id": workflow_id,
         "user_data": user_data,
         "metadata": meta,
         "caller_domain": meta.get("caller_domain", "external"),

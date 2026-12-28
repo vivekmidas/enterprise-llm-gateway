@@ -244,6 +244,9 @@ class AgentInvokeNode(BaseNode):
             else "completed"
         )
         structured_output = try_extract_json(final_answer) if (parse_json_output and not paused_hitl) else None
+        # Manifest contract declares structured_output as object; wrap top-level JSON arrays cleanly.
+        if isinstance(structured_output, list):
+            structured_output = {"items": structured_output}
 
         result = {
             "schema_version": "1.0",

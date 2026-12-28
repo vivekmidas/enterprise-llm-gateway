@@ -290,12 +290,14 @@ class SchedulerAgent(TriggerNode):
         )
 
     async def deactivate(self, agent_node_id: str) -> None:
-        """Cancel the background task for a specific scheduler instance."""
+        """Cancel the background task and clear workflow config for a specific scheduler instance."""
         if hasattr(self, "_tasks") and agent_node_id in self._tasks:
             self._tasks.pop(agent_node_id).cancel()
             self.logger.info("scheduler_instance_deactivated", agent_node_id=agent_node_id)
         if hasattr(self, "_in_flight"):
             self._in_flight.discard(agent_node_id)
+        if hasattr(self, "_workflows"):
+            self._workflows.pop(agent_node_id, None)
 
     async def _instance_scheduler_loop(self, agent_node_id: str, config: Dict[str, Any]) -> None:
         """Background loop honoring cron/interval/once cadence and overlap_policy."""
