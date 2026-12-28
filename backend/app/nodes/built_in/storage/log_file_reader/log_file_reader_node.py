@@ -18,8 +18,6 @@ from app.nodes.base import BaseNode
 
 logger = structlog.get_logger(__name__)
 
-_BACKEND_DIR = Path(__file__).resolve().parents[5]
-_DEFAULT_ALLOWED_DIRS = (_BACKEND_DIR / "logs",)
 _DEFAULT_EXTENSIONS = (".jsonl", ".ndjson", ".log", ".txt")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _MAX_RECENT_HASHES = 100
@@ -68,16 +66,21 @@ def _header_fingerprint(fd: int, size: int) -> str:
         os.lseek(fd, cur, os.SEEK_SET)
 
 
-def _get_allowed_dirs() -> List[Path]:
-    raw = os.getenv("LOG_READER_ALLOWED_DIRS", "").strip()
-    if not raw:
-        return [d.resolve() for d in _DEFAULT_ALLOWED_DIRS]
+def _parse_allowed_dirs(raw_value: Any) -> List[Path]:
+    """Parse Tier-1 system_properties.allowed_dirs (comma-separated string or list)."""
+    if isinstance(raw_value, (list, tuple)):
+        parts = [str(item).strip() for item in raw_value]
+    elif isinstance(raw_value, str):
+        parts = [part.strip() for part in raw_value.split(",")]
+    else:
+        parts = []
     dirs: List[Path] = []
-    for part in raw.split(","):
-        cleaned = part.strip()
+    for cleaned in parts:
         if cleaned:
             dirs.append(Path(cleaned) if _is_unc_path(cleaned) else Path(cleaned).resolve())
-    return dirs or [d.resolve() for d in _DEFAULT_ALLOWED_DIRS]
+    if not dirs:
+        raise ValueError("allowed_dirs is required in Tier-1 system_properties.")
+    return dirs
 
 
 def _line_hash(raw_bytes: bytes) -> str:
@@ -99,7 +102,7 @@ def _validate_local_path(raw_path: str, allowed_dirs: List[Path], allowed_exts: 
             for base in allowed_unc
         ):
             raise ValueError(
-                "Invalid network path: UNC share is outside LOG_READER_ALLOWED_DIRS."
+                "Invalid network path: UNC share is outside Tier-1 allowed_dirs."
             )
         suffix = Path(norm_target).suffix.lower()
         if suffix not in allowed_exts:
@@ -117,7 +120,7 @@ def _validate_local_path(raw_path: str, allowed_dirs: List[Path], allowed_exts: 
     local_allowed = [d for d in allowed_dirs if not _is_unc_path(str(d))]
     if not any(resolved == base or base in resolved.parents for base in local_allowed):
         raise ValueError(
-            "Invalid file path: path is outside LOG_READER_ALLOWED_DIRS."
+            "Invalid file path: path is outside Tier-1 allowed_dirs."
         )
     if resolved.suffix.lower() not in allowed_exts:
         raise ValueError(
@@ -280,29 +283,23 @@ class LogFileReaderNode(BaseNode):
 
         ctx = inp.context or {}
         workflow_id = str(ctx.get("workflow_id") or config.get("workflow_id") or "default")
-        file_path = str(data.get("file_path") or config.get("file_path") or "").strip()
-        if not file_path:
-            return self._error(inp, 400, "file_path is required.")
+        file_name = str(config.get("file_name") or "").strip()
+        if not file_name:
+            return self._error(inp, 400, "file_name is required.")
 
-        start_from = str(data.get("start_from") or config.get("start_from") or "end").strip().lower()
+        start_from = str(config.get("start_from") or "end").strip().lower()
         if start_from not in ("end", "beginning"):
             start_from = "end"
         reset_cursor = bool(data.get("reset_cursor") or config.get("reset_cursor", False))
-        enforce_tenant_filter = config.get("enforce_tenant_filter", False)
-        if isinstance(enforce_tenant_filter, str):
-            enforce_tenant_filter = enforce_tenant_filter.strip().lower() not in ("false", "0", "no")
-        else:
-            enforce_tenant_filter = bool(enforce_tenant_filter)
 
-        max_lines = _clamp_int(data.get("max_lines", config.get("max_lines", 200)), 200, 1, 2000)
-        max_bytes = _clamp_int(data.get("max_bytes", config.get("max_bytes", 262144)), 262144, 1024, 5 * 1024 * 1024)
-        max_line_bytes = _clamp_int(
-            data.get("max_line_bytes", config.get("max_line_bytes", 16384)), 16384, 256, 262144
-        )
+        max_lines = _clamp_int(config.get("max_lines", 200), 200, 1, 2000)
+        max_bytes = _clamp_int(config.get("max_bytes", 262144), 262144, 1024, 5 * 1024 * 1024)
+        max_line_bytes = _clamp_int(config.get("max_line_bytes", 16384), 16384, 256, 262144)
         allowed_exts = _parse_extensions(config.get("include_extensions"))
 
         try:
-            resolved = _validate_local_path(file_path, _get_allowed_dirs(), allowed_exts)
+            allowed_dirs = _parse_allowed_dirs(config.get("allowed_dirs"))
+            resolved = _validate_local_path(file_name, allowed_dirs, allowed_exts)
         except ValueError as exc:
             return self._error(inp, 400, str(exc))
 
@@ -340,7 +337,6 @@ class LogFileReaderNode(BaseNode):
         recent_hashes: List[str] = list(read_result["new_cursor"].get("recent_hashes") or [])
         seen_set = set(recent_hashes)
         deduped = 0
-        filtered_out = 0
 
         for raw_line in read_result["raw_lines"]:
             stripped = raw_line.strip()
@@ -365,11 +361,6 @@ class LogFileReaderNode(BaseNode):
             if not isinstance(parsed, dict):
                 dead_letters.append({"reason": "non_object_json", "raw_preview": text[:200]})
                 continue
-            if enforce_tenant_filter:
-                event_tenant = parsed.get("customer_id")
-                if event_tenant is None or str(event_tenant) != customer_id:
-                    filtered_out += 1
-                    continue
             events.append(parsed)
 
         new_cursor = dict(read_result["new_cursor"])
@@ -383,7 +374,6 @@ class LogFileReaderNode(BaseNode):
             "stats": {
                 "read_lines": len(read_result["raw_lines"]),
                 "emitted": len(events),
-                "filtered_out": filtered_out,
                 "deduped": deduped,
                 "dead_letters": len(dead_letters),
                 "rotated": read_result["rotated"],

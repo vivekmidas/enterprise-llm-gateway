@@ -2,8 +2,8 @@
   "name": "log_file_reader",
   "label": "Network / Local File Reader",
   "node_type": "NODE",
-  "description": "Incrementally tails structured log files (JSONL/NDJSON/text) from allowlisted local paths, mounted drives, or UNC network shares (\\\\server\\share\\... or //server/share/...) with inode/fingerprint/offset cursor tracking and rotation detection.",
-  "version": "1.1.0",
+  "description": "Incrementally tails structured log files (JSONL/NDJSON/text) from Tier-1 allowlisted local paths, mounted drives, or UNC network shares (\\\\server\\share\\... or //server/share/...) with inode/fingerprint/offset cursor tracking and rotation detection. Use via Tier-1 tenant_node_configs + Tier-2 tenant_tools.",
+  "version": "1.2.0",
   "category": "book",
   "group": "Storage",
   "icon": "file-text",
@@ -14,12 +14,12 @@
   "class_name": "LogFileReaderNode",
   "user_properties": [
     {
-      "key": "file_path",
+      "key": "file_name",
       "type": "string",
-      "label": "File Path or Network Share",
-      "default": "gateway.jsonl",
+      "label": "File Name",
+      "default": "",
       "required": true,
-      "description": "Path inside LOG_READER_ALLOWED_DIRS (default backend/logs/), including mounted drives (/mnt/..., /Volumes/...) or allowlisted UNC shares (\\\\server\\share\\... or //server/share/...)."
+      "description": "Exact file name (or relative subpath) to read. Resolved strictly against the first directory in Tier-1 allowed_dirs (no searching). Absolute or UNC paths must stay inside allowed_dirs."
     },
     {
       "key": "start_from",
@@ -39,6 +39,30 @@
       "description": "Maximum number of complete lines to read per poll (1-2000)."
     },
     {
+      "key": "allow_node_testing",
+      "label": "Allow Node Testing",
+      "value": true,
+      "default": true
+    }
+  ],
+  "system_properties": [
+    {
+      "key": "allowed_dirs",
+      "type": "string",
+      "label": "Allowed Directories",
+      "default": "",
+      "required": true,
+      "description": "Comma-separated allowlisted directories, mounted drives (/mnt/..., /Volumes/...), or UNC network shares (\\\\server\\share\\... or //server/share/...). Required on Tier-1 tenant_node_configs."
+    },
+    {
+      "key": "include_extensions",
+      "type": "string",
+      "label": "Allowed Extensions",
+      "default": ".jsonl, .ndjson, .log, .txt",
+      "required": false,
+      "description": "Comma-separated list of permitted file extensions."
+    },
+    {
       "key": "max_bytes",
       "type": "integer",
       "label": "Max Bytes Per Run",
@@ -53,36 +77,11 @@
       "default": 16384,
       "required": false,
       "description": "Maximum length of a single line before truncating to prevent memory spikes (default 16 KB)."
-    },
-    {
-      "key": "enforce_tenant_filter",
-      "type": "boolean",
-      "label": "Enforce Tenant Filter",
-      "default": false,
-      "required": false,
-      "description": "Optional: when enabled, only JSON lines whose customer_id matches the executing tenant are emitted. Leave off for shared/system or external logs without customer_id."
-    },
-    {
-      "key": "include_extensions",
-      "type": "string",
-      "label": "Allowed Extensions",
-      "default": ".jsonl, .ndjson, .log, .txt",
-      "required": false,
-      "description": "Comma-separated list of permitted file extensions."
-    },
-    {
-      "key": "allow_node_testing",
-      "label": "Allow Node Testing",
-      "value": true,
-      "default": true
     }
   ],
-  "system_properties": [],
   "input_contract": {
     "type": "object",
     "properties": {
-      "file_path": { "type": "string" },
-      "start_from": { "type": "string", "enum": ["end", "beginning"] },
       "reset_cursor": { "type": "boolean", "default": false }
     }
   },

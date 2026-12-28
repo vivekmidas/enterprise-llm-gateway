@@ -86,6 +86,83 @@
       },
       "default_properties": {},
       "is_enabled": true
+    },
+    {
+      "id": "44444444-4444-4444-8444-444444440401",
+      "slug": "gateway_logs_reader",
+      "name": "Gateway Logs Reader",
+      "base_node_name": "log_file_reader",
+      "category_id": null,
+      "resource_mode": "BASE_ONLY",
+      "description": "Tier-1 log file reader config locking allowed directories and safety caps (set LOG_READER_ALLOWED_DIRS before live runs).",
+      "system_properties": {
+        "allowed_dirs": "${LOG_READER_ALLOWED_DIRS}",
+        "include_extensions": ".jsonl, .ndjson, .log, .txt",
+        "max_bytes": 262144,
+        "max_line_bytes": 16384
+      },
+      "default_properties": {},
+      "is_enabled": true
+    }
+  ],
+  "tenant_tools": [
+    {
+      "id": "55555555-5555-4555-8555-555555550501",
+      "parent_resource_id": "44444444-4444-4444-8444-444444440401",
+      "category_id": null,
+      "slug": "read_gateway_log",
+      "name": "Read Gateway Log",
+      "description": "Tier-2 tool narrowing gateway_logs_reader to gateway.jsonl.",
+      "visibility": "TENANT_SHARED",
+      "lifecycle_status": "PUBLISHED",
+      "active_version_number": 1,
+      "risk_level": "READ_ONLY",
+      "hitl_policy": "OPTIONAL",
+      "is_mcp_exposed": false,
+      "is_enabled": true
+    }
+  ],
+  "tool_versions": [
+    {
+      "id": "66666666-6666-4666-8666-666666660601",
+      "tool_id": "55555555-5555-4555-8555-555555550501",
+      "version_number": 1,
+      "locked_functional_config": {
+        "file_name": "gateway.jsonl",
+        "start_from": "beginning",
+        "max_lines": 50
+      },
+      "exposed_input_schema": {
+        "type": "object",
+        "properties": {
+          "reset_cursor": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "source_id": {
+            "type": "string"
+          },
+          "events": {
+            "type": "array"
+          },
+          "dead_letters": {
+            "type": "array"
+          },
+          "stats": {
+            "type": "object"
+          },
+          "cursor": {
+            "type": "object"
+          }
+        }
+      },
+      "is_breaking_change": false,
+      "changelog": "Initial Tier-2 tool for reading gateway.jsonl via gateway_logs_reader."
     }
   ],
   "customer_nodes": [
@@ -1031,7 +1108,7 @@
     {
       "id": "22222222-2222-4222-8222-222222220205",
       "name": "[TEST] ITSM-Log-File-Triage",
-      "description": "TEST-ONLY gateway log triage workflow (log_file_reader -> stream_gate -> agent_invoke_node [ITSM Investigator] -> log_notification).",
+      "description": "TEST-ONLY gateway log triage workflow (read_gateway_log [Tier-2] -> stream_gate -> agent_invoke_node [ITSM Investigator] -> log_notification).",
       "asset_type": "workflow",
       "version": "1.0",
       "tags": [
@@ -1040,7 +1117,7 @@
         "log-file-reader",
         "dogfood"
       ],
-      "nodes_structure": "[{\"id\": \"log-reader\", \"type\": \"custom\", \"name\": \"log_file_reader\", \"position\": {\"x\": 60, \"y\": 180}, \"config\": {\"file_path\": \"gateway.jsonl\", \"start_from\": \"beginning\", \"max_lines\": 50, \"enforce_tenant_filter\": false}, \"data\": {\"name\": \"log_file_reader\", \"label\": \"Network / Local Log Reader\", \"node_type\": \"NODE\", \"user_properties\": {\"file_path\": \"gateway.jsonl\", \"start_from\": \"beginning\", \"max_lines\": 50, \"enforce_tenant_filter\": false}}}, {\"id\": \"log-gate\", \"type\": \"custom\", \"name\": \"stream_gate\", \"position\": {\"x\": 340, \"y\": 180}, \"config\": {\"group_by_fields\": \"logger,level\", \"drop_rules_json\": \"[]\", \"keep_rules_json\": \"[]\", \"min_repeat_count\": 1, \"cooldown_ttl_seconds\": 60, \"max_incidents_per_batch\": 10, \"max_samples_per_incident\": 3}, \"data\": {\"name\": \"stream_gate\", \"label\": \"Event Filter & Dedup Gate\", \"node_type\": \"NODE\", \"user_properties\": {\"group_by_fields\": \"logger,level\", \"drop_rules_json\": \"[]\", \"keep_rules_json\": \"[]\", \"min_repeat_count\": 1, \"cooldown_ttl_seconds\": 60, \"max_incidents_per_batch\": 10, \"max_samples_per_incident\": 3}}}, {\"id\": \"log-investigator\", \"type\": \"custom\", \"name\": \"agent_invoke_node\", \"position\": {\"x\": 620, \"y\": 180}, \"config\": {\"agent_id\": \"11111111-1111-4111-8111-111111110103\", \"prompt_template\": \"Analyze gateway log events: {{ incidents }}\", \"parse_json_output\": true, \"max_depth\": 3, \"on_error\": \"fail\"}, \"data\": {\"name\": \"agent_invoke_node\", \"label\": \"ITSM Investigator Agent\", \"node_type\": \"NODE\", \"user_properties\": {\"agent_id\": \"11111111-1111-4111-8111-111111110103\", \"prompt_template\": \"Analyze gateway log events: {{ incidents }}\", \"parse_json_output\": true, \"max_depth\": 3, \"on_error\": \"fail\"}}}, {\"id\": \"log-notify\", \"type\": \"custom\", \"name\": \"log_notification\", \"position\": {\"x\": 900, \"y\": 180}, \"config\": {\"subject\": \"[TEST] Gateway Log Triage Result\", \"to\": \"test-itsm@example.invalid\"}, \"data\": {\"name\": \"log_notification\", \"label\": \"Log Triage Outcome (Test)\", \"node_type\": \"TOOL\", \"user_properties\": {\"subject\": \"[TEST] Gateway Log Triage Result\", \"to\": \"test-itsm@example.invalid\"}}}]",
+      "nodes_structure": "[{\"id\": \"log-reader\", \"type\": \"custom\", \"name\": \"read_gateway_log\", \"position\": {\"x\": 60, \"y\": 180}, \"config\": {}, \"data\": {\"name\": \"read_gateway_log\", \"base_node_name\": \"log_file_reader\", \"tool_id\": \"55555555-5555-4555-8555-555555550501\", \"pinned_version_number\": 1, \"label\": \"Read Gateway Log\", \"node_type\": \"TOOL\", \"user_properties\": {}}}, {\"id\": \"log-gate\", \"type\": \"custom\", \"name\": \"stream_gate\", \"position\": {\"x\": 340, \"y\": 180}, \"config\": {\"group_by_fields\": \"logger,level\", \"drop_rules_json\": \"[]\", \"keep_rules_json\": \"[]\", \"min_repeat_count\": 1, \"cooldown_ttl_seconds\": 60, \"max_incidents_per_batch\": 10, \"max_samples_per_incident\": 3}, \"data\": {\"name\": \"stream_gate\", \"label\": \"Event Filter & Dedup Gate\", \"node_type\": \"NODE\", \"user_properties\": {\"group_by_fields\": \"logger,level\", \"drop_rules_json\": \"[]\", \"keep_rules_json\": \"[]\", \"min_repeat_count\": 1, \"cooldown_ttl_seconds\": 60, \"max_incidents_per_batch\": 10, \"max_samples_per_incident\": 3}}}, {\"id\": \"log-investigator\", \"type\": \"custom\", \"name\": \"agent_invoke_node\", \"position\": {\"x\": 620, \"y\": 180}, \"config\": {\"agent_id\": \"11111111-1111-4111-8111-111111110103\", \"prompt_template\": \"Analyze gateway log events: {{ incidents }}\", \"parse_json_output\": true, \"max_depth\": 3, \"on_error\": \"fail\"}, \"data\": {\"name\": \"agent_invoke_node\", \"label\": \"ITSM Investigator Agent\", \"node_type\": \"NODE\", \"user_properties\": {\"agent_id\": \"11111111-1111-4111-8111-111111110103\", \"prompt_template\": \"Analyze gateway log events: {{ incidents }}\", \"parse_json_output\": true, \"max_depth\": 3, \"on_error\": \"fail\"}}}, {\"id\": \"log-notify\", \"type\": \"custom\", \"name\": \"log_notification\", \"position\": {\"x\": 900, \"y\": 180}, \"config\": {\"subject\": \"[TEST] Gateway Log Triage Result\", \"to\": \"test-itsm@example.invalid\"}, \"data\": {\"name\": \"log_notification\", \"label\": \"Log Triage Outcome (Test)\", \"node_type\": \"TOOL\", \"user_properties\": {\"subject\": \"[TEST] Gateway Log Triage Result\", \"to\": \"test-itsm@example.invalid\"}}}]",
       "edges": "[{\"id\": \"e-log-gate\", \"source\": \"log-reader\", \"target\": \"log-gate\", \"condition\": \"success\"}, {\"id\": \"e-log-inv\", \"source\": \"log-gate\", \"target\": \"log-investigator\", \"condition\": \"success\"}, {\"id\": \"e-log-notify\", \"source\": \"log-investigator\", \"target\": \"log-notify\", \"condition\": \"success\"}]",
       "is_enabled": true,
       "is_runnable": true,
@@ -1050,27 +1127,20 @@
           {
             "id": "log-reader",
             "type": "custom",
-            "name": "log_file_reader",
+            "name": "read_gateway_log",
             "position": {
               "x": 60,
               "y": 180
             },
-            "config": {
-              "file_path": "gateway.jsonl",
-              "start_from": "beginning",
-              "max_lines": 50,
-              "enforce_tenant_filter": false
-            },
+            "config": {},
             "data": {
-              "name": "log_file_reader",
-              "label": "Network / Local Log Reader",
-              "node_type": "NODE",
-              "user_properties": {
-                "file_path": "gateway.jsonl",
-                "start_from": "beginning",
-                "max_lines": 50,
-                "enforce_tenant_filter": false
-              }
+              "name": "read_gateway_log",
+              "base_node_name": "log_file_reader",
+              "tool_id": "55555555-5555-4555-8555-555555550501",
+              "pinned_version_number": 1,
+              "label": "Read Gateway Log",
+              "node_type": "TOOL",
+              "user_properties": {}
             }
           },
           {
@@ -1276,14 +1346,9 @@
       "id": "33333333-3333-4333-8333-333333330305",
       "workflow_id": "22222222-2222-4222-8222-222222220205",
       "agent_node_id": "log-reader",
-      "agent_name": "log_file_reader",
-      "label": "Network / Local Log Reader",
-      "properties": {
-        "file_path": "gateway.jsonl",
-        "start_from": "beginning",
-        "max_lines": 50,
-        "enforce_tenant_filter": false
-      }
+      "agent_name": "read_gateway_log",
+      "label": "Read Gateway Log",
+      "properties": {}
     },
     {
       "id": "33333333-3333-4333-8333-333333330306",

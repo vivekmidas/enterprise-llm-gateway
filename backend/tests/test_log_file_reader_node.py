@@ -32,35 +32,33 @@ def _make_input(
 
 
 @pytest.mark.asyncio
-async def test_local_incremental_partial_line_and_optional_tenant_filter(tmp_path: Path, monkeypatch):
-    monkeypatch.setenv("LOG_READER_ALLOWED_DIRS", str(tmp_path))
+async def test_local_incremental_partial_line_and_dedup(tmp_path: Path):
     log_file = tmp_path / "gateway.jsonl"
     log_file.write_text(
-        '{"event":"a1","customer_id":"tenant-a","level":"error"}\n'
-        '{"event":"b1","customer_id":"tenant-b","level":"error"}\n'
-        '{"event":"no_tenant","level":"error"}\n'
+        '{"event":"a1","level":"error"}\n'
+        '{"event":"b1","level":"info"}\n'
         'not-json\n'
-        '{"event":"partial","customer_id":"tenant-a"'  # no trailing newline
+        '{"event":"partial"'  # no trailing newline
     )
     node = LogFileReaderNode()
     store: Dict[str, Any] = {}
     cfg = {
-        "file_path": "gateway.jsonl",
+        "allowed_dirs": str(tmp_path),
+        "file_name": "gateway.jsonl",
         "start_from": "beginning",
-        "enforce_tenant_filter": True,
         "_cursor_store": store,
     }
 
     out1 = await node.execute(_make_input(config=cfg))
     assert out1.status == "success"
     p1 = json.loads(out1.data)
-    assert [e["event"] for e in p1["events"]] == ["a1"]
-    assert p1["stats"]["filtered_out"] == 2
+    assert [e["event"] for e in p1["events"]] == ["a1", "b1"]
     assert p1["stats"]["dead_letters"] == 1
+    assert "filtered_out" not in p1["stats"]
 
     # Complete the partial line and append one duplicate
     with log_file.open("a") as fh:
-        fh.write('}\n{"event":"a1","customer_id":"tenant-a","level":"error"}\n')
+        fh.write('}\n{"event":"a1","level":"error"}\n')
 
     out2 = await node.execute(_make_input(config=cfg))
     assert out2.status == "success"
@@ -70,32 +68,30 @@ async def test_local_incremental_partial_line_and_optional_tenant_filter(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_local_default_reads_generic_logs_without_customer_id(tmp_path: Path, monkeypatch):
-    monkeypatch.setenv("LOG_READER_ALLOWED_DIRS", str(tmp_path))
+async def test_missing_allowed_dirs_fails_closed(tmp_path: Path):
     log_file = tmp_path / "gateway.jsonl"
     log_file.write_text('{"event":"starting_gateway","level":"info"}\n')
     node = LogFileReaderNode()
-    store: Dict[str, Any] = {}
-    cfg = {
-        "file_path": "gateway.jsonl",
-        "start_from": "beginning",
-        "_cursor_store": store,
-    }
-    out = await node.execute(_make_input(config=cfg))
-    assert out.status == "success"
-    payload = json.loads(out.data)
-    assert [e["event"] for e in payload["events"]] == ["starting_gateway"]
-    assert payload["stats"]["filtered_out"] == 0
+    out = await node.execute(
+        _make_input(config={"file_name": str(log_file), "start_from": "beginning", "_cursor_store": {}})
+    )
+    assert out.status == "failure"
+    assert out.error_code == 400
+    assert "allowed_dirs" in (out.error_message or "")
 
 
 @pytest.mark.asyncio
-async def test_local_start_from_end_and_truncation_reset(tmp_path: Path, monkeypatch):
-    monkeypatch.setenv("LOG_READER_ALLOWED_DIRS", str(tmp_path))
+async def test_local_start_from_end_and_truncation_reset(tmp_path: Path):
     log_file = tmp_path / "gateway.jsonl"
     log_file.write_text('{"event":"old"}\n')
     node = LogFileReaderNode()
     store: Dict[str, Any] = {}
-    cfg = {"file_path": "gateway.jsonl", "start_from": "end", "_cursor_store": store}
+    cfg = {
+        "allowed_dirs": str(tmp_path),
+        "file_name": "gateway.jsonl",
+        "start_from": "end",
+        "_cursor_store": store,
+    }
 
     out1 = await node.execute(_make_input(config=cfg))
     assert json.loads(out1.data)["events"] == []
@@ -113,7 +109,7 @@ async def test_local_start_from_end_and_truncation_reset(tmp_path: Path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_local_security_blocks_traversal_extension_symlink_and_missing_tenant(tmp_path: Path, monkeypatch):
+async def test_local_security_blocks_traversal_extension_symlink_and_missing_tenant(tmp_path: Path):
     allowed = tmp_path / "logs"
     allowed.mkdir()
     secret = tmp_path / "secret.jsonl"
@@ -122,41 +118,42 @@ async def test_local_security_blocks_traversal_extension_symlink_and_missing_ten
     os.symlink(secret, symlink)
     (allowed / "bad.env").write_text("SECRET=1\n")
 
-    monkeypatch.setenv("LOG_READER_ALLOWED_DIRS", str(allowed))
     node = LogFileReaderNode()
     store: Dict[str, Any] = {}
+    base_cfg = {"allowed_dirs": str(allowed), "_cursor_store": store}
 
-    out_tenant = await node.execute(_make_input(config={"file_path": "a.jsonl"}, customer_id=None))
+    out_tenant = await node.execute(
+        _make_input(config={**base_cfg, "file_name": "a.jsonl"}, customer_id=None)
+    )
     assert out_tenant.status == "failure" and out_tenant.error_code == 400
 
-    out_trav = await node.execute(_make_input(config={"file_path": "../secret.jsonl", "_cursor_store": store}))
+    out_trav = await node.execute(_make_input(config={**base_cfg, "file_name": "../secret.jsonl"}))
     assert out_trav.status == "failure" and out_trav.error_code == 400
 
-    out_abs = await node.execute(_make_input(config={"file_path": str(secret), "_cursor_store": store}))
+    out_abs = await node.execute(_make_input(config={**base_cfg, "file_name": str(secret)}))
     assert out_abs.status == "failure" and out_abs.error_code == 400
 
-    out_ext = await node.execute(_make_input(config={"file_path": "bad.env", "_cursor_store": store}))
+    out_ext = await node.execute(_make_input(config={**base_cfg, "file_name": "bad.env"}))
     assert out_ext.status == "failure" and out_ext.error_code == 400
 
-    out_sym = await node.execute(_make_input(config={"file_path": "link.jsonl", "_cursor_store": store}))
+    out_sym = await node.execute(_make_input(config={**base_cfg, "file_name": "link.jsonl"}))
     assert out_sym.status == "failure" and out_sym.error_code == 400
 
 
-def test_unc_network_path_allowlist_and_traversal(monkeypatch):
+def test_unc_network_path_allowlist_and_traversal():
     from app.nodes.built_in.storage.log_file_reader.log_file_reader_node import (
-        _get_allowed_dirs,
+        _parse_allowed_dirs,
         _validate_local_path,
     )
 
-    monkeypatch.setenv("LOG_READER_ALLOWED_DIRS", r"\\filesrv\ops-logs, //nas01/app-logs")
-    allowed = _get_allowed_dirs()
+    allowed = _parse_allowed_dirs(r"\\filesrv\ops-logs, //nas01/app-logs")
     exts = (".jsonl", ".log")
 
     assert str(_validate_local_path(r"\\filesrv\ops-logs\gateway.jsonl", allowed, exts)).endswith("gateway.jsonl")
     assert str(_validate_local_path("//filesrv/ops-logs/sub/gateway.jsonl", allowed, exts)).endswith("gateway.jsonl")
     assert str(_validate_local_path(r"\\nas01\app-logs\gateway.log", allowed, exts)).endswith("gateway.log")
 
-    with pytest.raises(ValueError, match="outside LOG_READER_ALLOWED_DIRS"):
+    with pytest.raises(ValueError, match="outside Tier-1 allowed_dirs"):
         _validate_local_path(r"\\evil-server\share\gateway.jsonl", allowed, exts)
 
     with pytest.raises(ValueError, match="parent traversal"):
@@ -164,3 +161,29 @@ def test_unc_network_path_allowlist_and_traversal(monkeypatch):
 
     with pytest.raises(ValueError, match="Unsupported file extension"):
         _validate_local_path(r"\\filesrv\ops-logs\creds.env", allowed, exts)
+
+
+@pytest.mark.asyncio
+async def test_upstream_data_cannot_override_config_file_name(tmp_path: Path):
+    primary = tmp_path / "gateway.jsonl"
+    primary.write_text('{"event":"primary"}\n')
+    other = tmp_path / "other.jsonl"
+    other.write_text('{"event":"other"}\n')
+
+    node = LogFileReaderNode()
+    cfg = {
+        "allowed_dirs": str(tmp_path),
+        "file_name": "gateway.jsonl",
+        "start_from": "beginning",
+        "_cursor_store": {},
+    }
+    out = await node.execute(
+        _make_input(
+            data={"file_name": "other.jsonl", "start_from": "end", "max_lines": 1},
+            config=cfg,
+        )
+    )
+    assert out.status == "success"
+    payload = json.loads(out.data)
+    assert [e["event"] for e in payload["events"]] == ["primary"]
+    assert payload["source_id"].endswith("gateway.jsonl")
