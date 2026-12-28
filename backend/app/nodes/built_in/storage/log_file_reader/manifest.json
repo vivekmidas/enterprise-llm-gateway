@@ -1,0 +1,164 @@
+{
+  "name": "log_file_reader",
+  "label": "Log File Reader",
+  "node_type": "NODE",
+  "description": "Incrementally tails structured log files (JSONL/NDJSON/text) from allowlisted local paths or AWS S3 with inode/offset/ETag cursor tracking, rotation detection, and tenant isolation.",
+  "version": "1.0.0",
+  "category": "book",
+  "group": "Storage",
+  "icon": "file-text",
+  "color": "#0EA5E9",
+  "badge": "LOG",
+  "sub_label": "Incremental Reader",
+  "file_name": "log_file_reader_node.py",
+  "class_name": "LogFileReaderNode",
+  "user_properties": [
+    {
+      "key": "source_type",
+      "type": "select",
+      "label": "Source Type",
+      "default": "local",
+      "options": ["local", "s3"],
+      "required": true,
+      "description": "Where to read logs from: allowlisted local filesystem path or AWS S3/S3-compatible object."
+    },
+    {
+      "key": "file_path",
+      "type": "string",
+      "label": "File Path or S3 URI",
+      "default": "gateway.jsonl",
+      "required": false,
+      "description": "For local: path inside LOG_READER_ALLOWED_DIRS (default backend/logs/), including mounted drives or allowlisted UNC shares (\\\\server\\share\\... or //server/share/...). For S3: s3://bucket/key or object key."
+    },
+    {
+      "key": "start_from",
+      "type": "select",
+      "label": "Initial Read Position",
+      "default": "end",
+      "options": ["end", "beginning"],
+      "required": false,
+      "description": "Where to start when no saved cursor exists. 'end' avoids replay floods after Redis restarts; 'beginning' reads existing lines."
+    },
+    {
+      "key": "max_lines",
+      "type": "integer",
+      "label": "Max Lines Per Run",
+      "default": 200,
+      "required": false,
+      "description": "Maximum number of complete lines to read per poll (1-2000)."
+    },
+    {
+      "key": "max_bytes",
+      "type": "integer",
+      "label": "Max Bytes Per Run",
+      "default": 262144,
+      "required": false,
+      "description": "Maximum bytes read from the source in a single run (default 256 KB)."
+    },
+    {
+      "key": "max_line_bytes",
+      "type": "integer",
+      "label": "Max Single Line Bytes",
+      "default": 16384,
+      "required": false,
+      "description": "Maximum length of a single line before truncating/skipping to prevent memory spikes (default 16 KB)."
+    },
+    {
+      "key": "enforce_tenant_filter",
+      "type": "boolean",
+      "label": "Enforce Tenant Filter",
+      "default": true,
+      "required": false,
+      "description": "When enabled, only JSON lines whose customer_id matches the executing tenant are emitted. Keep enabled for shared gateway logs."
+    },
+    {
+      "key": "include_extensions",
+      "type": "string",
+      "label": "Allowed Extensions",
+      "default": ".jsonl, .ndjson, .log, .txt",
+      "required": false,
+      "description": "Comma-separated list of permitted file extensions."
+    },
+    {
+      "key": "allow_node_testing",
+      "label": "Allow Node Testing",
+      "value": true,
+      "default": true
+    }
+  ],
+  "system_properties": [
+    {
+      "key": "bucket_name",
+      "type": "string",
+      "label": "S3 Bucket Name",
+      "required": false,
+      "description": "AWS S3 bucket name (used when source_type='s3' and file_path is not an s3:// URI)."
+    },
+    {
+      "key": "object_key",
+      "type": "string",
+      "label": "S3 Object Key",
+      "required": false,
+      "description": "S3 object key (e.g. 'logs/gateway.jsonl'). Overrides file_path when set."
+    },
+    {
+      "key": "aws_region",
+      "type": "string",
+      "label": "AWS Region",
+      "default": "us-east-1",
+      "required": false,
+      "description": "AWS region where the S3 bucket resides."
+    },
+    {
+      "key": "credential_id",
+      "type": "source",
+      "label": "AWS Credential",
+      "source": "/api/credentials?type=aws",
+      "required": false,
+      "description": "Saved AWS credential (secret ID) containing access key and secret."
+    },
+    {
+      "key": "aws_access_key_id",
+      "type": "string",
+      "label": "AWS Access Key ID",
+      "required": false,
+      "description": "Optional direct AWS Access Key ID override."
+    },
+    {
+      "key": "aws_secret_access_key",
+      "type": "string",
+      "label": "AWS Secret Access Key",
+      "required": false,
+      "description": "Optional direct AWS Secret Access Key override."
+    },
+    {
+      "key": "endpoint_url",
+      "type": "string",
+      "label": "Custom S3 Endpoint URL",
+      "required": false,
+      "description": "Optional S3-compatible endpoint URL (e.g. MinIO, LocalStack)."
+    }
+  ],
+  "input_contract": {
+    "type": "object",
+    "properties": {
+      "source_type": { "type": "string", "enum": ["local", "s3"] },
+      "file_path": { "type": "string" },
+      "bucket_name": { "type": "string" },
+      "object_key": { "type": "string" },
+      "start_from": { "type": "string", "enum": ["end", "beginning"] },
+      "reset_cursor": { "type": "boolean", "default": false }
+    }
+  },
+  "output_contract": {
+    "type": "object",
+    "properties": {
+      "source_type": { "type": "string" },
+      "source_id": { "type": "string" },
+      "events": { "type": "array" },
+      "dead_letters": { "type": "array" },
+      "stats": { "type": "object" },
+      "cursor": { "type": "object" }
+    }
+  }
+}
