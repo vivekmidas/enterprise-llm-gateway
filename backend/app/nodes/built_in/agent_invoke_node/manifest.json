@@ -2,6 +2,7 @@
     "name": "agent_invoke_node",
     "label": "Invoke Studio Agent",
     "node_type": "NODE",
+    "requires_tenant_config": false,
     "description": "Bridges Workflow DAGs to saved Studio Agents by delegating directly to invoke_agent(..., source='workflow_dag'). Inherits tenant isolation and trace_id, propagates HITL pauses, and enforces recursion depth guards.",
     "version": "1.1.0",
     "category": "agents",
