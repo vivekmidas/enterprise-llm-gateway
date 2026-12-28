@@ -47,7 +47,8 @@ dependencies = [
     "fastjsonschema",
     "pymupdf",
     "langchain-ollama",
-    "spacy>=3.7.0"
+    "spacy>=3.7.0",
+    "cryptography",
 ]
 dev = [
   { include-group = "prod" },
