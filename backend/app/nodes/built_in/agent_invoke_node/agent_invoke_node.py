@@ -12,18 +12,29 @@ with zero duplicated agent loop. Enforces:
 
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 import re
 import time
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional
 
+import structlog
+from fastapi import HTTPException
+
 from app.core.types.common import NodeInput, NodeOutput
 from app.nodes.base import BaseNode
 
+logger = structlog.get_logger(__name__)
+
 _PLACEHOLDER_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.\-]+)\s*\}\}")
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL | re.IGNORECASE)
+_RESERVED_CONTEXT_KEYS = {"_agent_call_stack", "_parent_trace_id"}
 DEFAULT_MAX_DEPTH = 3
+MAX_ALLOWED_DEPTH = 10
+DEFAULT_TIMEOUT_SECONDS = 60.0
+MAX_TIMEOUT_SECONDS = 300.0
 
 
 def _lookup_path(env: Dict[str, Any], path: str) -> Any:
@@ -126,7 +137,7 @@ class AgentInvokeNode(BaseNode):
         meta = inp.metadata or {}
         data = self._parse_input_data(inp)
 
-        agent_id = str(config.get("agent_id") or data.get("agent_id") or "").strip()
+        agent_id = str(config.get("agent_id") or "").strip()
         if not agent_id:
             return self._fail(inp.trace_id, 400, "agent_id is required.", "missing_agent_id")
 
@@ -140,9 +151,16 @@ class AgentInvokeNode(BaseNode):
         if not customer_id:
             return self._fail(inp.trace_id, 400, "Missing tenant customer_id in execution context.", "missing_tenant_id")
 
-        # Recursion & cycle guard (prevents DAG -> Agent -> Tool -> DAG infinite loops)
-        max_depth = max(1, int(config.get("max_depth") or DEFAULT_MAX_DEPTH))
-        call_stack: List[str] = list(ctx.get("agent_call_stack") or [])
+        # Validate & bound recursion depth (prevents DAG -> Agent -> Tool -> DAG infinite loops)
+        raw_max_depth = config.get("max_depth", DEFAULT_MAX_DEPTH)
+        try:
+            max_depth = int(DEFAULT_MAX_DEPTH if raw_max_depth in (None, "") else raw_max_depth)
+        except (TypeError, ValueError):
+            return self._fail(inp.trace_id, 400, "max_depth must be a positive integer.", "invalid_max_depth")
+        if max_depth < 1 or max_depth > MAX_ALLOWED_DEPTH:
+            return self._fail(inp.trace_id, 400, f"max_depth must be between 1 and {MAX_ALLOWED_DEPTH}.", "invalid_max_depth")
+
+        call_stack: List[str] = list(ctx.get("agent_call_stack") or ctx.get("_agent_call_stack") or [])
         if agent_id in call_stack or len(call_stack) >= max_depth:
             return self._fail(
                 inp.trace_id,
@@ -151,14 +169,28 @@ class AgentInvokeNode(BaseNode):
                 "recursion_limit_exceeded",
             )
 
+        raw_timeout = config.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
+        try:
+            timeout_seconds = float(DEFAULT_TIMEOUT_SECONDS if raw_timeout in (None, "") else raw_timeout)
+        except (TypeError, ValueError):
+            return self._fail(inp.trace_id, 400, "timeout_seconds must be a finite number.", "invalid_timeout_seconds")
+        if not math.isfinite(timeout_seconds) or timeout_seconds < 0.0 or timeout_seconds > MAX_TIMEOUT_SECONDS:
+            return self._fail(
+                inp.trace_id,
+                400,
+                f"timeout_seconds must be finite and between 0 and {int(MAX_TIMEOUT_SECONDS)}.",
+                "invalid_timeout_seconds",
+            )
+
         template = str(config.get("prompt_template") or "{{ message }}").strip()
         prompt = render_prompt_template(template, data)
         if not prompt:
             prompt = json.dumps(data) if data else ""
 
-        structured_context = data.get("structured_context")
-        if not isinstance(structured_context, dict):
-            structured_context = dict(data)
+        raw_ctx = data.get("structured_context")
+        source_ctx = raw_ctx if isinstance(raw_ctx, dict) else data
+        # Strip only reserved internal keys so legitimate fields (e.g. _id, _source) remain intact.
+        structured_context = {k: v for k, v in source_ctx.items() if k not in _RESERVED_CONTEXT_KEYS}
         structured_context["_parent_trace_id"] = inp.trace_id
         structured_context["_agent_call_stack"] = call_stack + [agent_id]
 
@@ -166,9 +198,9 @@ class AgentInvokeNode(BaseNode):
         on_error = str(config.get("on_error") or "fail").strip().lower()
         invoke_fn: Optional[Callable[..., Any]] = config.get("_invoke_fn")
 
-        try:
+        async def _run_invoke():
             if invoke_fn is not None:
-                resp = await invoke_fn(
+                return await invoke_fn(
                     agent_id=agent_id,
                     customer_id=customer_id,
                     message=prompt,
@@ -176,27 +208,45 @@ class AgentInvokeNode(BaseNode):
                     trace_id=inp.trace_id,
                     source="workflow_dag",
                 )
-            else:
-                from app.api.studio.agent_schemas import AgentTestRequest
-                from app.api.studio.agents_service import invoke_agent
-                from app.core.database import AsyncSessionLocal
+            from app.api.studio.agent_schemas import AgentTestRequest
+            from app.api.studio.agents_service import invoke_agent
+            from app.core.database import AsyncSessionLocal
 
-                req = AgentTestRequest(
-                    message=prompt,
-                    context=structured_context,
+            req = AgentTestRequest(
+                message=prompt,
+                context=structured_context,
+            )
+            user = _build_runtime_user(inp, customer_id)
+            async with AsyncSessionLocal() as db:
+                return await invoke_agent(
+                    db=db,
+                    current_user=user,
+                    agent_id=agent_id,
+                    payload=req,
+                    requested_customer_id=customer_id,
+                    source="workflow_dag",
                 )
-                user = _build_runtime_user(inp, customer_id)
-                async with AsyncSessionLocal() as db:
-                    resp = await invoke_agent(
-                        db=db,
-                        current_user=user,
-                        agent_id=agent_id,
-                        payload=req,
-                        requested_customer_id=customer_id,
-                        source="workflow_dag",
-                    )
+
+        try:
+            if timeout_seconds > 0:
+                resp = await asyncio.wait_for(_run_invoke(), timeout=timeout_seconds)
+            else:
+                resp = await _run_invoke()
         except Exception as exc:
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            if isinstance(exc, asyncio.TimeoutError):
+                err_code = 504
+                violation = "agent_invoke_timeout"
+                err_msg = f"Agent invocation timed out after {timeout_seconds:g}s."
+            elif isinstance(exc, HTTPException):
+                err_code = exc.status_code
+                violation = "agent_invoke_failed"
+                err_msg = f"Agent invocation failed: {exc.detail}"
+            else:
+                logger.error("agent_invoke_node_failed", trace_id=inp.trace_id, agent_id=agent_id, error=str(exc), exc_info=True)
+                err_code = 502
+                violation = "agent_invoke_failed"
+                err_msg = "Agent invocation failed due to an internal error."
             err_body = {
                 "schema_version": "1.0",
                 "agent_id": agent_id,
@@ -209,7 +259,7 @@ class AgentInvokeNode(BaseNode):
                 "pending_action_short_code": None,
                 "token_usage": None,
                 "latency_ms": latency_ms,
-                "error": str(exc),
+                "error": err_msg,
             }
             if on_error == "fallback_route":
                 return NodeOutput(
@@ -219,7 +269,7 @@ class AgentInvokeNode(BaseNode):
                     response=err_body,
                     metadata={"agent_error": True},
                 )
-            return self._fail(inp.trace_id, 502, f"Agent invocation failed: {exc}", "agent_invoke_failed", err_body)
+            return self._fail(inp.trace_id, err_code, err_msg, violation, err_body)
 
         # Normalize dict or AgentTestResponse object
         def _get(attr: str, default: Any = None) -> Any:

@@ -221,3 +221,78 @@ async def test_agent_invoke_node_inside_real_workflow_dag():
     executed = [r["node_id"] for r in res.get("agents_executed", [])]
     assert executed == ["invoke-sre", "notify"]
     assert captured["payload"]["structured_output"] == {"severity": "sev1", "action": "page_oncall"}
+
+
+@pytest.mark.asyncio
+async def test_agent_invoke_timeout_validation_sanitization_and_array_wrap():
+    import asyncio
+    from fastapi import HTTPException
+
+    node = AgentInvokeNode()
+
+    # 1. Invalid timeout_seconds / max_depth fail cleanly with 400 (no crash, no silent NaN->0)
+    for bad_timeout in (-1, float("nan"), float("inf"), "abc", 999):
+        out = await node.execute(_inp({}, {"agent_id": "a1", "timeout_seconds": bad_timeout}))
+        assert out.status == "failure" and out.error_code == 400 and "invalid_timeout_seconds" in out.violations
+    for bad_depth in (0, -2, 99, "bad"):
+        out = await node.execute(_inp({}, {"agent_id": "a1", "max_depth": bad_depth}))
+        assert out.status == "failure" and out.error_code == 400 and "invalid_max_depth" in out.violations
+
+    # 2. Timeout -> 504 agent_invoke_timeout (+ fallback_route returns success/error body)
+    async def _slow(**kwargs):
+        await asyncio.sleep(1.0)
+
+    out_to = await node.execute(_inp({}, {"agent_id": "a1", "timeout_seconds": 0.05, "_invoke_fn": _slow}))
+    assert out_to.status == "failure" and out_to.error_code == 504 and "agent_invoke_timeout" in out_to.violations
+
+    out_to_fb = await node.execute(
+        _inp({}, {"agent_id": "a1", "timeout_seconds": 0.05, "on_error": "fallback_route", "_invoke_fn": _slow})
+    )
+    assert out_to_fb.status == "success" and _body(out_to_fb)["status"] == "error" and out_to_fb.metadata.get("agent_error") is True
+
+    # 3. HTTPException preserves status code; unexpected exception is sanitized as generic 502
+    async def _raise_404(**kwargs):
+        raise HTTPException(status_code=404, detail="Agent not found")
+
+    out_404 = await node.execute(_inp({}, {"agent_id": "a1", "_invoke_fn": _raise_404}))
+    assert out_404.status == "failure" and out_404.error_code == 404
+
+    async def _raise_secret(**kwargs):
+        raise RuntimeError("SELECT * FROM secret_table password=leak")
+
+    out_502 = await node.execute(_inp({}, {"agent_id": "a1", "_invoke_fn": _raise_secret}))
+    assert out_502.status == "failure" and out_502.error_code == 502
+    assert "secret_table" not in (out_502.error_message or "") and "password=leak" not in (out_502.error_message or "")
+
+    # 4. Upstream data.agent_id ignored when config.agent_id is empty
+    out_no_id = await node.execute(_inp({"agent_id": "evil"}, {}))
+    assert out_no_id.status == "failure" and out_no_id.error_code == 400 and "missing_agent_id" in out_no_id.violations
+
+    # 5. Reserved _agent_call_stack/_parent_trace_id stripped while _id is preserved; JSON array wrapped
+    seen: Dict[str, Any] = {}
+
+    async def _array_ok(**kwargs):
+        seen.update(kwargs)
+        return {"status": "COMPLETED", "final_answer": '[{"severity":"sev1"}]', "tools_used": [], "total_latency_ms": 1.0}
+
+    out_arr = await node.execute(
+        _inp(
+            {"_id": "doc-1", "_agent_call_stack": ["spoof"], "_parent_trace_id": "spoof"},
+            {"agent_id": "a1", "_invoke_fn": _array_ok},
+        )
+    )
+    assert out_arr.status == "success"
+    assert _body(out_arr)["structured_output"] == {"items": [{"severity": "sev1"}]}
+    assert seen["context"]["_id"] == "doc-1"
+    assert seen["context"]["_agent_call_stack"] == ["a1"]
+    assert seen["context"]["_parent_trace_id"] == "trace-65"
+
+    # 6. ctx["_agent_call_stack"] also triggers cycle guard
+    cyc_inp = NodeInput(
+        trace_id="trace-cyc",
+        data="{}",
+        config={"agent_id": "a1", "_invoke_fn": _array_ok},
+        context={"customer_id": "tenant-a", "_agent_call_stack": ["a1"]},
+    )
+    out_cyc = await node.execute(cyc_inp)
+    assert out_cyc.status == "failure" and "recursion_limit_exceeded" in out_cyc.violations
