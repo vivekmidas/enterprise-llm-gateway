@@ -1583,10 +1583,13 @@ async def execute_v2_tool_direct(
                 sla_seconds=sla_seconds,
             )
 
-        # Merge parent defaults < locked system_properties (one-way narrowing; never returned)
+        # Merge parent defaults < tool locked functional config < locked system_properties
+        # (system_properties stays last so Tier-2 tools cannot override Tier-1 guardrails).
         node_config: Dict[str, Any] = {}
         if isinstance(parent["default_properties"], dict):
             node_config.update(parent["default_properties"])
+        if isinstance(ver.get("locked_functional_config"), dict):
+            node_config.update(ver["locked_functional_config"])
         if isinstance(parent["system_properties"], dict):
             node_config.update(parent["system_properties"])
 
