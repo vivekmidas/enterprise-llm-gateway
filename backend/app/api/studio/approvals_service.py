@@ -19,6 +19,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
+import structlog
 from fastapi import HTTPException, status
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,6 +38,8 @@ from app.api.studio.resources_service import (
 )
 from app.core.types.users import User
 from app.models.db_models import PendingActionDB, TenantToolDB, UserDB
+
+logger = structlog.get_logger(__name__)
 
 EXPIRING_SOON_THRESHOLD_SECONDS = 900  # 15 minutes
 ACTIVE_WAITING_STATUSES = ("PENDING", "HOLD", "ESCALATED")
@@ -105,6 +108,16 @@ async def _resume_workflow_after_action(
             outcome=outcome,
         )
     except Exception as exc:
+        logger.error(
+            "workflow_resume_failed",
+            action_id=rec.id,
+            customer_id=rec.customer_id,
+            run_id=rec.run_id,
+            workflow_id=rec.workflow_id,
+            outcome=outcome,
+            error_type=type(exc).__name__,
+            exc_info=True,
+        )
         return {"status": "resume_error", "error": str(exc)}
 
 

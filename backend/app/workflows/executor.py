@@ -486,7 +486,7 @@ class WorkflowExecutor:
                     "content": result_dict.get("content", input_content),
                     "masked_content": result_dict.get("masked_content", input_content),
                     "context": sanitize_payload(result_dict.get("context") or {}),
-                    "agents_executed": sanitize_payload(executed_records),
+                    "agents_executed": [sanitize_payload(r) for r in executed_records if isinstance(r, dict)],
                     "user_data": sanitize_payload(user_data or {}),
                 }
 
@@ -706,8 +706,19 @@ class WorkflowExecutor:
         trace_id = str(resume_snapshot.get("trace_id") or str(uuid.uuid4()))
         targets = cls.resolve_approval_resume_targets(agent_config, paused_node_id, outcome)
 
-        # Build updated state & append completed approval_gate record
-        prior_records = list(resume_snapshot.get("agents_executed") or [])
+        # Build updated state & append completed approval_gate record (guard against legacy truncated dict snapshots)
+        raw_prior = resume_snapshot.get("agents_executed")
+        if isinstance(raw_prior, list):
+            prior_records = [r for r in raw_prior if isinstance(r, dict)]
+        else:
+            if raw_prior is not None:
+                logger.warning(
+                    "resume_snapshot_agents_executed_invalid",
+                    workflow_id=str(agent_config.get("id") or ""),
+                    paused_node_id=paused_node_id,
+                    actual_type=type(raw_prior).__name__,
+                )
+            prior_records = []
         updated_records = []
         replaced = False
         for rec in prior_records:
@@ -857,9 +868,9 @@ class WorkflowExecutor:
                         "trace_id": trace_id,
                         "content": res_dict.get("content", decision_json),
                         "masked_content": res_dict.get("masked_content", decision_json),
-                        "context": ctx,
-                        "agents_executed": exec_recs,
-                        "user_data": ctx.get("user_data") or {},
+                        "context": sanitize_payload(ctx),
+                        "agents_executed": [sanitize_payload(r) for r in exec_recs if isinstance(r, dict)],
+                        "user_data": sanitize_payload(ctx.get("user_data") or {}),
                     },
                     audit_trail=[
                         {
