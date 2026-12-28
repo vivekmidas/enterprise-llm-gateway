@@ -67,9 +67,9 @@
       "key": "enforce_tenant_filter",
       "type": "boolean",
       "label": "Enforce Tenant Filter",
-      "default": true,
+      "default": false,
       "required": false,
-      "description": "When enabled, only JSON lines whose customer_id matches the executing tenant are emitted. Keep enabled for shared gateway logs."
+      "description": "Optional: when enabled, only JSON lines whose customer_id matches the executing tenant are emitted. Leave off for shared/system or external logs without customer_id."
     },
     {
       "key": "include_extensions",

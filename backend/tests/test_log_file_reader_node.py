@@ -70,6 +70,7 @@ async def test_local_incremental_partial_line_and_tenant_filter(tmp_path: Path, 
         "source_type": "local",
         "file_path": "gateway.jsonl",
         "start_from": "beginning",
+        "enforce_tenant_filter": True,
         "_cursor_store": store,
     }
 
@@ -217,3 +218,23 @@ def test_unc_network_path_allowlist_and_traversal(monkeypatch):
     # Disallowed extension rejected on UNC
     with pytest.raises(ValueError, match="Unsupported file extension"):
         _validate_local_path(r"\\filesrv\ops-logs\creds.env", allowed, exts)
+
+
+@pytest.mark.asyncio
+async def test_local_default_reads_generic_logs_without_customer_id(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("LOG_READER_ALLOWED_DIRS", str(tmp_path))
+    log_file = tmp_path / "gateway.jsonl"
+    log_file.write_text('{"event":"starting_gateway","level":"info"}\n')
+    node = LogFileReaderNode()
+    store: Dict[str, Any] = {}
+    cfg = {
+        "source_type": "local",
+        "file_path": "gateway.jsonl",
+        "start_from": "beginning",
+        "_cursor_store": store,
+    }
+    out = await node.execute(_make_input(config=cfg))
+    assert out.status == "success"
+    payload = json.loads(out.data)
+    assert [e["event"] for e in payload["events"]] == ["starting_gateway"]
+    assert payload["stats"]["filtered_out"] == 0

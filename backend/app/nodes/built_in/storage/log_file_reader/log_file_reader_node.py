@@ -402,7 +402,7 @@ class LogFileReaderNode(BaseNode):
         if start_from not in ("end", "beginning"):
             start_from = "end"
         reset_cursor = bool(data.get("reset_cursor") or config.get("reset_cursor", False))
-        enforce_tenant_filter = config.get("enforce_tenant_filter", True)
+        enforce_tenant_filter = config.get("enforce_tenant_filter", False)
         if isinstance(enforce_tenant_filter, str):
             enforce_tenant_filter = enforce_tenant_filter.strip().lower() not in ("false", "0", "no")
         else:
