@@ -432,6 +432,12 @@ async def list_mcp_servers(
             McpOAuthConnectionDB.expires_at,
             McpOAuthConnectionDB.refresh_token_encrypted,
         ).where(McpOAuthConnectionDB.server_id.in_(server_ids))
+        # Scope to current user's OAuth row so status matches what Connect/Disconnect mutates
+        # (prevents another user's or legacy row from showing "Connected" after disconnect).
+        if current_user.id is not None:
+            conn_stmt = conn_stmt.where(McpOAuthConnectionDB.user_id == str(current_user.id))
+        else:
+            conn_stmt = conn_stmt.where(McpOAuthConnectionDB.user_id.is_(None))
         if tenant_id is not None:
             conn_stmt = conn_stmt.where(McpOAuthConnectionDB.customer_id == tenant_id)
         for c in (await db.execute(conn_stmt)).mappings().all():
