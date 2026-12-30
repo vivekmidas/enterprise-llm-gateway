@@ -832,6 +832,9 @@ async def test_list_studio_agents_tenant_scoped(phase_a_env):
     assert item["name"] == "List Endpoint Test Agent"
     assert item["bound_profile_id"] == "prof-enrich-test"
     assert item["attached_tools"] == ["Lookup Order"]
+    assert item["attached_tools_detail"] == [
+        {"id": tool_id, "name": "Lookup Order", "target_type": "TENANT_TOOL"}
+    ]
     assert item["attached_tools_count"] == 1
     assert all(i["asset_type"] == "agent" for i in body_a["items"])
 

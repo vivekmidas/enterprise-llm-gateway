@@ -26,6 +26,7 @@ from app.api.studio.schemas import (
     StudioAssetProfileMetrics,
     StudioAssetProfileResponse,
     StudioAssetSummary,
+    StudioAttachedToolRef,
     StudioBaseToolSummary,
     StudioKpiSummary,
     StudioMcpServerSummary,
@@ -222,17 +223,26 @@ async def _load_workflow_enrichment_maps(
     db: AsyncSession,
     workflow_ids: List[str],
     target_tenant_id: Optional[str],
-) -> Tuple[Dict[str, List[str]], Dict[str, Tuple[Optional[str], Optional[str]]]]:
+) -> Tuple[
+    Dict[str, List[str]],
+    Dict[str, Tuple[Optional[str], Optional[str]]],
+    Dict[str, List[StudioAttachedToolRef]],
+    Dict[str, Optional[str]],
+]:
     """
     Returns:
-      - tools_by_wf: {workflow_id: [agent_name, ...]}
+      - tools_by_wf: {workflow_id: [agent_name_or_tool_name, ...]}
       - model_by_wf: {workflow_id: (profile_id, model_display_label)}
+      - tool_details_by_wf: {workflow_id: [StudioAttachedToolRef(id, name, target_type), ...]}
+      - profile_names_by_wf: {workflow_id: profile_name}
     Uses explicit column projection only.
     """
     tools_by_wf: Dict[str, List[str]] = {}
     model_by_wf: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+    tool_details_by_wf: Dict[str, List[StudioAttachedToolRef]] = {}
+    profile_names_by_wf: Dict[str, Optional[str]] = {}
     if not workflow_ids:
-        return tools_by_wf, model_by_wf
+        return tools_by_wf, model_by_wf, tool_details_by_wf, profile_names_by_wf
 
     # 1. Node names per workflow
     wn_res = await db.execute(
@@ -288,10 +298,15 @@ async def _load_workflow_enrichment_maps(
         for wf_id, ttype, tid in binding_rows:
             if not wf_id or not tid:
                 continue
-            label = tool_names.get((str(ttype), str(tid)), str(tid))
+            tid_s = str(tid)
+            ttype_s = str(ttype)
+            label = tool_names.get((ttype_s, tid_s), tid_s)
             lst = tools_by_wf.setdefault(wf_id, [])
             if label not in lst:
                 lst.append(label)
+            d_lst = tool_details_by_wf.setdefault(wf_id, [])
+            if not any(d.id == tid_s and d.target_type == ttype_s for d in d_lst):
+                d_lst.append(StudioAttachedToolRef(id=tid_s, name=label, target_type=ttype_s))
 
     # 2. Bound LLM profile / model lookup via WorkflowNodePropertyDB (projected columns)
     prop_res = await db.execute(
@@ -333,6 +348,7 @@ async def _load_workflow_enrichment_maps(
 
     # Resolve LLMProfileDB names/models for referenced profile IDs without leaking raw UUIDs
     profile_label_map: Dict[str, Tuple[str, Optional[str]]] = {}
+    profile_name_map: Dict[str, Optional[str]] = {}
     if wf_profile_refs:
         prof_stmt = select(LLMProfileDB.id, LLMProfileDB.name, LLMProfileDB.settings)
         if target_tenant_id:
@@ -349,24 +365,28 @@ async def _load_workflow_enrichment_maps(
                     model_name = str(llm_cfg.get("model")).strip()
                 elif psettings.get("model"):
                     model_name = str(psettings.get("model")).strip()
+            pname_clean = str(pname).strip() if pname else None
             # Never fall back to raw profile UUID when both model_name and pname are absent
-            display = model_name or (str(pname).strip() if pname else None)
+            display = model_name or pname_clean
             profile_label_map[str(pid)] = (str(pid), display)
+            profile_name_map[str(pid)] = pname_clean
             if pname:
                 profile_label_map[str(pname)] = (str(pid), display)
+                profile_name_map[str(pname)] = pname_clean
 
     for wf_id in workflow_ids:
         if wf_id in wf_profile_refs:
             ref = wf_profile_refs[wf_id]
             if ref in profile_label_map:
                 model_by_wf[wf_id] = profile_label_map[ref]
+                profile_names_by_wf[wf_id] = profile_name_map.get(ref)
             else:
                 # Keep bound_profile_id for internal reference, omit raw unresolved UUID from display
                 model_by_wf[wf_id] = (ref, None)
         elif wf_id in wf_direct_models:
             model_by_wf[wf_id] = (None, wf_direct_models[wf_id])
 
-    return tools_by_wf, model_by_wf
+    return tools_by_wf, model_by_wf, tool_details_by_wf, profile_names_by_wf
 
 
 async def _load_user_pinned_ids(db: AsyncSession, user_id: str) -> set[str]:
@@ -406,10 +426,14 @@ def _row_to_asset_summary(
     model_by_wf: Dict[str, Tuple[Optional[str], Optional[str]]],
     pinned_ids: set[str],
     trace_stats: Dict[str, Dict[str, Any]],
+    tool_details_by_wf: Optional[Dict[str, List[StudioAttachedToolRef]]] = None,
+    profile_names_by_wf: Optional[Dict[str, Optional[str]]] = None,
 ) -> StudioAssetSummary:
     wid = str(row["id"])
     attached = tools_by_wf.get(wid, [])
+    attached_detail = (tool_details_by_wf or {}).get(wid, [])
     prof_id, model_label = model_by_wf.get(wid, (None, None))
+    prof_name = (profile_names_by_wf or {}).get(wid)
     tstat = trace_stats.get(wid)
     avg_lat = round(tstat["latency_sum"] / tstat["count"], 2) if tstat and tstat["count"] > 0 else None
     last_iso = (
@@ -436,7 +460,9 @@ def _row_to_asset_summary(
         created_at=row["created_at"],
         bound_model=model_label,
         bound_profile_id=prof_id,
+        bound_profile_name=prof_name,
         attached_tools=attached,
+        attached_tools_detail=attached_detail,
         attached_tools_count=len(attached),
         is_pinned=wid in pinned_ids,
         last_run_status=tstat["last_status"] if tstat else None,
@@ -542,9 +568,9 @@ async def get_studio_overview(
 
     sorted_rows = sorted(wf_rows, key=_sort_key, reverse=True)[:4]
     quick_ids = [str(r["id"]) for r in sorted_rows]
-    tools_by_wf, model_by_wf = await _load_workflow_enrichment_maps(db, quick_ids, target_tenant_id)
+    tools_by_wf, model_by_wf, tool_details_by_wf, profile_names_by_wf = await _load_workflow_enrichment_maps(db, quick_ids, target_tenant_id)
     quick_launch = [
-        _row_to_asset_summary(r, tools_by_wf, model_by_wf, pinned_ids, trace_stats)
+        _row_to_asset_summary(r, tools_by_wf, model_by_wf, pinned_ids, trace_stats, tool_details_by_wf, profile_names_by_wf)
         for r in sorted_rows
     ]
 
@@ -646,7 +672,7 @@ async def list_studio_assets(
         all_rows = filtered_rows
 
     all_ids = [str(r["id"]) for r in all_rows]
-    tools_by_wf, model_by_wf = await _load_workflow_enrichment_maps(db, all_ids, target_tenant_id)
+    tools_by_wf, model_by_wf, tool_details_by_wf, profile_names_by_wf = await _load_workflow_enrichment_maps(db, all_ids, target_tenant_id)
 
     # Filter by model_profile_id if requested
     if model_profile_id and model_profile_id not in ("all", "null", "undefined"):
@@ -665,7 +691,7 @@ async def list_studio_assets(
     trace_stats = _aggregate_trace_stats_by_workflow(traces)
 
     items = [
-        _row_to_asset_summary(r, tools_by_wf, model_by_wf, pinned_ids, trace_stats)
+        _row_to_asset_summary(r, tools_by_wf, model_by_wf, pinned_ids, trace_stats, tool_details_by_wf, profile_names_by_wf)
         for r in page_rows
     ]
 
@@ -720,7 +746,7 @@ async def get_studio_asset_profile(
         raise HTTPException(status_code=404, detail="Workflow or Agent not found")
 
     tenant_scope = str(row["customer_id"]) if row["customer_id"] is not None else None
-    tools_by_wf, model_by_wf = await _load_workflow_enrichment_maps(db, [workflow_id], tenant_scope)
+    tools_by_wf, model_by_wf, tool_details_by_wf, profile_names_by_wf = await _load_workflow_enrichment_maps(db, [workflow_id], tenant_scope)
     pinned_ids = await _load_user_pinned_ids(db, current_user.id)
 
     traces, degraded = await _fetch_scoped_traces(
@@ -731,7 +757,7 @@ async def get_studio_asset_profile(
         limit=500,
     )
     trace_stats = _aggregate_trace_stats_by_workflow(traces)
-    asset = _row_to_asset_summary(row, tools_by_wf, model_by_wf, pinned_ids, trace_stats)
+    asset = _row_to_asset_summary(row, tools_by_wf, model_by_wf, pinned_ids, trace_stats, tool_details_by_wf, profile_names_by_wf)
 
     latencies = sorted(float(t.get("latency_ms") or 0.0) for t in traces)
     total_runs = len(traces)
