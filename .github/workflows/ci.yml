@@ -21,6 +21,25 @@ jobs:
         run: python3 scripts/check_coverage_matrix.py
       - name: Run FastAPI route-protection AST audit
         run: pytest --noconftest backend/tests/test_route_protection_audit.py -v
+      - name: Run node manifest source-to-route contract audit
+        run: pytest --noconftest backend/tests/test_node_manifest_sources.py -v
+
+  backend-tests:
+    name: Backend unit & API tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        run: |
+          pip install --upgrade pip
+          if [ -f backend/pyproject.toml ]; then pip install -e "backend[dev]" || pip install -e backend; fi
+          if [ -f backend/requirements.txt ]; then pip install -r backend/requirements.txt; fi
+          pip install pytest pytest-asyncio httpx
+      - name: Run backend pytest suite
+        run: pytest backend/tests -q
 
   frontend-typecheck:
     name: Frontend TypeScript check
