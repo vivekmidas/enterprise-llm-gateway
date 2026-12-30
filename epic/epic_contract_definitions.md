@@ -322,3 +322,28 @@ sequenceDiagram
 - **Downstream Visibility**: Applying a JSON schema on a `TRIGGER` node immediately surfaces custom fields and `request.*` fields in downstream `{}` Field Mappers before and after page reload.
 - **Header Auth & Token Safety**: Invalid header token returns `401` and stops execution; valid execution emits `request.auth_verified: true` and sanitized `request.url`/`request.query_params` with zero raw token leakage in node output, `context`, or downstream mappings.
 - **Automated Tests**: Backend unit tests cover trigger-only write enforcement, header auth modes (`gateway_only`, `custom_header`), `allowed_methods` (`405` + `GET` query payload), `BaseWebhookAgent.execute()` output envelope + URL sanitization, and `build_node_output_contract()` merging baseline `request.*` + custom fields.
+
+---
+
+## Backlog: Derived Workflow State Provenance Index (`STORY-STATE-INDEX-001`)
+
+- **Status**: Backlog
+- **Priority**: Medium / Low
+- **Problem**: Unlike `input_contract` and `output_contract` (explicit per node), shared workflow state (`context["state"]`) has no design-time registry or provenance index. Downstream nodes and designers cannot see:
+  1. Which upstream node(s) write a given `state.<key>`.
+  2. The declared type of each `state.<key>`.
+  3. Last-writer-wins collisions when multiple upstream nodes write the same key.
+  4. Broken template or edge-expression references to `state.<key>` that no upstream node publishes.
+- **Proposed Solution (Zero New DB Tables)**:
+  - Compute a derived **State Index** directly from the workflow DAG (extending [upstreamAncestors.ts](file:///Users/vivekjain/projects/enterprise-llm-gateway/frontend/app/workflow-builder/utils/upstreamAncestors.ts) and optionally validating on save in the backend):
+    - Collect every `set_variable` entry with `scope: "context"`.
+    - Collect every `output_contract` rule with `stateable: true`.
+    - Produce entries shaped as:
+      `{ key, type, writers: [{ nodeId, label, source: "set_variable" | "stateable_output" }] }`.
+- **Optional Future Enhancements**:
+  - Autocomplete `{{ state.<key> }}` with source node badge and declared type.
+  - Non-blocking UI warning when `writers.length > 1` (last-writer-wins overwrite hazard).
+  - Non-blocking UI warning when a downstream node template or edge condition references `state.<key>` with no upstream writer.
+- **Out of Scope**:
+  - Adding a new database table or changing runtime `context["state"]` deep-merge semantics.
+  - Standalone Agent cross-tool `state` persistence (tracked separately from DAG workflow contracts).
