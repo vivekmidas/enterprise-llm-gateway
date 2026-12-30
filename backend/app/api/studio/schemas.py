@@ -20,6 +20,12 @@ class StudioKpiSummary(BaseModel):
     avg_latency_ms_24h: float = 0.0
 
 
+class StudioAttachedToolRef(BaseModel):
+    id: str
+    name: str
+    target_type: Optional[str] = None
+
+
 class StudioAssetSummary(BaseModel):
     id: str
     name: str
@@ -36,7 +42,9 @@ class StudioAssetSummary(BaseModel):
     created_at: Optional[str] = None
     bound_model: Optional[str] = None
     bound_profile_id: Optional[str] = None
+    bound_profile_name: Optional[str] = None
     attached_tools: List[str] = Field(default_factory=list)
+    attached_tools_detail: List[StudioAttachedToolRef] = Field(default_factory=list)
     attached_tools_count: int = 0
     is_pinned: bool = False
     last_run_status: Optional[str] = None
