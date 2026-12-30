@@ -776,6 +776,40 @@ async def test_phase_b_agent_builder_bindings_pinning_hitl_and_idor(phase_a_env)
 
 
 @pytest.mark.asyncio
+async def test_list_studio_agents_tenant_scoped(phase_a_env):
+    client, tokens = phase_a_env
+
+    # Create one agent in Tenant A
+    res_create = await client.post(
+        "/api/studio/agents",
+        headers=tokens["designer_a"],
+        json={
+            "name": "List Endpoint Test Agent",
+            "description": "Verifies GET /api/studio/agents",
+            "instructions": "Respond concisely.",
+        },
+    )
+    assert res_create.status_code == 201
+    agent_id = res_create.json()["id"]
+
+    # GET /api/studio/agents returns 200 (not 405) with Tenant A's agent
+    res_list_a = await client.get("/api/studio/agents", headers=tokens["designer_a"])
+    assert res_list_a.status_code == 200
+    body_a = res_list_a.json()
+    assert any(item["id"] == agent_id and item["name"] == "List Endpoint Test Agent" for item in body_a["items"])
+    assert all(item["asset_type"] == "agent" for item in body_a["items"])
+
+    # Tenant B does not see Tenant A's agent
+    res_list_b = await client.get("/api/studio/agents", headers=tokens["tadmin_b"])
+    assert res_list_b.status_code == 200
+    assert all(item["id"] != agent_id for item in res_list_b.json()["items"])
+
+    # Unauthenticated request rejected (401)
+    res_unauth = await client.get("/api/studio/agents")
+    assert res_unauth.status_code == 401
+
+
+@pytest.mark.asyncio
 async def test_phase_c_hitl_pending_actions_sla_expiry_mttr_and_publish(phase_a_env):
     client, tokens = phase_a_env
 
