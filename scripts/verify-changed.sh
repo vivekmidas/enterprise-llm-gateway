@@ -83,8 +83,16 @@ if [[ "$BACKEND_CHANGED" -eq 1 ]]; then
         CHANGED_PY+=("$file")
         CHANGED_TESTS+=("$file")
         ;;
+      backend/app/nodes/*/manifest.json|backend/app/nodes/*/*/manifest.json|backend/app/nodes/*/*/*/manifest.json)
+        CHANGED_TESTS+=("backend/tests/test_node_manifest_sources.py")
+        ;;
       backend/*.py)
         CHANGED_PY+=("$file")
+        case "$file" in
+          backend/app/api/*/router.py|backend/app/main.py)
+            CHANGED_TESTS+=("backend/tests/test_node_manifest_sources.py")
+            ;;
+        esac
         base="$(basename "$file" .py)"
         for candidate in "backend/tests/test_${base}.py" backend/tests/test_"${base}"_*.py; do
           [[ -f "$candidate" ]] && CHANGED_TESTS+=("$candidate")
