@@ -1213,6 +1213,32 @@ async def execute_studio_v2_tool(
 # EPIC-RESOURCE-001 (Phase B): Dedicated No-Graph Agent Builder & Tool Bindings
 # ==============================================================================
 
+@router.get("/agents", response_model=StudioAssetListResponse)
+async def list_studio_agents(
+    scope: Literal["all", "mine"] = Query(default="all"),
+    status: Literal["all", "enabled", "disabled"] = Query(default="all"),
+    model_profile_id: Optional[str] = Query(default=None),
+    q: Optional[str] = Query(default=None, max_length=100),
+    customer_id: Optional[str] = Query(default=None, description="Tenant filter (system_admin only)"),
+    limit: int = Query(default=100, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await service.list_studio_assets(
+        db=db,
+        current_user=current_user,
+        asset_type="agent",
+        scope=scope,
+        status_filter=status,
+        model_profile_id=model_profile_id,
+        q=q,
+        requested_customer_id=customer_id,
+        limit=limit,
+        offset=offset,
+    )
+
+
 @router.post("/agents", response_model=AgentConfigResponse, status_code=status.HTTP_201_CREATED)
 async def create_studio_agent(
     body: CreateAgentRequest,
