@@ -122,6 +122,43 @@ def _build_agent_definition(
     return base
 
 
+_WORKFLOW_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _workflow_tool_slug(name: str, wf_id: str) -> str:
+    """Derive a readable LLM tool name from a workflow's name."""
+    raw = _WORKFLOW_SLUG_RE.sub("_", (name or "").strip().lower()).strip("_")
+    if not raw:
+        return f"workflow_{wf_id[:8]}"
+    slug = f"wf_{raw}"
+    return slug[:60].rstrip("_")
+
+
+def _find_workflow_trigger_node(definition: Any) -> Optional[Dict[str, Any]]:
+    """Return the first TRIGGER/START node in a workflow definition, or None."""
+    if not isinstance(definition, dict):
+        return None
+    for node in definition.get("nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        raw_type = str(((node.get("data") or {}).get("node_type")) or node.get("node_type") or "").strip().upper()
+        if raw_type in {"TRIGGER", "START"}:
+            return node
+    return None
+
+
+def _extract_workflow_trigger_schema(trigger_input_contract: Any) -> Dict[str, Any]:
+    """Convert a trigger's input_contract to a strict JSON Schema object (no open additionalProperties)."""
+    from app.api.studio.tools_service import contract_to_json_schema
+
+    if not isinstance(trigger_input_contract, dict) or not trigger_input_contract:
+        return {"type": "object", "properties": {}, "required": []}
+    schema = contract_to_json_schema(trigger_input_contract)
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    req = [str(r) for r in (schema.get("required") or []) if r in props]
+    return {"type": "object", "properties": props, "required": req}
+
+
 async def _validate_and_prepare_bindings(
     db: AsyncSession,
     tenant_id: str,
@@ -170,16 +207,21 @@ async def _validate_and_prepare_bindings(
         elif b.target_type == "WORKFLOW_AS_TOOL":
             wf_row = (
                 await db.execute(
-                    select(WorkflowDB.id).where(
+                    select(WorkflowDB.id, WorkflowDB.name, WorkflowDB.definition).where(
                         WorkflowDB.id == b.target_id,
                         WorkflowDB.customer_id == tenant_id,
                     )
                 )
-            ).scalar_one_or_none()
+            ).mappings().first()
             if not wf_row:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Workflow '{b.target_id}' not found",
+                )
+            if _find_workflow_trigger_node(wf_row["definition"]) is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Workflow '{wf_row['name']}' has no TRIGGER node and cannot be bound as a tool",
                 )
 
         elif b.target_type == "MCP_TOOL":
@@ -404,6 +446,7 @@ async def _hydrate_bindings_and_specs(
                     res_base_node_contracts[bn["name"]] = bn["input_contract"]
 
     wf_map: Dict[str, Dict[str, Any]] = {}
+    wf_trigger_contracts: Dict[str, Dict[str, Any]] = {}
     if wf_ids:
         w_rows = (
             await db.execute(
@@ -413,10 +456,34 @@ async def _hydrate_bindings_and_specs(
                     WorkflowDB.description,
                     WorkflowDB.version,
                     WorkflowDB.is_enabled,
+                    WorkflowDB.definition,
                 ).where(WorkflowDB.id.in_(wf_ids), WorkflowDB.customer_id == tenant_id)
             )
         ).mappings().all()
         wf_map = {w["id"]: dict(w) for w in w_rows}
+
+        # Batch-load trigger node input_contracts from workflow_node_properties (no N+1).
+        from app.models.db_models import WorkflowNodePropertyDB
+        prop_rows = (
+            await db.execute(
+                select(
+                    WorkflowNodePropertyDB.workflow_id,
+                    WorkflowNodePropertyDB.agent_node_id,
+                    WorkflowNodePropertyDB.input_contract,
+                ).where(WorkflowNodePropertyDB.workflow_id.in_(wf_ids))
+            )
+        ).mappings().all()
+        by_wf_node = {
+            (str(pr["workflow_id"]), str(pr["agent_node_id"])): pr["input_contract"]
+            for pr in prop_rows
+            if isinstance(pr["input_contract"], dict)
+        }
+        for wid, w in wf_map.items():
+            trig = _find_workflow_trigger_node(w.get("definition"))
+            if trig and trig.get("id"):
+                c = by_wf_node.get((str(wid), str(trig["id"])))
+                if isinstance(c, dict):
+                    wf_trigger_contracts[wid] = c
 
     mcp_tools_map: Dict[str, Dict[str, Any]] = {}
     mcp_servers_map: Dict[str, Dict[str, Any]] = {}
@@ -662,9 +729,18 @@ async def _hydrate_bindings_and_specs(
             if not w:
                 continue
             is_avail = bool(b["is_enabled"]) and bool(w["is_enabled"])
-            slug = f"workflow_{w['id'][:8]}"
+            slug = _workflow_tool_slug(w["name"], w["id"])
             effective_hitl = bool(b["require_hitl"])
             effective_sla = b["sla_seconds_override"] or (DEFAULT_TENANT_SLA_SECONDS if effective_hitl else None)
+
+            trig_schema = _extract_workflow_trigger_schema(wf_trigger_contracts.get(w["id"]))
+            base_props = trig_schema["properties"]
+            base_req = trig_schema["required"]
+            exposed_names = list(base_props.keys())
+            # Strip pinned agent_locked_inputs so the LLM cannot view or spoof them.
+            llm_props = {k: v for k, v in base_props.items() if k not in locked_inputs}
+            llm_req = [r for r in base_req if r in llm_props]
+
             details.append(
                 AgentToolBindingDetail(
                     id=b["id"],
@@ -680,6 +756,8 @@ async def _hydrate_bindings_and_specs(
                     sla_seconds_override=b["sla_seconds_override"],
                     effective_sla_seconds=effective_sla,
                     agent_locked_inputs=locked_inputs,
+                    exposed_param_names=exposed_names,
+                    llm_visible_param_names=list(llm_props.keys()),
                     usage_instructions_override=b["usage_instructions_override"],
                     is_enabled=bool(b["is_enabled"]),
                     is_available=is_avail,
@@ -692,7 +770,11 @@ async def _hydrate_bindings_and_specs(
                         "function": {
                             "name": slug,
                             "description": b["usage_instructions_override"] or w["description"] or f"Run workflow {w['name']}",
-                            "parameters": {"type": "object", "properties": {}, "required": []},
+                            "parameters": {
+                                "type": "object",
+                                "properties": llm_props,
+                                "required": llm_req,
+                            },
                         },
                         "x_hitl_required": effective_hitl,
                         "x_sla_seconds": effective_sla,
@@ -1465,6 +1547,134 @@ async def _execute_bound_tool(
                 )
             return "ERROR", {"error": str(he.detail)}, f"Resource rejected ({he.status_code}): {he.detail}"
 
+    if binding.target_type == "WORKFLOW_AS_TOOL":
+        wf_row = (
+            await db.execute(
+                select(WorkflowDB).where(
+                    WorkflowDB.id == binding.target_id,
+                    WorkflowDB.customer_id == tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not wf_row:
+            return "ERROR", {"error": f"Workflow '{binding.target_id}' not found"}, f"Workflow '{binding.target_slug}' not found."
+        if not wf_row.is_enabled:
+            return "ERROR", {"error": f"Workflow '{wf_row.name}' is disabled"}, f"Workflow '{wf_row.name}' is disabled."
+        if _find_workflow_trigger_node(wf_row.definition) is None:
+            return "ERROR", {"error": f"Workflow '{wf_row.name}' has no TRIGGER node"}, f"Workflow '{wf_row.name}' has no TRIGGER node."
+        try:
+            from app.utils.state import WorkflowState
+            from app.workflows.service import build_workflow_graph, compile_workflow_graph
+
+            # Enforce pinned constants server-side so LLM cannot override locked trigger inputs.
+            merged_inputs = {**(proposed_inputs or {}), **(locked_inputs or {})}
+            defn = wf_row.definition if isinstance(wf_row.definition, dict) else {}
+            wf_nodes = defn.get("nodes") or []
+            wf_edges = defn.get("edges") or []
+            agent_cfg = {
+                "id": wf_row.id,
+                "version": str(wf_row.version),
+                "customer_id": wf_row.customer_id,
+                "nodes_structure": wf_nodes,
+                "edges": wf_edges,
+            }
+            graph_app = compile_workflow_graph(build_workflow_graph(agent_cfg))
+            trace_id = f"wf_tool_{uuid.uuid4().hex[:12]}"
+            raw_payload = json.dumps(merged_inputs, default=str)
+            wf_state = WorkflowState(
+                trace_id=trace_id,
+                content=raw_payload,
+                masked_content=raw_payload,
+                context={},
+                metadata={"source": "agent_workflow_as_tool", "user_id": getattr(current_user, "id", None)},
+            )
+            res = await graph_app.ainvoke(wf_state)
+            agents_executed = res.get("agents_executed") or []
+            executed = [r.get("node_id") for r in agents_executed]
+            ctx_state = (res.get("context") or {}).get("state") or {}
+            last_rec = agents_executed[-1] if agents_executed else {}
+            last_meta = last_rec.get("metadata") or {}
+            paused_hitl = bool(last_meta.get("paused_hitl"))
+            pending_action_id: Optional[str] = None
+            pending_short_code: Optional[str] = None
+
+            # Create a real PendingActionDB record with resume_snapshot so deciding it in the
+            # Approvals inbox triggers the internal WorkflowExecutor.resume_from_approval callback.
+            if paused_hitl:
+                from datetime import timedelta
+                from app.models.db_models import PendingActionDB
+
+                paused_node_id = str(last_rec.get("node_id") or "")
+                paused_node_label = str(last_meta.get("title") or paused_node_id)
+                approver_role = str(last_meta.get("assigned_approver_role") or "tenant_admin")
+                sla_seconds = int(last_meta.get("sla_seconds") or DEFAULT_TENANT_SLA_SECONDS)
+                now_dt = datetime.now(timezone.utc)
+                resume_snapshot = {
+                    "trace_id": trace_id,
+                    "workflow_version": str(wf_row.version),
+                    "paused_node_id": paused_node_id,
+                    "paused_node_label": paused_node_label,
+                    "agents_executed": agents_executed[:-1],
+                    "context": res.get("context") or {},
+                    "content": res.get("content") or raw_payload,
+                    "masked_content": res.get("masked_content") or raw_payload,
+                    "source": "agent_workflow_as_tool",
+                }
+                pa = PendingActionDB(
+                    customer_id=tenant_id,
+                    action_type="WORKFLOW_APPROVAL",
+                    status="PENDING",
+                    workflow_id=wf_row.id,
+                    workflow_name=wf_row.name,
+                    run_id=trace_id,
+                    agent_node_id=paused_node_id,
+                    node_label=paused_node_label,
+                    requested_by=getattr(current_user, "id", None),
+                    assigned_approver_role=approver_role,
+                    assigned_approver_user_id=last_meta.get("assigned_approver_user_id") or None,
+                    escalation_role=str(last_meta.get("escalation_role") or "tenant_admin"),
+                    pause_reason=str(last_meta.get("pause_reason") or f"Awaiting Approval ({paused_node_label})"),
+                    matched_rule_summary=last_meta.get("matched_rule_summary"),
+                    on_expire_action=str(last_meta.get("on_expire_action") or "EXPIRED"),
+                    hold_timeout_seconds=last_meta.get("hold_timeout_seconds"),
+                    summary=str(last_meta.get("summary") or f"Triggered by agent via {binding.target_slug}"),
+                    proposed_payload=merged_inputs,
+                    context_snapshot=last_meta.get("context_snapshot") or {},
+                    workflow_history=[],
+                    resume_snapshot=resume_snapshot,
+                    audit_trail=[
+                        {
+                            "event": "PAUSED",
+                            "status": "PENDING",
+                            "actor": "agent_workflow_as_tool",
+                            "at": now_dt.isoformat(),
+                            "detail": last_meta.get("matched_rule_summary") or last_meta.get("pause_reason"),
+                        }
+                    ],
+                    sla_deadline_at=(now_dt + timedelta(seconds=sla_seconds)).isoformat(),
+                    created_at=now_dt.isoformat(),
+                )
+                db.add(pa)
+                await db.commit()
+                await db.refresh(pa)
+                pending_action_id = pa.id
+                pending_short_code = getattr(pa, "short_code", None)
+
+            out = {
+                "workflow_id": wf_row.id,
+                "workflow_name": wf_row.name,
+                "executed_nodes": executed,
+                "state": ctx_state,
+                "paused_hitl": paused_hitl,
+                "approval_outcome": last_meta.get("approval_outcome"),
+                "pending_action_id": pending_action_id,
+                "pending_action_short_code": pending_short_code,
+            }
+            return "COMPLETED", out, json.dumps(out, default=str)[:800]
+        except Exception as exc:
+            logger.exception("workflow_as_tool_execution_failed", workflow_id=binding.target_id, error=str(exc))
+            return "ERROR", {"error": str(exc)}, f"Workflow error: {exc}"
+
     if binding.target_type != "TENANT_TOOL":
         return "COMPLETED", {"resolved": proposed_inputs}, f"Resolved {binding.target_slug} with inputs {list(proposed_inputs.keys())}."
 
@@ -1659,14 +1869,106 @@ _TEST_REASONING_INSTRUCTION = (
 )
 
 
+# Tenant-scoped standalone agent session memory (Redis primary, in-memory fallback).
+_AGENT_MEMORY_TTL_SECONDS = 24 * 60 * 60
+_LOCAL_AGENT_MEMORY: Dict[str, Tuple[float, List[Dict[str, str]]]] = {}
+
+
+def _agent_memory_key(customer_id: str, agent_id: str, session_id: str) -> str:
+    return f"agent_mem:{customer_id}:{agent_id}:{session_id}"
+
+
+async def _get_memory_redis():
+    try:
+        from app.core.cache import redis_client
+        if redis_client is not None:
+            return redis_client
+    except Exception:
+        pass
+    return None
+
+
+async def _load_agent_session_history(
+    customer_id: str,
+    agent_id: str,
+    session_id: str,
+    max_turns: int,
+) -> List[Dict[str, str]]:
+    """Load recent user/assistant turns for a tenant-scoped agent session."""
+    if not session_id or max_turns <= 0:
+        return []
+    key = _agent_memory_key(customer_id, agent_id, session_id)
+    max_msgs = max_turns * 2
+    raw_items: Optional[List[Dict[str, str]]] = None
+
+    redis = await _get_memory_redis()
+    if redis is not None:
+        try:
+            cached = await redis.get(key)
+            if cached:
+                parsed = json.loads(cached)
+                if isinstance(parsed, list):
+                    raw_items = parsed
+        except Exception as exc:
+            logger.warning("agent_memory_redis_load_failed", error=str(exc))
+
+    if raw_items is None:
+        entry = _LOCAL_AGENT_MEMORY.get(key)
+        if entry:
+            expires_at, stored = entry
+            if expires_at > time.time():
+                raw_items = stored
+            else:
+                _LOCAL_AGENT_MEMORY.pop(key, None)
+
+    if not raw_items:
+        return []
+    valid = [
+        {"role": str(m["role"]), "content": str(m["content"])}
+        for m in raw_items
+        if isinstance(m, dict) and m.get("role") in ("user", "assistant") and m.get("content") is not None
+    ]
+    return valid[-max_msgs:]
+
+
+async def _save_agent_session_turn(
+    customer_id: str,
+    agent_id: str,
+    session_id: str,
+    user_content: str,
+    assistant_content: str,
+    max_turns: int,
+) -> None:
+    """Append a completed user/assistant turn into tenant-scoped agent session memory."""
+    if not session_id or max_turns <= 0 or not assistant_content:
+        return
+    key = _agent_memory_key(customer_id, agent_id, session_id)
+    max_msgs = max_turns * 2
+    history = await _load_agent_session_history(customer_id, agent_id, session_id, max_turns)
+    history.append({"role": "user", "content": user_content})
+    history.append({"role": "assistant", "content": assistant_content})
+    trimmed = history[-max_msgs:]
+
+    redis = await _get_memory_redis()
+    if redis is not None:
+        try:
+            await redis.set(key, json.dumps(trimmed), ex=_AGENT_MEMORY_TTL_SECONDS)
+            return
+        except Exception as exc:
+            logger.warning("agent_memory_redis_save_failed", error=str(exc))
+
+    _LOCAL_AGENT_MEMORY[key] = (time.time() + _AGENT_MEMORY_TTL_SECONDS, trimmed)
+
+
 async def _build_initial_llm_messages(
     db: AsyncSession,
     cfg: AgentConfigResponse,
     payload: AgentTestRequest,
     *,
+    session_id: Optional[str] = None,
     include_reasoning_prompt: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Assemble initial system prompt (instructions + read-only context resources) and user message."""
+    """Assemble initial system prompt (instructions + read-only context resources), session memory, and user message."""
     messages: List[Dict[str, Any]] = []
     system_parts: List[str] = []
     if cfg.instructions:
@@ -1676,14 +1978,14 @@ async def _build_initial_llm_messages(
     attached_context = await _assemble_attached_resource_context(db, cfg.customer_id, cfg.id)
     if attached_context:
         system_parts.append(f"## Attached Context Resources (Read-Only)\n\n{attached_context}")
-    # Encourage task-oriented agents with tools to execute immediately instead of sending a generic greeting.
+    # Encourage task-oriented agents with tools to act immediately when inputs are present,
+    # without forcing blind tool calls when required parameters are still missing.
     if cfg.llm_tool_specs:
         system_parts.append(
             "## Execution Policy\n"
-            "Begin executing your configured instructions immediately on the first user message "
-            "(even if the message is brief, such as a greeting like 'hi'). "
-            "Invoke the appropriate tool(s) right away rather than replying with a generic greeting "
-            "or asking the user to trigger or confirm starting."
+            "When you already have all required parameters from the conversation history, "
+            "invoke the appropriate tool(s) immediately without asking the user to re-provide them. "
+            "If a required parameter is missing, ask once concisely for only the missing parameter(s)."
         )
     # Only set a plain-text fallback when neither user prompt nor agent instructions specify a format.
     system_parts.append(
@@ -1695,6 +1997,13 @@ async def _build_initial_llm_messages(
         system_parts.append(_TEST_REASONING_INSTRUCTION)
     if system_parts:
         messages.append({"role": "system", "content": "\n\n".join(system_parts)})
+
+    # Replay prior turns when multi-turn memory is enabled on the agent.
+    if cfg.memory_enabled and session_id:
+        prior_turns = await _load_agent_session_history(
+            cfg.customer_id, cfg.id, session_id, int(cfg.memory_window_turns or 10)
+        )
+        messages.extend(prior_turns)
 
     user_content = payload.message
     if payload.context:
@@ -2208,7 +2517,7 @@ async def invoke_agent(
 
         # Critical path 3: Build initial messages and probe the configured LLM profile.
         llm_messages = await _build_initial_llm_messages(
-            db, cfg, payload, include_reasoning_prompt=reasoning_enabled
+            db, cfg, payload, session_id=session_id, include_reasoning_prompt=reasoning_enabled
         )
         spec_tool_names_1 = _extract_tool_spec_names(cfg.llm_tool_specs)
         if debug_trace_enabled:
@@ -2362,6 +2671,20 @@ async def invoke_agent(
                 model=state.last_model_name,
                 prompt_tokens=state.total_prompt_tokens,
                 completion_tokens=state.total_completion_tokens,
+            )
+
+        # Persist completed turn into tenant-scoped session memory when enabled.
+        if cfg.memory_enabled and not state.failed_no_llm and state.final_answer:
+            user_content_for_mem = payload.message
+            if payload.context:
+                user_content_for_mem += f"\n\nContext:\n{json.dumps(payload.context, default=str)}"
+            await _save_agent_session_turn(
+                cfg.customer_id,
+                cfg.id,
+                session_id,
+                user_content_for_mem,
+                state.final_answer,
+                int(cfg.memory_window_turns or 10),
             )
 
         trace_id_val = getattr(getattr(agent_sp, "record", None), "trace_id", None)
