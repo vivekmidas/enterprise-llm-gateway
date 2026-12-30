@@ -332,7 +332,7 @@ MODULES_REGISTRY = [
         "id": "admin_nodes",
         "module": "admin",
         "submodule": "nodes",
-        "label": "Agent Nodes",
+        "label": "Connectors",
         "description": "Agent tool nodes and execution components",
         "route_patterns": ["/admin/nodes", "/admin/nodes/**"],
         "icon": "Boxes",
