@@ -41,10 +41,13 @@ from app.api.studio.schemas import (
 from app.core.cache import studio_cache, trace_store
 from app.core.types.users import User
 from app.models.db_models import (
+    AgentToolBindingDB,
     CustomerDB,
     CustomerNodeDB,
     LLMProfileDB,
+    McpServerToolDB,
     NodeDB,
+    TenantToolDB,
     UserPinnedAssetDB,
     WorkflowDB,
     WorkflowNodeDB,
@@ -243,6 +246,53 @@ async def _load_workflow_enrichment_maps(
             if agent_name not in lst:
                 lst.append(agent_name)
 
+    # 1b. Standalone Agent tool bindings (`agent_tool_bindings`) for workflows without graph nodes
+    # (No-graph Studio Agents store tools here rather than in `WorkflowNodeDB`.)
+    agent_binding_stmt = select(
+        AgentToolBindingDB.workflow_id,
+        AgentToolBindingDB.target_type,
+        AgentToolBindingDB.target_id,
+    ).where(
+        AgentToolBindingDB.workflow_id.in_(workflow_ids),
+        AgentToolBindingDB.is_enabled == True,
+    )
+    if target_tenant_id:
+        agent_binding_stmt = agent_binding_stmt.where(AgentToolBindingDB.customer_id == target_tenant_id)
+    binding_rows = (await db.execute(agent_binding_stmt)).all()
+    if binding_rows:
+        tenant_tool_ids = {str(tid) for _, ttype, tid in binding_rows if ttype == "TENANT_TOOL" and tid}
+        mcp_tool_ids = {str(tid) for _, ttype, tid in binding_rows if ttype == "MCP_TOOL" and tid}
+        wf_tool_ids = {str(tid) for _, ttype, tid in binding_rows if ttype == "WORKFLOW_AS_TOOL" and tid}
+
+        tool_names: Dict[Tuple[str, str], str] = {}
+        if tenant_tool_ids:
+            tt_stmt = select(TenantToolDB.id, TenantToolDB.name).where(TenantToolDB.id.in_(tenant_tool_ids))
+            if target_tenant_id:
+                tt_stmt = tt_stmt.where(TenantToolDB.customer_id == target_tenant_id)
+            for tid, tname in (await db.execute(tt_stmt)).all():
+                if tid and tname:
+                    tool_names[("TENANT_TOOL", str(tid))] = str(tname)
+        if mcp_tool_ids:
+            mt_stmt = select(McpServerToolDB.id, McpServerToolDB.name).where(McpServerToolDB.id.in_(mcp_tool_ids))
+            for tid, tname in (await db.execute(mt_stmt)).all():
+                if tid and tname:
+                    tool_names[("MCP_TOOL", str(tid))] = str(tname)
+        if wf_tool_ids:
+            wt_stmt = select(WorkflowDB.id, WorkflowDB.name).where(WorkflowDB.id.in_(wf_tool_ids))
+            if target_tenant_id:
+                wt_stmt = wt_stmt.where(WorkflowDB.customer_id == target_tenant_id)
+            for tid, tname in (await db.execute(wt_stmt)).all():
+                if tid and tname:
+                    tool_names[("WORKFLOW_AS_TOOL", str(tid))] = str(tname)
+
+        for wf_id, ttype, tid in binding_rows:
+            if not wf_id or not tid:
+                continue
+            label = tool_names.get((str(ttype), str(tid)), str(tid))
+            lst = tools_by_wf.setdefault(wf_id, [])
+            if label not in lst:
+                lst.append(label)
+
     # 2. Bound LLM profile / model lookup via WorkflowNodePropertyDB (projected columns)
     prop_res = await db.execute(
         select(WorkflowNodePropertyDB.workflow_id, WorkflowNodePropertyDB.properties).where(
@@ -265,6 +315,21 @@ async def _load_workflow_enrichment_maps(
             wf_profile_refs[wf_id] = str(pid).strip()
         elif props.get("model") and str(props.get("model")).strip():
             wf_direct_models[wf_id] = str(props.get("model")).strip()
+
+    # 2b. Standalone Agent model profile (`definition["agent_config"]["model_profile_id"]`)
+    missing_model_ids = [wf_id for wf_id in workflow_ids if wf_id not in wf_profile_refs and wf_id not in wf_direct_models]
+    if missing_model_ids:
+        def_stmt = select(WorkflowDB.id, WorkflowDB.definition).where(WorkflowDB.id.in_(missing_model_ids))
+        if target_tenant_id:
+            def_stmt = def_stmt.where(WorkflowDB.customer_id == target_tenant_id)
+        for wf_id, defn in (await db.execute(def_stmt)).all():
+            if not isinstance(defn, dict):
+                continue
+            agent_cfg = defn.get("agent_config")
+            if isinstance(agent_cfg, dict):
+                pid = agent_cfg.get("model_profile_id")
+                if pid and str(pid).strip():
+                    wf_profile_refs[str(wf_id)] = str(pid).strip()
 
     # Resolve LLMProfileDB names/models for referenced profile IDs without leaking raw UUIDs
     profile_label_map: Dict[str, Tuple[str, Optional[str]]] = {}

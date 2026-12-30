@@ -779,7 +779,35 @@ async def test_phase_b_agent_builder_bindings_pinning_hitl_and_idor(phase_a_env)
 async def test_list_studio_agents_tenant_scoped(phase_a_env):
     client, tokens = phase_a_env
 
-    # Create one agent in Tenant A
+    # Create a Tier-1 resource + Tier-2 tool so we can verify standalone agent enrichment
+    r_res = await client.post(
+        "/api/studio/node-configs",
+        headers=tokens["tadmin_a"],
+        json={
+            "base_node_name": "mysql",
+            "name": "Enrich Test DB",
+            "slug": "enrich_test_db",
+            "resource_mode": "BASE_ONLY",
+            "system_properties": {"host": "db.internal", "password": "secret"},
+        },
+    )
+    assert r_res.status_code in (200, 201)
+    r_tool = await client.post(
+        "/api/studio/v2/tools",
+        headers=tokens["designer_a"],
+        json={
+            "parent_resource_id": r_res.json()["id"],
+            "name": "Lookup Order",
+            "slug": "lookup_order_enrich",
+            "description": "Lookup an order by id",
+            "locked_functional_config": {"table": "orders", "query": "SELECT * FROM orders WHERE id = :id"},
+            "exposed_params": [{"name": "id", "type": "string", "required": True}],
+        },
+    )
+    assert r_tool.status_code in (200, 201)
+    tool_id = r_tool.json()["id"]
+
+    # Create one agent in Tenant A with bound model profile reference & attached tool
     res_create = await client.post(
         "/api/studio/agents",
         headers=tokens["designer_a"],
@@ -787,22 +815,30 @@ async def test_list_studio_agents_tenant_scoped(phase_a_env):
             "name": "List Endpoint Test Agent",
             "description": "Verifies GET /api/studio/agents",
             "instructions": "Respond concisely.",
+            "model_profile_id": "prof-enrich-test",
+            "tool_bindings": [{"target_type": "TENANT_TOOL", "target_id": tool_id}],
         },
     )
     assert res_create.status_code == 201
     agent_id = res_create.json()["id"]
 
-    # GET /api/studio/agents returns 200 (not 405) with Tenant A's agent
+    # GET /api/studio/agents returns 200 (not 405) with enriched Tenant A agent
     res_list_a = await client.get("/api/studio/agents", headers=tokens["designer_a"])
     assert res_list_a.status_code == 200
     body_a = res_list_a.json()
-    assert any(item["id"] == agent_id and item["name"] == "List Endpoint Test Agent" for item in body_a["items"])
-    assert all(item["asset_type"] == "agent" for item in body_a["items"])
+    matched = [item for item in body_a["items"] if item["id"] == agent_id]
+    assert len(matched) == 1
+    item = matched[0]
+    assert item["name"] == "List Endpoint Test Agent"
+    assert item["bound_profile_id"] == "prof-enrich-test"
+    assert item["attached_tools"] == ["Lookup Order"]
+    assert item["attached_tools_count"] == 1
+    assert all(i["asset_type"] == "agent" for i in body_a["items"])
 
     # Tenant B does not see Tenant A's agent
     res_list_b = await client.get("/api/studio/agents", headers=tokens["tadmin_b"])
     assert res_list_b.status_code == 200
-    assert all(item["id"] != agent_id for item in res_list_b.json()["items"])
+    assert all(i["id"] != agent_id for i in res_list_b.json()["items"])
 
     # Unauthenticated request rejected (401)
     res_unauth = await client.get("/api/studio/agents")
