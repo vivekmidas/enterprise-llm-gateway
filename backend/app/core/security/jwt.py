@@ -125,6 +125,16 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         # Skip public endpoints
         if request.url.path in PUBLIC_PATHS or request.url.path.startswith("/static/"):
             return await call_next(request)
+
+        # Delegate hosted MCP endpoints (`/api/mcp/{tenant_slug}/{server_slug}`)
+        # to the route handler, which enforces each server's configured `auth_type`
+        # (`none`, `bearer`, `api_key_header`, or external `oauth2`).
+        # Legacy `/api/mcp` and `/api/mcp/details` remain middleware-protected.
+        if request.url.path.startswith("/api/mcp/"):
+            rest = request.url.path[len("/api/mcp/"):].strip("/")
+            parts = rest.split("/")
+            if len(parts) == 2 and all(parts):
+                return await call_next(request)
         
         # ==============================================================================
         # BLOCK COMMENT: API KEY DELEGATION (EPIC-AUTH-001 / STORY-1.3)

@@ -671,13 +671,19 @@ async def update_mcp_server(
     next_auth_type = payload.auth_type if payload.auth_type is not None else rec.auth_type
     next_url = rec.endpoint_url
 
-    if payload.endpoint_url is not None and payload.endpoint_url.strip() != rec.endpoint_url:
-        next_url = _validate_endpoint_url(payload.endpoint_url, next_auth_type)
-        diff["endpoint_url"] = {"from": rec.endpoint_url, "to": next_url}
-        rec.endpoint_url = next_url
-        url_changed = True
-    elif payload.auth_type is not None:
-        _validate_endpoint_url(rec.endpoint_url, next_auth_type)
+    is_hosted = getattr(rec, "server_kind", "external") == "hosted"
+    if not is_hosted:
+        if payload.endpoint_url is not None and payload.endpoint_url.strip() != rec.endpoint_url:
+            next_url = _validate_endpoint_url(payload.endpoint_url, next_auth_type)
+            diff["endpoint_url"] = {"from": rec.endpoint_url, "to": next_url}
+            rec.endpoint_url = next_url
+            url_changed = True
+        elif payload.auth_type is not None:
+            _validate_endpoint_url(rec.endpoint_url, next_auth_type)
+
+    if payload.require_auth_for_list is not None:
+        rec.require_auth_for_list = bool(payload.require_auth_for_list)
+        diff["require_auth_for_list"] = rec.require_auth_for_list
 
     if payload.name is not None:
         rec.name = payload.name.strip()
@@ -732,7 +738,8 @@ async def update_mcp_server(
             diff["secret_rotated"] = True
 
     if payload.is_enabled is not None:
-        if rec.scope == "tenant" and next_auth_type in {"bearer", "api_key_header"} and payload.is_enabled and not rec.auth_secret_encrypted:
+        is_hosted = getattr(rec, "server_kind", "external") == "hosted"
+        if not is_hosted and rec.scope == "tenant" and next_auth_type in {"bearer", "api_key_header"} and payload.is_enabled and not rec.auth_secret_encrypted:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Auth secret is required to enable a server with authentication",
@@ -844,9 +851,10 @@ async def toggle_mcp_server(
         )
 
     if rec.scope == "tenant":
+        is_hosted = getattr(rec, "server_kind", "external") == "hosted"
         if not is_sys and str(rec.customer_id) != str(current_user.customer_id):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-tenant access denied")
-        if payload.is_enabled and rec.auth_type in {"bearer", "api_key_header"} and not rec.auth_secret_encrypted:
+        if not is_hosted and payload.is_enabled and rec.auth_type in {"bearer", "api_key_header"} and not rec.auth_secret_encrypted:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Auth secret is required to enable a server with authentication",

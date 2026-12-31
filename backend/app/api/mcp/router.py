@@ -373,7 +373,9 @@ async def _authenticate_hosted_request(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
         )
-    caller = await get_current_user(request=request, db=db)
+    # Pass credentials=None explicitly when calling get_current_user outside FastAPI DI
+    # so it does not receive the default Depends(security_bearer) placeholder object.
+    caller = await get_current_user(request=request, credentials=None, db=db)
     if not tools_service._is_sys_admin(caller) and str(caller.customer_id) != str(cust.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

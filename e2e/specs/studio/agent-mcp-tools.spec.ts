@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { signInBrowserContext } from '../../support/api-helpers';
 import { USER_PROFILES } from '../../support/profiles';
+import { StudioAgentBuilderPage } from '../../pages/StudioAgentBuilderPage';
 
 function mockCommonStudioLookups(page: import('@playwright/test').Page) {
   return Promise.all([
@@ -150,14 +151,13 @@ test.describe('@feature:studio Agent External MCP Tool Bindings (STORY-MCP-004)'
         });
       });
 
-      await page.goto('/studio/agents/ag-mcp-1');
+      const agentPage = new StudioAgentBuilderPage(page);
+      await agentPage.goto('ag-mcp-1');
       await expect(page.getByRole('heading', { name: 'MCP Ops Agent' })).toBeVisible();
 
       // Open tool picker and switch to External MCP tab
-      await page.getByRole('button', { name: 'Attach Tool' }).click();
-      const mcpTab = page.getByRole('tab', { name: /External MCP \(2\)/i });
-      await expect(mcpTab).toBeVisible();
-      await mcpTab.click();
+      await agentPage.openToolPicker();
+      const mcpTab = await agentPage.selectExternalMcpTab();
       await expect(mcpTab).toHaveAttribute('aria-selected', 'true');
 
       // Both MCP tools visible with collision-free LLM names
@@ -165,19 +165,18 @@ test.describe('@feature:studio Agent External MCP Tool Bindings (STORY-MCP-004)'
       await expect(page.getByText('mcp_g_slack__post_msg')).toBeVisible();
 
       // Attach get_issue
-      const jiraCard = page.locator('div.rounded-xl').filter({ hasText: 'mcp_t_jira__get_issue' }).last();
-      await jiraCard.getByRole('button', { name: 'Attach', exact: true }).click();
+      await agentPage.attachCardByText('mcp_t_jira__get_issue');
 
       // Close picker drawer and verify bound card badges + Edit button guard
       await page.getByRole('tab', { name: /External MCP \(1\)/i }).waitFor({ state: 'visible' });
-      await page.locator('button').filter({ has: page.locator('svg.lucide-x') }).first().click();
+      await agentPage.closeToolPicker();
 
       await expect(page.getByText('MCP · Jira Server')).toBeVisible();
       await expect(page.getByText('Unavailable')).toBeHidden();
       await expect(page.getByRole('button', { name: 'Edit get_issue' })).toBeHidden();
 
       // Save Agent and assert MCP_TOOL binding payload
-      await page.getByRole('button', { name: 'Save Agent' }).click();
+      await agentPage.save();
       await expect(page.getByText('Agent saved')).toBeVisible();
       expect(savedPayload).not.toBeNull();
       expect(savedPayload!.tool_bindings).toHaveLength(1);
@@ -338,7 +337,8 @@ test.describe('@feature:studio Agent External MCP Tool Bindings (STORY-MCP-004)'
         });
       });
 
-      await page.goto('/studio/agents/ag-mcp-2');
+      const agentPage = new StudioAgentBuilderPage(page);
+      await agentPage.goto('ag-mcp-2');
       await expect(page.getByRole('heading', { name: 'Mixed Tools Agent' })).toBeVisible();
 
       // Bound list: MCP_TOOL shows Unavailable badge & NO Edit button; TENANT_TOOL keeps Edit button
@@ -347,24 +347,19 @@ test.describe('@feature:studio Agent External MCP Tool Bindings (STORY-MCP-004)'
       await expect(page.getByRole('button', { name: 'Edit read_ticket' })).toBeVisible();
 
       // Run test turn and expand trace panel
-      await page.getByPlaceholder('Ask this Agent to perform a task…').fill('Check TKT-1001');
-      await page.getByRole('button').filter({ has: page.locator('svg.lucide-send') }).click();
+      await agentPage.sendTestPrompt('Check TKT-1001');
       await expect(page.getByText('Checked ticket and attempted service action.')).toBeVisible();
 
-      await page.getByRole('button', { name: /Trace \(2\)/i }).click();
+      await agentPage.openTracePanel(2);
 
       // AgentTracePanel: Edit button shown for TENANT_TOOL, hidden for MCP_TOOL
-      const v2TraceRow = page.locator('div').filter({ hasText: 'read_ticket' }).filter({ hasText: '18ms' }).last();
-      const mcpTraceRow = page
-        .locator('div')
-        .filter({ hasText: 'mcp_g_ops__restart_service' })
-        .filter({ hasText: '22ms' })
-        .last();
+      const v2TraceRow = agentPage.traceRow('read_ticket', '18ms');
+      const mcpTraceRow = agentPage.traceRow('mcp_g_ops__restart_service', '22ms');
       await expect(v2TraceRow.getByRole('button', { name: 'Edit' })).toBeVisible();
       await expect(mcpTraceRow.getByRole('button', { name: 'Edit' })).toBeHidden();
 
       // Saving agent while retaining unavailable MCP_TOOL succeeds
-      await page.getByRole('button', { name: 'Save Agent' }).click();
+      await agentPage.save();
       await expect(page.getByText('Agent saved')).toBeVisible();
     } finally {
       await context.close();
@@ -425,6 +420,127 @@ test.describe('@feature:studio Agent External MCP Tool Bindings (STORY-MCP-004)'
       await page.getByRole('button', { name: 'Attach Tool' }).click();
       await page.getByRole('tab', { name: /External MCP/i }).click();
       await expect(page.getByText('MCP registry temporarily unavailable', { exact: true })).toBeVisible();
+    } finally {
+      await context.close();
+    }
+  });
+
+  test('AgentTracePanel surfaces MCP auth/scope failure cleanly without leaking Edit button', async ({
+    browser,
+    request,
+  }) => {
+    const context = await browser.newContext({ viewport: { width: 1366, height: 900 } });
+    const page = await context.newPage();
+    try {
+      await signInBrowserContext(context, page, request, USER_PROFILES.tenant_admin);
+      await mockCommonStudioLookups(page);
+
+      await page.route('**/api/studio/mcp-tools/available*', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ items: [], total: 0 }),
+        }),
+      );
+
+      await page.route('**/api/studio/agents/ag-mcp-err/test*', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            agent_id: 'ag-mcp-err',
+            session_id: 'sess-e2e-err',
+            trace_id: 'tr-e2e-err',
+            status: 'COMPLETED',
+            final_answer: 'Unable to publish event: missing required scope events/publish.',
+            active_tool_count: 1,
+            available_tools: ['mcp_t_events__publish_event'],
+            tools_used: ['mcp_t_events__publish_event'],
+            llm_mode: 'llm',
+            llm_model: 'gpt-4o',
+            total_latency_ms: 90,
+            llm_latency_ms: 60,
+            tool_latency_ms: 30,
+            trace_mode: 'test',
+            steps: [],
+            trace: [
+              {
+                seq: 1,
+                iteration: 1,
+                kind: 'tool_call',
+                name: 'mcp_t_events__publish_event',
+                status: 'FAILED',
+                latency_ms: 25,
+                input: { topic: 'order.created' },
+                output: { error: 'insufficient_scope', missing_scopes: ['events/publish'] },
+              },
+            ],
+          }),
+        }),
+      );
+
+      await page.route('**/api/studio/agents/ag-mcp-err*', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            id: 'ag-mcp-err',
+            customer_id: 'cust-a',
+            name: 'Events Ops Agent',
+            description: 'Tests MCP auth/scope error surfacing',
+            category: 'default',
+            tags: [],
+            version: 1,
+            is_enabled: true,
+            model_profile_id: null,
+            instructions: 'Publish events.',
+            reasoning_strategy: 'function_calling',
+            max_iterations: 5,
+            memory_enabled: true,
+            memory_window_turns: 10,
+            tool_bindings: [
+              {
+                id: 'bind-mcp-err',
+                target_type: 'MCP_TOOL',
+                target_id: 'mcp-tool-evt',
+                target_name: 'publish_event',
+                target_slug: 'mcp_t_events__publish_event',
+                target_description: 'Publish domain event',
+                category_label: 'MCP · Events Hub',
+                author_name: 'Tenant MCP',
+                pinned_version_number: null,
+                latest_version_number: null,
+                has_newer_version: false,
+                pin_strategy: 'EXACT_VERSION',
+                risk_level: 'READ_ONLY',
+                tool_hitl_policy: 'OPTIONAL',
+                require_hitl: false,
+                effective_hitl_required: false,
+                sla_seconds_override: null,
+                effective_sla_seconds: null,
+                agent_locked_inputs: {},
+                exposed_param_names: ['topic'],
+                llm_visible_param_names: ['topic'],
+                is_enabled: true,
+                is_available: true,
+              },
+            ],
+            resource_bindings: [],
+            llm_tool_specs: [],
+          }),
+        }),
+      );
+
+      const agentPage = new StudioAgentBuilderPage(page);
+      await agentPage.goto('ag-mcp-err');
+      await expect(page.getByRole('heading', { name: 'Events Ops Agent' })).toBeVisible();
+      await agentPage.sendTestPrompt('Publish order.created');
+      await expect(page.getByText(/missing required scope events\/publish/i)).toBeVisible();
+
+      await agentPage.openTracePanel(1);
+      const errRow = agentPage.traceRow('mcp_t_events__publish_event', '25ms');
+      await expect(errRow).toBeVisible();
+      await expect(errRow.getByRole('button', { name: 'Edit' })).toBeHidden();
     } finally {
       await context.close();
     }

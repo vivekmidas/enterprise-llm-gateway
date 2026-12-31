@@ -674,7 +674,23 @@ async def test_agent_mcp_hitl_pause_and_approvals_resume_fail_closed_and_locked_
 
     monkeypatch.setattr(SafeMcpHttpClient, "call_tool", _fake_call_tool)
 
-    # 1. Invoke (deterministic fallback) -> pauses for HITL without calling upstream MCP
+    # Agent runtime fails closed without an LLM response; mock LLM to emit the MCP tool call.
+    async def _fake_llm_hitl(db, tenant_id, model_profile_id, messages, llm_tool_specs):
+        last_msg = messages[-1]["content"] if messages else ""
+        svc = "payments-api" if "payments-api" in last_msg else "checkout-api"
+        return {
+            "content": "Requesting service restart.",
+            "tool_calls": [
+                {
+                    "name": "mcp_g_ops__restart_service",
+                    "arguments": {"service_name": svc},
+                }
+            ],
+        }
+
+    monkeypatch.setattr(agents_service, "_call_llm_chat", _fake_llm_hitl)
+
+    # 1. Invoke -> pauses for HITL without calling upstream MCP
     r_pause1 = await client.post(
         f"/api/studio/agents/{agent_id}/invoke",
         headers=mcp_agent_env["des"],

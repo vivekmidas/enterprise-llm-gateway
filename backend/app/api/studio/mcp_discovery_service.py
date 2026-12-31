@@ -261,7 +261,11 @@ async def test_mcp_server_connection(
     _enforce_rate_limit(f"test:{current_user.id}:{rec.id}")
 
     auth_type, auth_header, secret, using_override = await _resolve_effective_auth_async(
-        db, rec, ov, tenant_id, user_id=str(current_user.id) if current_user.id is not None else None
+        db,
+        rec,
+        ov,
+        tenant_id,
+        user_id=str(current_user.id) if (current_user is not None and current_user.id is not None) else None,
     )
     client = SafeMcpHttpClient(
         endpoint_url=rec.endpoint_url,
@@ -514,7 +518,11 @@ async def sync_mcp_server(
         )
 
     auth_type, auth_header, secret, using_override = await _resolve_effective_auth_async(
-        db, rec, ov, tenant_id, user_id=str(current_user.id) if current_user.id is not None else None
+        db,
+        rec,
+        ov,
+        tenant_id,
+        user_id=str(current_user.id) if (current_user is not None and current_user.id is not None) else None,
     )
     # Q1: Generic server with tenant auth override verifies connectivity/health only (no catalog mutation)
     connectivity_only = (

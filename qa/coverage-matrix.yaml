@@ -119,3 +119,48 @@ criteria:
     summary: Navigate knowledge base, inspect collection/doc, execute query
     runner: cucumber
     test_ids: ["TODO"]
+
+  - id: MCP-HOSTED-001
+    domain: mcp
+    persona: tenant_admin
+    criticality: critical
+    polarity: positive
+    summary: Add, test, and save OAuth app and expose a hosted MCP server with scoped tool
+    runner: cucumber
+    test_ids: ["@journey @studio @mcp @oauth"]
+
+  - id: MCP-HOSTED-002
+    domain: mcp
+    persona: tenant_user
+    criticality: critical
+    polarity: negative
+    summary: Non-admin user cannot create or govern hosted MCP servers
+    runner: playwright
+    test_ids: ["e2e/specs/studio/hosted-mcp-oauth.spec.ts"]
+
+  - id: MCP-AUTH-UI-001
+    domain: mcp
+    persona: tenant_admin
+    criticality: important
+    polarity: positive
+    summary: Configure all 4 inbound auth_type values (none, bearer, api_key_header, oauth2) across topic-based hosted MCP servers
+    runner: playwright
+    test_ids: ["e2e/specs/studio/hosted-mcp-oauth.spec.ts"]
+
+  - id: AGENT-MCP-001
+    domain: studio
+    persona: tenant_admin
+    criticality: important
+    polarity: positive
+    summary: Attach External MCP tool to agent, persist MCP_TOOL binding, and inspect trace panel
+    runner: playwright
+    test_ids: ["e2e/specs/studio/agent-mcp-tools.spec.ts"]
+
+  - id: AGENT-MCP-002
+    domain: studio
+    persona: tenant_admin
+    criticality: important
+    polarity: negative
+    summary: Surface External MCP registry and auth/scope failures cleanly in picker and trace panel
+    runner: playwright
+    test_ids: ["e2e/specs/studio/agent-mcp-tools.spec.ts"]
