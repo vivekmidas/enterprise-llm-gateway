@@ -57,7 +57,7 @@ from app.models.db_models import (
     McpServerTenantOverrideDB,
 )
 
-McpOAuthPreset = Literal["google", "microsoft", "github", "custom"]
+McpOAuthPreset = Literal["google", "microsoft", "github", "aws", "okta", "apple", "custom"]
 
 OAUTH_STATE_TTL_SECONDS = 600  # 10 minutes
 REFRESH_LEEWAY_SECONDS = 60
@@ -95,6 +95,33 @@ OAUTH_PROVIDER_PRESETS: List[Dict[str, Any]] = [
         "revocation_url": "",
         "default_scopes": "read:user repo",
         "use_pkce": False,
+    },
+    {
+        "key": "aws",
+        "label": "AWS Cognito",
+        "auth_url": "https://<domain>.auth.<region>.amazoncognito.com/oauth2/authorize",
+        "token_url": "https://<domain>.auth.<region>.amazoncognito.com/oauth2/token",
+        "revocation_url": "https://<domain>.auth.<region>.amazoncognito.com/oauth2/revoke",
+        "default_scopes": "openid email",
+        "use_pkce": True,
+    },
+    {
+        "key": "okta",
+        "label": "Okta",
+        "auth_url": "https://<your-org>.okta.com/oauth2/default/v1/authorize",
+        "token_url": "https://<your-org>.okta.com/oauth2/default/v1/token",
+        "revocation_url": "https://<your-org>.okta.com/oauth2/default/v1/revoke",
+        "default_scopes": "openid email offline_access",
+        "use_pkce": True,
+    },
+    {
+        "key": "apple",
+        "label": "Apple",
+        "auth_url": "https://appleid.apple.com/auth/authorize",
+        "token_url": "https://appleid.apple.com/auth/token",
+        "revocation_url": "https://appleid.apple.com/auth/revoke",
+        "default_scopes": "name email",
+        "use_pkce": True,
     },
     {
         "key": "custom",
@@ -135,6 +162,10 @@ class McpOAuthAppCreateRequest(BaseModel):
     use_pkce: bool = True
     client_id: str = Field(..., min_length=1, max_length=2048)
     client_secret: Optional[str] = Field(default=None, max_length=4096)
+    issuer: Optional[str] = Field(default=None, max_length=1024)
+    audience: Optional[str] = Field(default=None, max_length=512)
+    jwks_url: Optional[str] = Field(default=None, max_length=1024)
+    introspection_url: Optional[str] = Field(default=None, max_length=1024)
 
 
 class McpOAuthAppUpdateRequest(BaseModel):
@@ -150,6 +181,10 @@ class McpOAuthAppUpdateRequest(BaseModel):
     # Replace-only: omitted/blank preserves existing encrypted value
     client_id: Optional[str] = Field(default=None, max_length=2048)
     client_secret: Optional[str] = Field(default=None, max_length=4096)
+    issuer: Optional[str] = Field(default=None, max_length=1024)
+    audience: Optional[str] = Field(default=None, max_length=512)
+    jwks_url: Optional[str] = Field(default=None, max_length=1024)
+    introspection_url: Optional[str] = Field(default=None, max_length=1024)
 
 
 class McpOAuthAppSummary(BaseModel):
@@ -164,8 +199,32 @@ class McpOAuthAppSummary(BaseModel):
     use_pkce: bool = True
     client_id_hint: str
     has_client_secret: bool
+    issuer: Optional[str] = None
+    audience: Optional[str] = None
+    jwks_url: Optional[str] = None
+    introspection_url: Optional[str] = None
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
+
+
+class McpOAuthTestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    auth_url: str = Field(..., min_length=1, max_length=1024)
+    token_url: str = Field(..., min_length=1, max_length=1024)
+    issuer: Optional[str] = Field(default=None, max_length=1024)
+    jwks_url: Optional[str] = Field(default=None, max_length=1024)
+    introspection_url: Optional[str] = Field(default=None, max_length=1024)
+    provider_preset: McpOAuthPreset = "custom"
+
+
+class McpOAuthTestResponse(BaseModel):
+    ok: bool
+    message: str
+    discovery_url: Optional[str] = None
+    discovered_issuer: Optional[str] = None
+    discovered_jwks_url: Optional[str] = None
+    scopes_supported: List[str] = Field(default_factory=list)
 
 
 class McpOAuthAppListResponse(BaseModel):
@@ -490,6 +549,10 @@ def _to_app_summary(rec: McpOAuthAppDB) -> McpOAuthAppSummary:
         use_pkce=bool(rec.use_pkce),
         client_id_hint=_client_id_hint(cid),
         has_client_secret=bool(rec.client_secret_encrypted),
+        issuer=getattr(rec, "issuer", None),
+        audience=getattr(rec, "audience", None),
+        jwks_url=getattr(rec, "jwks_url", None),
+        introspection_url=getattr(rec, "introspection_url", None),
         created_at=rec.created_at,
         updated_at=rec.updated_at,
     )
@@ -552,6 +615,51 @@ async def invalidate_connection_for_server_change(
 
 def list_oauth_presets() -> List[McpOAuthPresetSummary]:
     return [McpOAuthPresetSummary(**p) for p in OAUTH_PROVIDER_PRESETS]
+
+
+async def test_oauth_app_config(
+    current_user: User,
+    payload: McpOAuthTestRequest,
+) -> McpOAuthTestResponse:
+    """Validate OAuth URLs/SSRF and probe OIDC discovery for scopes/JWKS."""
+    _require_admin(current_user)
+    auth_url = _validate_oauth_url(payload.auth_url, "Authorization URL")
+    token_url = _validate_oauth_url(payload.token_url, "Token URL")
+    if payload.jwks_url and payload.jwks_url.strip():
+        _validate_oauth_url(payload.jwks_url, "JWKS URL")
+    if payload.introspection_url and payload.introspection_url.strip():
+        _validate_oauth_url(payload.introspection_url, "Introspection URL")
+    await _validate_backend_oauth_target(token_url, "Token URL")
+
+    # Build OIDC discovery candidate URL from issuer or token_url origin
+    base = (payload.issuer or "").strip().rstrip("/")
+    if not base:
+        parsed = urlparse(token_url)
+        base = f"{parsed.scheme}://{parsed.netloc}"
+    discovery_url = f"{base}/.well-known/openid-configuration"
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
+            resp = await client.get(discovery_url, headers={"Accept": "application/json"})
+        if resp.status_code == 200:
+            data = resp.json()
+            scopes = [str(s) for s in (data.get("scopes_supported") or []) if isinstance(s, str)]
+            return McpOAuthTestResponse(
+                ok=True,
+                message=f"Endpoints valid. Discovered {len(scopes)} scope(s) via OIDC discovery.",
+                discovery_url=discovery_url,
+                discovered_issuer=data.get("issuer"),
+                discovered_jwks_url=data.get("jwks_uri"),
+                scopes_supported=scopes,
+            )
+    except Exception:
+        pass
+
+    return McpOAuthTestResponse(
+        ok=True,
+        message="URLs passed HTTPS & SSRF validation. Provider did not return OIDC discovery (you can enter scopes/JWKS manually).",
+        discovery_url=discovery_url,
+    )
 
 
 async def list_oauth_apps(
@@ -619,6 +727,10 @@ async def create_oauth_app(
         client_id_encrypted=encrypt_secret(client_id_plain) or "",
         client_id_fingerprint=_client_id_fingerprint(client_id_plain),
         client_secret_encrypted=encrypt_secret(payload.client_secret),
+        issuer=(payload.issuer or "").strip() or None,
+        audience=(payload.audience or "").strip() or None,
+        jwks_url=_validate_oauth_url(payload.jwks_url, "JWKS URL") if (payload.jwks_url or "").strip() else None,
+        introspection_url=_validate_oauth_url(payload.introspection_url, "Introspection URL") if (payload.introspection_url or "").strip() else None,
         created_by=str(current_user.id) if current_user.id is not None else None,
         created_at=_now_iso(),
         updated_at=_now_iso(),
@@ -699,6 +811,14 @@ async def update_oauth_app(
     if payload.client_secret is not None and payload.client_secret.strip():
         rec.client_secret_encrypted = encrypt_secret(payload.client_secret)
         diff["client_secret_rotated"] = True
+    if payload.issuer is not None:
+        rec.issuer = payload.issuer.strip() or None
+    if payload.audience is not None:
+        rec.audience = payload.audience.strip() or None
+    if payload.jwks_url is not None:
+        rec.jwks_url = _validate_oauth_url(payload.jwks_url, "JWKS URL") if payload.jwks_url.strip() else None
+    if payload.introspection_url is not None:
+        rec.introspection_url = _validate_oauth_url(payload.introspection_url, "Introspection URL") if payload.introspection_url.strip() else None
 
     if client_id_changed:
         # Changing client_id invalidates all tokens issued by the previous client_id.

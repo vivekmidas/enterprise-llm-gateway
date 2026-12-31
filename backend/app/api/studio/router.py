@@ -589,6 +589,14 @@ async def list_studio_mcp_oauth_presets(
     return mcp_oauth_service.list_oauth_presets()
 
 
+@router.post("/mcp-oauth-apps/test", response_model=mcp_oauth_service.McpOAuthTestResponse)
+async def test_studio_mcp_oauth_app(
+    body: mcp_oauth_service.McpOAuthTestRequest,
+    current_user: User = Depends(get_current_user),
+):
+    return await mcp_oauth_service.test_oauth_app_config(current_user, body)
+
+
 @router.get("/mcp-oauth-apps", response_model=mcp_oauth_service.McpOAuthAppListResponse)
 async def list_studio_mcp_oauth_apps(
     customer_id: Optional[str] = Query(default=None),
@@ -1251,12 +1259,12 @@ async def execute_studio_v2_tool(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    # Studio Test Window path: direct execution with caller-supplied concrete manifest inputs.
-    return await resources_service.execute_v2_tool_direct(
+    # Resolve locked_functional_config + exposed runtime_inputs so /studio/tools Test matches Agent/MCP execution.
+    return await resources_service.execute_v2_tool(
         db=db,
         current_user=current_user,
         tool_id=tool_id,
-        manifest_inputs=body.runtime_inputs,
+        runtime_inputs=body.runtime_inputs,
         version_number=body.version_number,
         requested_customer_id=customer_id,
         source="studio_api",

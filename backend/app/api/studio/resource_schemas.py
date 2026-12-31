@@ -150,6 +150,17 @@ class ToolVersionSummary(BaseModel):
     published_at: Optional[str] = None
 
 
+class ToolHostedMcpBindingInfo(BaseModel):
+    server_id: str
+    server_name: str
+    server_slug: str
+    endpoint_url: str
+    auth_type: str = "bearer"
+    auth_required: bool = True
+    required_scopes: List[str] = Field(default_factory=list)
+    is_enabled: bool = True
+
+
 class TenantToolSummary(BaseModel):
     id: str
     customer_id: str
@@ -174,6 +185,7 @@ class TenantToolSummary(BaseModel):
     is_mcp_exposed: bool = False
     is_enabled: bool = True
     exposed_param_names: List[str] = Field(default_factory=list)
+    hosted_mcp_bindings: List[ToolHostedMcpBindingInfo] = Field(default_factory=list)
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
 

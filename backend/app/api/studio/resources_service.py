@@ -846,6 +846,7 @@ async def list_v2_tools(
         author_map = {str(uid): (name or email) for uid, name, email in u_rows}
 
     exposed_map: Dict[Tuple[str, int], List[str]] = {}
+    hosted_bindings_map: Dict[str, List[Dict[str, Any]]] = {}
     if tool_ids:
         v_rows = (
             await db.execute(
@@ -859,6 +860,43 @@ async def list_v2_tools(
         for tid, vnum, schema in v_rows:
             props = (schema or {}).get("properties") if isinstance(schema, dict) else {}
             exposed_map[(tid, int(vnum))] = list(props.keys()) if isinstance(props, dict) else []
+
+        # Single batched lookup for hosted MCP servers & per-binding auth/scopes
+        from app.models.db_models import McpServerDB, McpServerToolBindingDB
+        b_rows = (
+            await db.execute(
+                select(
+                    McpServerToolBindingDB.target_id,
+                    McpServerToolBindingDB.required_scopes,
+                    McpServerToolBindingDB.is_enabled,
+                    McpServerDB.id,
+                    McpServerDB.name,
+                    McpServerDB.slug,
+                    McpServerDB.endpoint_url,
+                    McpServerDB.auth_type,
+                )
+                .join(McpServerDB, McpServerDB.id == McpServerToolBindingDB.server_id)
+                .where(
+                    McpServerToolBindingDB.target_type == "TIER2_TOOL",
+                    McpServerToolBindingDB.target_id.in_(tool_ids),
+                    McpServerDB.server_kind == "hosted",
+                )
+                .order_by(McpServerDB.name.asc())
+            )
+        ).all()
+        for tid, req_scopes, b_enabled, sid, sname, sslug, surl, satype in b_rows:
+            hosted_bindings_map.setdefault(str(tid), []).append(
+                {
+                    "server_id": str(sid),
+                    "server_name": sname,
+                    "server_slug": sslug,
+                    "endpoint_url": surl,
+                    "auth_type": satype or "bearer",
+                    "auth_required": (satype or "bearer") != "none",
+                    "required_scopes": list(req_scopes or []),
+                    "is_enabled": bool(b_enabled),
+                }
+            )
 
     items = []
     for r in rows:
@@ -891,6 +929,7 @@ async def list_v2_tools(
                 is_mcp_exposed=bool(r["is_mcp_exposed"]),
                 is_enabled=bool(r["is_enabled"]),
                 exposed_param_names=exposed_map.get((r["id"], int(r["active_version_number"])), []),
+                hosted_mcp_bindings=hosted_bindings_map.get(str(r["id"]), []),
                 created_at=r["created_at"],
                 updated_at=r["updated_at"],
             )
