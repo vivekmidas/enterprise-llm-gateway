@@ -10,7 +10,7 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth.dependencies import dynamic_api_guard, get_current_user
-from app.api.studio import agents_service, approvals_service, context_resources_service, mcp_discovery_service, mcp_oauth_service, mcp_servers_service, resources_service, service, tools_service, user_workspace_service
+from app.api.studio import agents_service, approvals_service, context_resources_service, hosted_mcp_service, mcp_discovery_service, mcp_oauth_service, mcp_servers_service, resources_service, service, tools_service, user_workspace_service
 from app.api.studio.mcp_server_schemas import (
     AvailableMcpToolsResponse,
     BulkAssignMcpTenantsRequest,
@@ -25,6 +25,10 @@ from app.api.studio.mcp_server_schemas import (
     McpServerResourceListResponse,
     McpServerSummary,
     McpServerTenantAssignmentsResponse,
+    McpServerToolBindingCreateRequest,
+    McpServerToolBindingListResponse,
+    McpServerToolBindingSummary,
+    McpServerToolBindingUpdateRequest,
     McpServerToolListResponse,
     McpServerToolSummary,
     SyncMcpServerRequest,
@@ -974,6 +978,57 @@ async def delete_studio_mcp_server(
     db: AsyncSession = Depends(get_db),
 ):
     return await mcp_servers_service.delete_mcp_server(db, current_user, server_id)
+
+
+# ==============================================================================
+# EPIC-MCP-HOSTED-001: Hosted MCP Server Tool Bindings (Many-to-Many + Scopes)
+# ==============================================================================
+
+@router.get("/mcp-servers/{server_id}/bindings", response_model=McpServerToolBindingListResponse)
+async def list_studio_hosted_mcp_bindings(
+    server_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await hosted_mcp_service.list_server_tool_bindings(db, current_user, server_id)
+
+
+@router.post(
+    "/mcp-servers/{server_id}/bindings",
+    response_model=McpServerToolBindingSummary,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_studio_hosted_mcp_binding(
+    body: McpServerToolBindingCreateRequest,
+    server_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await hosted_mcp_service.create_server_tool_binding(db, current_user, server_id, body)
+
+
+@router.patch(
+    "/mcp-servers/{server_id}/bindings/{binding_id}",
+    response_model=McpServerToolBindingSummary,
+)
+async def update_studio_hosted_mcp_binding(
+    body: McpServerToolBindingUpdateRequest,
+    server_id: str = Path(..., min_length=1, max_length=36),
+    binding_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await hosted_mcp_service.update_server_tool_binding(db, current_user, server_id, binding_id, body)
+
+
+@router.delete("/mcp-servers/{server_id}/bindings/{binding_id}")
+async def delete_studio_hosted_mcp_binding(
+    server_id: str = Path(..., min_length=1, max_length=36),
+    binding_id: str = Path(..., min_length=1, max_length=36),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await hosted_mcp_service.delete_server_tool_binding(db, current_user, server_id, binding_id)
 
 
 # ==============================================================================

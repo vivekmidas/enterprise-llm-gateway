@@ -2,7 +2,7 @@
 
 **Status:** Planned (Backlog)
 **Tracking Issue:** [#10](https://github.com/vivekmidas/enterprise-llm-gateway/issues/10)
-**Related Epic:** `EPIC-RESOURCE-001` (Base Nodes, Tier-2 Tools, Read-Only Context Resources, `/studio/mcp`)
+**Related Epic:** `EPIC-RESOURCE-001` (Base Nodes, Tier-2 Tools, Read-Only Context Resources, `/studio/mcp`) · `EPIC-MCP-HOSTED-001` ([epic_mcp_authn_authz.md](./epic_mcp_authn_authz.md) — Multiple Gateway-hosted inbound MCP servers reusing `mcp_servers` via `server_kind = "hosted"`; external outbound registry & `#16` OAuth remain unchanged)
 **Scope Decision:** Remote HTTP MCP servers only for v1 (no local command-line/stdio servers).
 
 ---

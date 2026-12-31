@@ -1333,6 +1333,20 @@ def _refresh_mcp_tables(sync_conn):
             sync_conn.exec_driver_sql("ALTER TABLE mcp_servers ADD COLUMN next_sync_at VARCHAR(100)")
         if "oauth_app_id" not in cols:
             sync_conn.exec_driver_sql("ALTER TABLE mcp_servers ADD COLUMN oauth_app_id VARCHAR(36)")
+        if "server_kind" not in cols:
+            sync_conn.exec_driver_sql("ALTER TABLE mcp_servers ADD COLUMN server_kind VARCHAR(16) NOT NULL DEFAULT 'external'")
+        if "require_auth_for_list" not in cols:
+            sync_conn.exec_driver_sql("ALTER TABLE mcp_servers ADD COLUMN require_auth_for_list BOOLEAN NOT NULL DEFAULT 1")
+    if inspector.has_table("mcp_oauth_apps"):
+        app_cols = {c["name"] for c in inspector.get_columns("mcp_oauth_apps")}
+        if "issuer" not in app_cols:
+            sync_conn.exec_driver_sql("ALTER TABLE mcp_oauth_apps ADD COLUMN issuer VARCHAR(1024)")
+        if "audience" not in app_cols:
+            sync_conn.exec_driver_sql("ALTER TABLE mcp_oauth_apps ADD COLUMN audience VARCHAR(512)")
+        if "jwks_url" not in app_cols:
+            sync_conn.exec_driver_sql("ALTER TABLE mcp_oauth_apps ADD COLUMN jwks_url VARCHAR(1024)")
+        if "introspection_url" not in app_cols:
+            sync_conn.exec_driver_sql("ALTER TABLE mcp_oauth_apps ADD COLUMN introspection_url VARCHAR(1024)")
     if inspector.has_table("mcp_server_tenant_overrides"):
         ov_cols = {c["name"] for c in inspector.get_columns("mcp_server_tenant_overrides")}
         if "last_error" not in ov_cols:

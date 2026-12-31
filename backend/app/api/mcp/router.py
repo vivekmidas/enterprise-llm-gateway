@@ -315,3 +315,237 @@ async def get_mcp_connection_details(
 async def mcp_sse_not_supported(_: User = Depends(require_mcp_access)):
     # Streamable HTTP: server does not offer a standalone SSE stream
     return Response(status_code=405, headers={"Allow": "POST"})
+
+
+# ==============================================================================
+# EPIC-MCP-HOSTED-001: Multiple Gateway-Hosted MCP Servers
+# Route: POST /api/mcp/{tenant_slug}/{server_slug}
+# Legacy POST /api/mcp above remains 100% unchanged.
+# ==============================================================================
+
+async def _authenticate_hosted_request(
+    request: Request,
+    db: AsyncSession,
+    cust,
+    srv,
+) -> tuple[Optional[User], list[str]]:
+    """
+    Validate incoming caller for a hosted MCP server based on `srv.auth_type`.
+    Returns `(caller_user_or_none, caller_scopes)`. Fails closed on mismatch.
+    """
+    from sqlalchemy import select
+    from app.api.studio import hosted_mcp_service
+    from app.models.db_models import McpOAuthAppDB
+
+    auth_header = (request.headers.get("authorization") or "").strip()
+    api_key_header = (request.headers.get("x-api-key") or "").strip()
+
+    if srv.auth_type == "none":
+        return None, []
+
+    if srv.auth_type == "oauth2":
+        if not auth_header.lower().startswith("bearer "):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Bearer OAuth token required",
+            )
+        token = auth_header[7:].strip()
+        if not srv.oauth_app_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Hosted OAuth server has no OAuth app attached",
+            )
+        app_row = (
+            await db.execute(select(McpOAuthAppDB).where(McpOAuthAppDB.id == srv.oauth_app_id))
+        ).scalar_one_or_none()
+        if app_row is None or str(app_row.customer_id) != str(cust.id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Hosted OAuth app configuration unavailable",
+            )
+        claims = await hosted_mcp_service.validate_inbound_oauth_token(app_row, token)
+        scopes = hosted_mcp_service.extract_scopes_from_claims(claims)
+        return None, scopes
+
+    # Gateway auth (`bearer` or `api_key_header`): reuse get_current_user
+    if not auth_header and not api_key_header:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+        )
+    caller = await get_current_user(request=request, db=db)
+    if not tools_service._is_sys_admin(caller) and str(caller.customer_id) != str(cust.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cross-tenant access denied",
+        )
+    caller_scopes: list[str] = []
+    if hasattr(caller, "permissions") and isinstance(caller.permissions, (list, set, tuple)):
+        caller_scopes = [str(p) for p in caller.permissions]
+    return caller, caller_scopes
+
+
+@router.post("/{tenant_slug}/{server_slug}")
+async def hosted_mcp_endpoint(
+    tenant_slug: str,
+    server_slug: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    from app.api.studio import hosted_mcp_service
+    from app.core.telemetry import telemetry_span
+
+    cust, srv = await hosted_mcp_service.resolve_hosted_server_by_slugs(db, tenant_slug, server_slug)
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(_rpc_error(None, -32700, "Parse error"), status_code=400)
+
+    if not isinstance(body, dict) or body.get("jsonrpc") != "2.0" or not isinstance(body.get("method"), str):
+        return JSONResponse(_rpc_error(None, -32600, "Invalid Request"), status_code=400)
+
+    method = body["method"]
+    req_id = body.get("id")
+    params = body.get("params") if isinstance(body.get("params"), dict) else {}
+
+    if method == "initialize":
+        return JSONResponse(
+            _rpc_result(
+                req_id,
+                {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": srv.name, "version": "1.0.0"},
+                },
+            ),
+            headers={"MCP-Protocol-Version": MCP_PROTOCOL_VERSION},
+        )
+    if method == "ping":
+        return JSONResponse(_rpc_result(req_id, {}))
+    if method.startswith("notifications/"):
+        return Response(status_code=202)
+
+    if method == "tools/list":
+        caller_user: Optional[User] = None
+        if bool(getattr(srv, "require_auth_for_list", True)):
+            caller_user, _ = await _authenticate_hosted_request(request, db, cust, srv)
+        tools = await hosted_mcp_service.list_hosted_mcp_tools(db, srv)
+        logger.info(
+            "hosted_mcp_tools_list",
+            customer_id=str(cust.id),
+            server_slug=srv.slug,
+            auth_type=srv.auth_type,
+            authenticated=caller_user is not None or bool(getattr(srv, "require_auth_for_list", True)),
+            tools_count=len(tools),
+        )
+        return JSONResponse(_rpc_result(req_id, {"tools": tools}))
+
+    if method == "tools/call":
+        name = params.get("name")
+        if not isinstance(name, str) or not name:
+            return JSONResponse(_rpc_error(req_id, -32602, "Invalid params: 'name' is required"), status_code=400)
+        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+
+        async with telemetry_span(
+            f"hosted_mcp.tools_call:{srv.slug}:{name}",
+            span_type="mcp",
+            customer_id=str(cust.id),
+            entity_type="hosted_mcp",
+            entity_slug=srv.slug,
+            entity_name=srv.name,
+            source="hosted_mcp",
+            input_payload=args,
+            metadata={
+                "hosted_server_slug": srv.slug,
+                "tenant_slug": tenant_slug,
+                "tool_name": name,
+                "auth_type": srv.auth_type,
+            },
+        ) as sp:
+            try:
+                caller_user, caller_scopes = await _authenticate_hosted_request(request, db, cust, srv)
+            except HTTPException as auth_exc:
+                sp.set_error(str(auth_exc.detail), error_type="AuthError")
+                logger.info(
+                    "hosted_mcp_auth_denied",
+                    customer_id=str(cust.id),
+                    server_slug=srv.slug,
+                    tool_name=name,
+                    status_code=auth_exc.status_code,
+                )
+                return JSONResponse(_rpc_error(req_id, -32001, str(auth_exc.detail)), status_code=auth_exc.status_code)
+
+            match = await hosted_mcp_service.find_hosted_tool_binding_by_name(db, srv, name)
+            if match is None:
+                sp.set_error(f"Unknown tool: {name}", error_type="NotFound")
+                return JSONResponse(_rpc_error(req_id, -32602, f"Unknown tool: {name}"), status_code=404)
+
+            binding, tool = match
+            req_scopes = list(binding.required_scopes or [])
+            allowed, missing = hosted_mcp_service.check_required_scopes(req_scopes, caller_scopes)
+            if not allowed:
+                sp.set_error(f"insufficient_scope: {missing}", error_type="InsufficientScope")
+                logger.info(
+                    "hosted_mcp_scope_denied",
+                    customer_id=str(cust.id),
+                    server_slug=srv.slug,
+                    tool_name=name,
+                    missing_scopes=missing,
+                )
+                return JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32003,
+                            "message": f"Missing required scope(s): {', '.join(missing)}",
+                            "data": {"error": "insufficient_scope", "missing_scopes": missing},
+                        },
+                    },
+                    status_code=403,
+                )
+
+            # Execute underlying Tier-2 tool inside tenant boundary
+            exec_user = caller_user or User(
+                id="hosted-mcp-client",
+                email="hosted-mcp@gateway.local",
+                name="Hosted MCP Client",
+                role="service_account",
+                customer_id=str(cust.id),
+            )
+            v2_res = await resources_service.execute_mcp_v2_tool(
+                db=db,
+                current_user=exec_user,
+                tool_slug=tool.slug,
+                arguments=args,
+                requested_customer_id=str(cust.id),
+            )
+            if v2_res is None:
+                sp.set_error("Tool execution unavailable", error_type="ExecutionError")
+                return JSONResponse(_rpc_error(req_id, -32603, "Tool execution unavailable"), status_code=500)
+
+            is_err = v2_res.status == "failed"
+            payload = v2_res.output if not is_err else {"error": v2_res.error}
+            sp.set_output(payload)
+            if is_err:
+                sp.set_error(v2_res.error or "Hosted MCP tool failed", error_type="MCPToolError")
+
+            logger.info(
+                "hosted_mcp_tools_call_ok",
+                customer_id=str(cust.id),
+                server_slug=srv.slug,
+                tool_name=name,
+                auth_type=srv.auth_type,
+                authz_decision="allow",
+                is_error=is_err,
+            )
+            result = {
+                "content": [{"type": "text", "text": json.dumps(payload, default=str)}],
+                "isError": is_err,
+            }
+            if isinstance(payload, dict) and not is_err:
+                result["structuredContent"] = payload
+            return JSONResponse(_rpc_result(req_id, result))
+
+    return JSONResponse(_rpc_error(req_id, -32601, f"Method not found: {method}"), status_code=400)

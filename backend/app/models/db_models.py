@@ -1215,6 +1215,10 @@ class McpServerDB(Base):
     id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
     # generic | tenant
     scope = Column(String(16), nullable=False, default="tenant", index=True)
+    # external (outbound remote server) | hosted (Gateway-exposed at /api/mcp/{tenant_slug}/{slug})
+    server_kind = Column(String(16), nullable=False, default="external", index=True)
+    # Hosted only: if false, tools/list is readable without auth; tools/call still enforces auth/scopes
+    require_auth_for_list = Column(Boolean, default=True, nullable=False)
     # NULL for generic servers; FK to customers.id for tenant-scoped servers
     customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=True, index=True)
     slug = Column(String(128), nullable=False, index=True)
@@ -1378,7 +1382,31 @@ class McpOAuthAppDB(Base):
     # SHA-256 hex digest of plaintext client_id to detect client_id swaps without exposing it
     client_id_fingerprint = Column(String(64), nullable=False, index=True)
     client_secret_encrypted = Column(Text, nullable=True)
+    # Optional inbound Bearer validation fields for Gateway-hosted MCP servers
+    issuer = Column(String(1024), nullable=True)
+    audience = Column(String(512), nullable=True)
+    jwks_url = Column(String(1024), nullable=True)
+    introspection_url = Column(String(1024), nullable=True)
     created_by = Column(String(36), nullable=True, index=True)
+    created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
+    updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
+
+
+class McpServerToolBindingDB(Base):
+    """Many-to-many attachment of internal Gateway tools/workflows/resources to a hosted MCP server."""
+    __tablename__ = "mcp_server_tool_bindings"
+    __table_args__ = (
+        UniqueConstraint("server_id", "target_type", "target_id", name="uq_mcp_binding_server_target"),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
+    server_id = Column(String(36), ForeignKey("mcp_servers.id", ondelete="CASCADE"), nullable=False, index=True)
+    # TIER2_TOOL | WORKFLOW | RESOURCE
+    target_type = Column(String(32), nullable=False, default="TIER2_TOOL")
+    target_id = Column(String(36), nullable=False, index=True)
+    tool_name_override = Column(String(128), nullable=True)
+    required_scopes = Column(JSON, nullable=True, default=list)
+    is_enabled = Column(Boolean, default=True, nullable=False, index=True)
     created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
     updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
 

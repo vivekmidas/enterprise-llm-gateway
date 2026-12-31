@@ -252,6 +252,11 @@ async def test_mcp_server_connection(
     requested_customer_id: Optional[str] = None,
 ) -> TestMcpConnectionResponse:
     rec, tenant_id, ov = await _load_server_and_context(db, current_user, server_id, requested_customer_id)
+    if getattr(rec, "server_kind", "external") == "hosted":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Outbound connection test is only available for external MCP servers",
+        )
     _enforce_tenant_generic_allowed(current_user, rec, tenant_id, ov)
     _enforce_rate_limit(f"test:{current_user.id}:{rec.id}")
 
@@ -487,13 +492,18 @@ async def sync_mcp_server(
         # P1-13: Auto-sync may run metadata-only for disabled servers when opted in,
         # never auto-enabling the server or its tools. Skip servers needing re-auth.
         rec = (await db.execute(select(McpServerDB).where(McpServerDB.id == server_id))).scalar_one_or_none()
-        if not rec or not rec.auto_sync_enabled or rec.health_status == "needs_reauth":
+        if not rec or getattr(rec, "server_kind", "external") != "external" or not rec.auto_sync_enabled or rec.health_status == "needs_reauth":
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="MCP server not available for auto-sync")
         tenant_id = rec.customer_id
         ov = None
     else:
         assert current_user is not None
         rec, tenant_id, ov = await _load_server_and_context(db, current_user, server_id, requested_customer_id)
+        if getattr(rec, "server_kind", "external") == "hosted":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Outbound sync is only available for external MCP servers",
+            )
         _enforce_tenant_generic_allowed(current_user, rec, tenant_id, ov)
         _enforce_rate_limit(f"sync:{current_user.id}:{rec.id}")
 
@@ -1232,6 +1242,7 @@ async def run_due_auto_syncs(session_factory) -> int:
         rows = (
             await db.execute(
                 select(McpServerDB.id, McpServerDB.auto_sync_interval_hours).where(
+                    McpServerDB.server_kind == "external",
                     McpServerDB.auto_sync_enabled.is_(True),
                     McpServerDB.health_status != "needs_reauth",
                     or_(McpServerDB.next_sync_at.is_(None), McpServerDB.next_sync_at <= now_iso),

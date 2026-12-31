@@ -31,6 +31,7 @@ Read this index first when running the `product-manager` skill. Open **only** th
 | ID / Tag | File | Scope, Stories & Key Touchpoints |
 | --- | --- | --- |
 | `EPIC-AUTH-001` | [epic_unified_api_key_auth_middleware.md](./epic_unified_api_key_auth_middleware.md) | Tenant-scoped M2M API keys (`SHA-256`), dual-auth in `get_current_user`, `/admin/api-keys` UI |
+| `EPIC-MCP-HOSTED-001` | [epic_mcp_authn_authz.md](./epic_mcp_authn_authz.md) | **Draft Spec:** Multiple Gateway-hosted MCP servers (`/api/mcp/{slug}`), many-to-many tool attachment with per-server scopes, optional OAuth/API-key auth, `tools/list` scope metadata, in-UI test & MELT |
 | 3-Tier RBAC & Tenant Protect | [epic_legal_admin_tenant_administration.md](./epic_legal_admin_tenant_administration.md) | `module:submodule:permission` (`RoutePermissionDB`, `require_permission`) + `STORY-TENANT-PROTECT-001` (`is_protected` tenants) |
 | Manifest RBAC Sync | [epic_manifest_driven_rbac_sync_engine_important.md](./epic_manifest_driven_rbac_sync_engine_important.md) | Declarative `manifest.json` discovery, non-destructive DB sync, tenant override > manifest baseline |
 | `EPIC-ARCH-001` | [epic_gateway_workflow_engine_domain_plant_separation.md](./epic_gateway_workflow_engine_domain_plant_separation.md) | Decoupling core Gateway workflow engine from standalone domain plants (`client/`) |

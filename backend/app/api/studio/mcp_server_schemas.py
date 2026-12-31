@@ -9,6 +9,8 @@ from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 McpServerScope = Literal["generic", "tenant"]
+McpServerKind = Literal["external", "hosted"]
+McpBindingTargetType = Literal["TIER2_TOOL", "WORKFLOW", "RESOURCE"]
 McpAuthType = Literal["none", "bearer", "api_key_header", "oauth2"]
 McpAuthMode = Literal["inherit", "override"]
 McpOAuthPreset = Literal["google", "microsoft", "github", "custom"]
@@ -22,8 +24,10 @@ class CreateMcpServerRequest(BaseModel):
     slug: str = Field(..., min_length=2, max_length=128)
     description: Optional[str] = Field(default=None, max_length=2000)
     scope: McpServerScope = "tenant"
+    server_kind: McpServerKind = "external"
+    require_auth_for_list: bool = True
     customer_id: Optional[str] = Field(default=None, max_length=36)
-    endpoint_url: str = Field(..., min_length=1, max_length=1024)
+    endpoint_url: Optional[str] = Field(default=None, max_length=1024)
     allowed_hosts: List[str] = Field(default_factory=list)
     auth_type: McpAuthType = "none"
     auth_header_name: Optional[str] = Field(default=None, max_length=128)
@@ -38,6 +42,7 @@ class UpdateMcpServerRequest(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=255)
     description: Optional[str] = Field(default=None, max_length=2000)
     endpoint_url: Optional[str] = Field(default=None, min_length=1, max_length=1024)
+    require_auth_for_list: Optional[bool] = None
     allowed_hosts: Optional[List[str]] = Field(default=None)
     auth_type: Optional[McpAuthType] = Field(default=None)
     auth_header_name: Optional[str] = Field(default=None, max_length=128)
@@ -77,6 +82,8 @@ class TenantOverrideRequest(BaseModel):
 class McpServerSummary(BaseModel):
     id: str
     scope: McpServerScope
+    server_kind: McpServerKind = "external"
+    require_auth_for_list: bool = True
     customer_id: Optional[str] = None
     customer_name: Optional[str] = None
     slug: str
@@ -379,3 +386,44 @@ class BulkAssignMcpTenantsResponse(BaseModel):
     server_id: str
     updated: int = 0
     skipped: List[Dict[str, str]] = Field(default_factory=list)
+
+
+# ==============================================================================
+# EPIC-MCP-HOSTED-001: Hosted MCP Server Tool Binding DTOs
+# ==============================================================================
+
+class McpServerToolBindingCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_type: McpBindingTargetType = "TIER2_TOOL"
+    target_id: str = Field(..., min_length=1, max_length=36)
+    tool_name_override: Optional[str] = Field(default=None, max_length=128)
+    required_scopes: List[str] = Field(default_factory=list)
+    is_enabled: bool = True
+
+
+class McpServerToolBindingUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tool_name_override: Optional[str] = Field(default=None, max_length=128)
+    required_scopes: Optional[List[str]] = None
+    is_enabled: Optional[bool] = None
+
+
+class McpServerToolBindingSummary(BaseModel):
+    id: str
+    server_id: str
+    target_type: McpBindingTargetType
+    target_id: str
+    tool_name: Optional[str] = None
+    tool_name_override: Optional[str] = None
+    description: Optional[str] = None
+    required_scopes: List[str] = Field(default_factory=list)
+    is_enabled: bool = True
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class McpServerToolBindingListResponse(BaseModel):
+    items: List[McpServerToolBindingSummary] = Field(default_factory=list)
+    total: int = 0

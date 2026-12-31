@@ -270,6 +270,8 @@ def _to_summary(
     summary = McpServerSummary(
         id=row["id"],
         scope=row["scope"],
+        server_kind=row.get("server_kind") or "external",
+        require_auth_for_list=bool(row.get("require_auth_for_list", True)),
         customer_id=row["customer_id"],
         customer_name="All Tenants" if is_generic else customer_name,
         slug=row["slug"],
@@ -340,6 +342,8 @@ async def list_mcp_servers(
     stmt = select(
         McpServerDB.id,
         McpServerDB.scope,
+        McpServerDB.server_kind,
+        McpServerDB.require_auth_for_list,
         McpServerDB.customer_id,
         McpServerDB.slug,
         McpServerDB.name,
@@ -548,8 +552,29 @@ async def create_mcp_server(
             detail=f"An MCP server with slug '{slug}' already exists in this scope",
         )
 
-    url = _validate_endpoint_url(payload.endpoint_url, payload.auth_type)
-    allowed_hosts = _normalize_allowed_hosts(payload.allowed_hosts, url)
+    is_hosted = getattr(payload, "server_kind", "external") == "hosted"
+    if is_hosted:
+        if payload.scope != "tenant":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Hosted MCP servers must be tenant-scoped",
+            )
+        cust_row = (
+            await db.execute(
+                select(CustomerDB.id, CustomerDB.domain).where(CustomerDB.id == target_customer_id)
+            )
+        ).first()
+        tenant_slug = (cust_row[1] if cust_row and cust_row[1] else target_customer_id)
+        url = f"/api/mcp/{tenant_slug}/{slug}"
+        allowed_hosts = []
+    else:
+        if not payload.endpoint_url:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="endpoint_url is required for external MCP servers",
+            )
+        url = _validate_endpoint_url(payload.endpoint_url, payload.auth_type)
+        allowed_hosts = _normalize_allowed_hosts(payload.allowed_hosts, url)
     header_name = _validate_auth_header(payload.auth_type, payload.auth_header_name)
     encrypted_secret = None if payload.auth_type in {"none", "oauth2"} else encrypt_secret(payload.auth_secret)
     oauth_app_id = payload.oauth_app_id if payload.auth_type == "oauth2" else None
@@ -558,8 +583,8 @@ async def create_mcp_server(
         if app_row is None or (target_customer_id and str(app_row.customer_id) != str(target_customer_id)):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Selected OAuth app does not belong to this tenant")
 
-    # BYOC guard: tenant servers with static auth cannot be enabled without a secret
-    if payload.scope == "tenant" and payload.auth_type in {"bearer", "api_key_header"} and payload.is_enabled and not encrypted_secret:
+    # BYOC guard: external tenant servers with static auth cannot be enabled without a secret
+    if not is_hosted and payload.scope == "tenant" and payload.auth_type in {"bearer", "api_key_header"} and payload.is_enabled and not encrypted_secret:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Auth secret is required to enable a server with authentication",
@@ -568,6 +593,8 @@ async def create_mcp_server(
     now = _now_iso()
     rec = McpServerDB(
         scope=payload.scope,
+        server_kind="hosted" if is_hosted else "external",
+        require_auth_for_list=bool(payload.require_auth_for_list),
         customer_id=target_customer_id,
         slug=slug,
         name=payload.name.strip(),
@@ -602,7 +629,9 @@ async def create_mcp_server(
 
     return _to_summary(
         {
-            "id": rec.id, "scope": rec.scope, "customer_id": rec.customer_id, "slug": rec.slug,
+            "id": rec.id, "scope": rec.scope, "server_kind": rec.server_kind,
+            "require_auth_for_list": bool(rec.require_auth_for_list),
+            "customer_id": rec.customer_id, "slug": rec.slug,
             "name": rec.name, "description": rec.description, "endpoint_url": rec.endpoint_url,
             "allowed_hosts": rec.allowed_hosts, "auth_type": rec.auth_type,
             "auth_header_name": rec.auth_header_name, "auth_secret_encrypted": rec.auth_secret_encrypted,
@@ -782,7 +811,9 @@ async def update_mcp_server(
 
     return _to_summary(
         {
-            "id": rec.id, "scope": rec.scope, "customer_id": rec.customer_id, "slug": rec.slug,
+            "id": rec.id, "scope": rec.scope, "server_kind": rec.server_kind,
+            "require_auth_for_list": bool(rec.require_auth_for_list),
+            "customer_id": rec.customer_id, "slug": rec.slug,
             "name": rec.name, "description": rec.description, "endpoint_url": rec.endpoint_url,
             "allowed_hosts": rec.allowed_hosts, "auth_type": rec.auth_type,
             "auth_header_name": rec.auth_header_name, "auth_secret_encrypted": rec.auth_secret_encrypted,
