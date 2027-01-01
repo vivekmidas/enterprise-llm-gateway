@@ -109,6 +109,7 @@ TABLES_TO_EXPORT = [
   "mcp_servers",
   "modules",
   "nodes",
+  "oauth_provider_presets",
   "oauth_providers",
   "pending_actions",
   "permissions",

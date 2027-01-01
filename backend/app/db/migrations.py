@@ -42,6 +42,7 @@ from app.models.db_models import (
     DomainSchemaDB,
     EKPDomainDB,
     ModuleDB,
+    OAuthProviderPresetDB,
     PermissionDB,
     ProviderPresetDB,
     RoleDB,
@@ -1347,6 +1348,12 @@ def _refresh_mcp_tables(sync_conn):
             sync_conn.exec_driver_sql("ALTER TABLE mcp_oauth_apps ADD COLUMN jwks_url VARCHAR(1024)")
         if "introspection_url" not in app_cols:
             sync_conn.exec_driver_sql("ALTER TABLE mcp_oauth_apps ADD COLUMN introspection_url VARCHAR(1024)")
+        if sync_conn.dialect.name != "sqlite":
+            pp_col = next((c for c in inspector.get_columns("mcp_oauth_apps") if c["name"] == "provider_preset"), None)
+            if pp_col and getattr(pp_col.get("type"), "length", 64) and pp_col["type"].length < 64:
+                sync_conn.exec_driver_sql(
+                    "ALTER TABLE mcp_oauth_apps MODIFY COLUMN provider_preset VARCHAR(64) NOT NULL DEFAULT 'custom'"
+                )
     if inspector.has_table("mcp_server_tenant_overrides"):
         ov_cols = {c["name"] for c in inspector.get_columns("mcp_server_tenant_overrides")}
         if "last_error" not in ov_cols:
@@ -2104,6 +2111,128 @@ async def seed_provider_presets(db: AsyncSession, force: bool = False) -> int:
     return count
 
 
+DEFAULT_OAUTH_PROVIDER_PRESETS = [
+    {
+        "key": "google",
+        "label": "Google / Workspace",
+        "auth_url": "https://accounts.google.com/o/oauth2/v2/auth",
+        "token_url": "https://oauth2.googleapis.com/token",
+        "revocation_url": "https://oauth2.googleapis.com/revoke",
+        "default_scopes": "openid email https://www.googleapis.com/auth/gmail.readonly",
+        "use_pkce": True,
+        "hint": None,
+        "allowed_hosts": ["accounts.google.com", "oauth2.googleapis.com"],
+        "is_enabled": True,
+        "sort_order": 10,
+    },
+    {
+        "key": "aws",
+        "label": "AWS Cognito",
+        "auth_url": "https://<domain>.auth.<region>.amazoncognito.com/oauth2/authorize",
+        "token_url": "https://<domain>.auth.<region>.amazoncognito.com/oauth2/token",
+        "revocation_url": "https://<domain>.auth.<region>.amazoncognito.com/oauth2/revoke",
+        "default_scopes": "openid email",
+        "use_pkce": True,
+        "hint": "Replace <domain> and <region> with your AWS Cognito user pool domain and region.",
+        "allowed_hosts": [],
+        "is_enabled": True,
+        "sort_order": 20,
+    },
+    {
+        "key": "okta",
+        "label": "Okta",
+        "auth_url": "https://<your-org>.okta.com/oauth2/default/v1/authorize",
+        "token_url": "https://<your-org>.okta.com/oauth2/default/v1/token",
+        "revocation_url": "https://<your-org>.okta.com/oauth2/default/v1/revoke",
+        "default_scopes": "openid email offline_access",
+        "use_pkce": True,
+        "hint": "Replace <your-org> with your Okta subdomain.",
+        "allowed_hosts": [],
+        "is_enabled": True,
+        "sort_order": 30,
+    },
+    {
+        "key": "microsoft",
+        "label": "Microsoft / Entra ID",
+        "auth_url": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+        "token_url": "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+        "revocation_url": "",
+        "default_scopes": "offline_access openid email",
+        "use_pkce": True,
+        "hint": "Use your Microsoft Entra / Azure AD Tenant ID (or 'common' for multi-tenant), not the Gateway tenant ID.",
+        "allowed_hosts": ["login.microsoftonline.com"],
+        "is_enabled": True,
+        "sort_order": 40,
+    },
+    {
+        "key": "github",
+        "label": "GitHub",
+        "auth_url": "https://github.com/login/oauth/authorize",
+        "token_url": "https://github.com/login/oauth/access_token",
+        "revocation_url": "",
+        "default_scopes": "read:user repo",
+        "use_pkce": False,
+        "hint": None,
+        "allowed_hosts": ["github.com"],
+        "is_enabled": True,
+        "sort_order": 50,
+    },
+    {
+        "key": "apple",
+        "label": "Apple",
+        "auth_url": "https://appleid.apple.com/auth/authorize",
+        "token_url": "https://appleid.apple.com/auth/token",
+        "revocation_url": "https://appleid.apple.com/auth/revoke",
+        "default_scopes": "name email",
+        "use_pkce": True,
+        "hint": None,
+        "allowed_hosts": ["appleid.apple.com"],
+        "is_enabled": True,
+        "sort_order": 60,
+    },
+    {
+        "key": "custom",
+        "label": "Custom OAuth 2.0",
+        "auth_url": "",
+        "token_url": "",
+        "revocation_url": "",
+        "default_scopes": "",
+        "use_pkce": True,
+        "hint": None,
+        "allowed_hosts": [],
+        "is_enabled": True,
+        "sort_order": 999,
+    },
+]
+
+
+async def seed_oauth_provider_presets(db: AsyncSession, force: bool = False) -> int:
+    """
+    Idempotently seeds central MCP OAuth provider preset templates into `oauth_provider_presets`.
+    When `force=False` (default), inserts missing keys without overwriting admin edits.
+    """
+    count = 0
+    for preset_data in DEFAULT_OAUTH_PROVIDER_PRESETS:
+        existing = (
+            await db.execute(
+                select(OAuthProviderPresetDB).where(OAuthProviderPresetDB.key == preset_data["key"])
+            )
+        ).scalar_one_or_none()
+        if not existing:
+            db.add(OAuthProviderPresetDB(**preset_data))
+            count += 1
+        elif force:
+            for k, v in preset_data.items():
+                setattr(existing, k, v)
+            count += 1
+
+    if count > 0:
+        await db.commit()
+        logger.info("oauth_provider_presets_seeded (count=%s, force=%s)", count, force)
+
+    return count
+
+
 async def seed_all_domains(
     session: AsyncSession,
     admin_user_id: Optional[str] = None,
@@ -2473,6 +2602,7 @@ async def run_migrations(
         admin_user_id = await seed_default_customer_and_admin(session=session, force=force)
         await seed_categories_and_backfill_nodes(db=session, force=force)
         await seed_provider_presets(db=session, force=force)
+        await seed_oauth_provider_presets(db=session, force=force)
         await seed_all_domains(session=session, admin_user_id=admin_user_id, force=force)
         logger.info("unified_database_migrations_and_seeds_completed (force=%s)", force)
     finally:

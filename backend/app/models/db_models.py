@@ -1361,6 +1361,27 @@ class McpServerResourceDB(Base):
 # ===============================================================================
 # EXTERNAL MCP OAUTH 2.0 APPS & CONNECTIONS (EPIC-MCP-001 / STORY-MCP-007 / #16)
 # ===============================================================================
+class OAuthProviderPresetDB(Base):
+    """Central template presets for MCP OAuth 2.0 apps (copied into mcp_oauth_apps on create)."""
+    __tablename__ = "oauth_provider_presets"
+
+    id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
+    key = Column(String(64), unique=True, nullable=False, index=True)
+    label = Column(String(255), nullable=False)
+    auth_url = Column(String(1024), nullable=False, default="")
+    token_url = Column(String(1024), nullable=False, default="")
+    revocation_url = Column(String(1024), nullable=False, default="")
+    default_scopes = Column(Text, nullable=False, default="")
+    use_pkce = Column(Boolean, nullable=False, default=True)
+    hint = Column(Text, nullable=True)
+    # Optional explicit host allowlist for OAuth mix-up guard; empty falls back to same base domain.
+    allowed_hosts = Column(JSON, nullable=False, default=list)
+    is_enabled = Column(Boolean, nullable=False, default=True, index=True)
+    sort_order = Column(Integer, nullable=False, default=100)
+    created_at = Column(String(100), default=lambda: datetime.utcnow().isoformat())
+    updated_at = Column(String(100), default=lambda: datetime.utcnow().isoformat(), onupdate=lambda: datetime.utcnow().isoformat())
+
+
 class McpOAuthAppDB(Base):
     """Tenant-scoped named OAuth 2.0 app configuration (supports multiple apps per tenant)."""
     __tablename__ = "mcp_oauth_apps"
@@ -1371,8 +1392,8 @@ class McpOAuthAppDB(Base):
     id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
     customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String(255), nullable=False)
-    # google | microsoft | github | custom
-    provider_preset = Column(String(32), nullable=False, default="custom")
+    # Free-form preset slug (e.g. google, microsoft, github, aws, okta, apple, custom) — snapshot metadata only.
+    provider_preset = Column(String(64), nullable=False, default="custom")
     auth_url = Column(String(1024), nullable=False)
     token_url = Column(String(1024), nullable=False)
     revocation_url = Column(String(1024), nullable=True)

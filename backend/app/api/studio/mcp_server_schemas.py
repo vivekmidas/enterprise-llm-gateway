@@ -13,7 +13,8 @@ McpServerKind = Literal["external", "hosted"]
 McpBindingTargetType = Literal["TIER2_TOOL", "WORKFLOW", "RESOURCE"]
 McpAuthType = Literal["none", "bearer", "api_key_header", "oauth2"]
 McpAuthMode = Literal["inherit", "override"]
-McpOAuthPreset = Literal["google", "microsoft", "github", "aws", "okta", "apple", "custom"]
+# Free-form validated preset slug (DB-backed via oauth_provider_presets)
+McpOAuthPreset = str
 McpOAuthConnectionStatus = Literal["connected", "needs_reauth", "disconnected", "unconfigured"]
 
 
