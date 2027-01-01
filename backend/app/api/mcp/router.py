@@ -430,27 +430,29 @@ async def hosted_mcp_endpoint(
 
     if method == "tools/list":
         caller_user: Optional[User] = None
-        if bool(getattr(srv, "require_auth_for_list", True)):
-            caller_user, _ = await _authenticate_hosted_request(request, db, cust, srv)
+        require_auth = bool(getattr(srv, "require_auth_for_list", False))
+        if require_auth:
+            try:
+                caller_user, _ = await _authenticate_hosted_request(request, db, cust, srv)
+            except HTTPException as auth_exc:
+                return JSONResponse(_rpc_error(req_id, -32001, str(auth_exc.detail)), status_code=auth_exc.status_code)
         tools = await hosted_mcp_service.list_hosted_mcp_tools(db, srv)
         logger.info(
             "hosted_mcp_tools_list",
             customer_id=str(cust.id),
             server_slug=srv.slug,
             auth_type=srv.auth_type,
-            authenticated=caller_user is not None or bool(getattr(srv, "require_auth_for_list", True)),
+            authenticated=caller_user is not None or require_auth,
             tools_count=len(tools),
         )
         return JSONResponse(_rpc_result(req_id, {"tools": tools}))
 
     if method == "tools/call":
         name = params.get("name")
-        if not isinstance(name, str) or not name:
-            return JSONResponse(_rpc_error(req_id, -32602, "Invalid params: 'name' is required"), status_code=400)
         args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
 
         async with telemetry_span(
-            f"hosted_mcp.tools_call:{srv.slug}:{name}",
+            f"hosted_mcp.tools_call:{srv.slug}:{name if isinstance(name, str) and name else 'unknown'}",
             span_type="mcp",
             customer_id=str(cust.id),
             entity_type="hosted_mcp",
@@ -461,10 +463,12 @@ async def hosted_mcp_endpoint(
             metadata={
                 "hosted_server_slug": srv.slug,
                 "tenant_slug": tenant_slug,
-                "tool_name": name,
+                "tool_name": name if isinstance(name, str) else "",
                 "auth_type": srv.auth_type,
             },
         ) as sp:
+            # Authenticate before validating params/tool names so unauthenticated callers
+            # always receive 401/403 instead of 400 Invalid params.
             try:
                 caller_user, caller_scopes = await _authenticate_hosted_request(request, db, cust, srv)
             except HTTPException as auth_exc:
@@ -473,10 +477,14 @@ async def hosted_mcp_endpoint(
                     "hosted_mcp_auth_denied",
                     customer_id=str(cust.id),
                     server_slug=srv.slug,
-                    tool_name=name,
+                    tool_name=name if isinstance(name, str) else "",
                     status_code=auth_exc.status_code,
                 )
                 return JSONResponse(_rpc_error(req_id, -32001, str(auth_exc.detail)), status_code=auth_exc.status_code)
+
+            if not isinstance(name, str) or not name:
+                sp.set_error("Invalid params: 'name' is required", error_type="InvalidParams")
+                return JSONResponse(_rpc_error(req_id, -32602, "Invalid params: 'name' is required"), status_code=400)
 
             match = await hosted_mcp_service.find_hosted_tool_binding_by_name(db, srv, name)
             if match is None:

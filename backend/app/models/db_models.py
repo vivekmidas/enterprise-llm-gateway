@@ -1217,8 +1217,8 @@ class McpServerDB(Base):
     scope = Column(String(16), nullable=False, default="tenant", index=True)
     # external (outbound remote server) | hosted (Gateway-exposed at /api/mcp/{tenant_slug}/{slug})
     server_kind = Column(String(16), nullable=False, default="external", index=True)
-    # Hosted only: if false, tools/list is readable without auth; tools/call still enforces auth/scopes
-    require_auth_for_list = Column(Boolean, default=True, nullable=False)
+    # Hosted only: if false (default), tools/list is readable without auth; tools/call still enforces auth/scopes
+    require_auth_for_list = Column(Boolean, default=False, nullable=False)
     # NULL for generic servers; FK to customers.id for tenant-scoped servers
     customer_id = Column(String(36), ForeignKey("customers.id", ondelete="CASCADE"), nullable=True, index=True)
     slug = Column(String(128), nullable=False, index=True)

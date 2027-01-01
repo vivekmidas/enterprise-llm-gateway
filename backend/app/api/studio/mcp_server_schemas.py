@@ -25,7 +25,7 @@ class CreateMcpServerRequest(BaseModel):
     description: Optional[str] = Field(default=None, max_length=2000)
     scope: McpServerScope = "tenant"
     server_kind: McpServerKind = "external"
-    require_auth_for_list: bool = True
+    require_auth_for_list: bool = False
     customer_id: Optional[str] = Field(default=None, max_length=36)
     endpoint_url: Optional[str] = Field(default=None, max_length=1024)
     allowed_hosts: List[str] = Field(default_factory=list)
@@ -83,7 +83,7 @@ class McpServerSummary(BaseModel):
     id: str
     scope: McpServerScope
     server_kind: McpServerKind = "external"
-    require_auth_for_list: bool = True
+    require_auth_for_list: bool = False
     customer_id: Optional[str] = None
     customer_name: Optional[str] = None
     slug: str

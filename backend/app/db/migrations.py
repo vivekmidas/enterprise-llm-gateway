@@ -1336,7 +1336,7 @@ def _refresh_mcp_tables(sync_conn):
         if "server_kind" not in cols:
             sync_conn.exec_driver_sql("ALTER TABLE mcp_servers ADD COLUMN server_kind VARCHAR(16) NOT NULL DEFAULT 'external'")
         if "require_auth_for_list" not in cols:
-            sync_conn.exec_driver_sql("ALTER TABLE mcp_servers ADD COLUMN require_auth_for_list BOOLEAN NOT NULL DEFAULT 1")
+            sync_conn.exec_driver_sql("ALTER TABLE mcp_servers ADD COLUMN require_auth_for_list BOOLEAN NOT NULL DEFAULT 0")
     if inspector.has_table("mcp_oauth_apps"):
         app_cols = {c["name"] for c in inspector.get_columns("mcp_oauth_apps")}
         if "issuer" not in app_cols:

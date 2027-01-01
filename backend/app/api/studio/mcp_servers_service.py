@@ -271,7 +271,7 @@ def _to_summary(
         id=row["id"],
         scope=row["scope"],
         server_kind=row.get("server_kind") or "external",
-        require_auth_for_list=bool(row.get("require_auth_for_list", True)),
+        require_auth_for_list=bool(row.get("require_auth_for_list", False)),
         customer_id=row["customer_id"],
         customer_name="All Tenants" if is_generic else customer_name,
         slug=row["slug"],
