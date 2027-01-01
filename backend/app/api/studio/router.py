@@ -584,9 +584,61 @@ async def delete_studio_context_resource(
 # ==============================================================================
 @router.get("/mcp-oauth-apps/presets", response_model=list[mcp_oauth_service.McpOAuthPresetSummary])
 async def list_studio_mcp_oauth_presets(
+    include_disabled: bool = Query(default=False),
     current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
-    return mcp_oauth_service.list_oauth_presets()
+    return await mcp_oauth_service.list_oauth_presets(
+        db,
+        current_user,
+        include_disabled=include_disabled,
+    )
+
+
+@router.post(
+    "/mcp-oauth-apps/presets",
+    response_model=mcp_oauth_service.McpOAuthPresetSummary,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_studio_mcp_oauth_preset(
+    body: mcp_oauth_service.McpOAuthPresetCreateRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_oauth_service.create_oauth_preset(db, current_user, body)
+
+
+@router.post(
+    "/mcp-oauth-apps/presets/seed",
+    response_model=mcp_oauth_service.McpOAuthPresetSeedResponse,
+)
+async def seed_studio_mcp_oauth_presets(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_oauth_service.seed_oauth_presets_action(db, current_user)
+
+
+@router.put(
+    "/mcp-oauth-apps/presets/{preset_key}",
+    response_model=mcp_oauth_service.McpOAuthPresetSummary,
+)
+async def update_studio_mcp_oauth_preset(
+    body: mcp_oauth_service.McpOAuthPresetUpdateRequest,
+    preset_key: str = Path(..., min_length=1, max_length=64),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_oauth_service.update_oauth_preset(db, current_user, preset_key, body)
+
+
+@router.delete("/mcp-oauth-apps/presets/{preset_key}")
+async def delete_studio_mcp_oauth_preset(
+    preset_key: str = Path(..., min_length=1, max_length=64),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await mcp_oauth_service.delete_oauth_preset(db, current_user, preset_key)
 
 
 @router.post("/mcp-oauth-apps/test", response_model=mcp_oauth_service.McpOAuthTestResponse)

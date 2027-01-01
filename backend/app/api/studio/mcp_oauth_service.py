@@ -24,6 +24,7 @@ import base64
 import hashlib
 import html
 import json
+import re
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
@@ -33,7 +34,7 @@ from urllib.parse import urlencode, urlparse
 import httpx
 from fastapi import HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.studio.mcp_http_client import _resolve_and_pin_url, scrub_secret
@@ -50,14 +51,18 @@ from app.api.studio.mcp_servers_service import (
 )
 from app.core.config import get_settings
 from app.core.types.users import User
+from app.db.migrations import DEFAULT_OAUTH_PROVIDER_PRESETS, seed_oauth_provider_presets
 from app.models.db_models import (
     McpOAuthAppDB,
     McpOAuthConnectionDB,
     McpServerDB,
     McpServerTenantOverrideDB,
+    OAuthProviderPresetDB,
 )
 
-McpOAuthPreset = Literal["google", "microsoft", "github", "aws", "okta", "apple", "custom"]
+# Free-form validated preset slug (DB-backed via oauth_provider_presets)
+McpOAuthPreset = str
+PRESET_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 
 OAUTH_STATE_TTL_SECONDS = 600  # 10 minutes
 REFRESH_LEEWAY_SECONDS = 60
@@ -68,71 +73,8 @@ _LOCAL_STATE_STORE: Dict[str, Dict[str, Any]] = {}
 # Per-(server_id, customer_id, user_id) locks prevent concurrent token refresh races.
 _REFRESH_LOCKS: Dict[Tuple[str, str, str], asyncio.Lock] = {}
 
-OAUTH_PROVIDER_PRESETS: List[Dict[str, Any]] = [
-    {
-        "key": "google",
-        "label": "Google / Workspace",
-        "auth_url": "https://accounts.google.com/o/oauth2/v2/auth",
-        "token_url": "https://oauth2.googleapis.com/token",
-        "revocation_url": "https://oauth2.googleapis.com/revoke",
-        "default_scopes": "openid email https://www.googleapis.com/auth/gmail.readonly",
-        "use_pkce": True,
-    },
-    {
-        "key": "microsoft",
-        "label": "Microsoft / Entra ID",
-        "auth_url": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
-        "token_url": "https://login.microsoftonline.com/common/oauth2/v2.0/token",
-        "revocation_url": "",
-        "default_scopes": "offline_access openid email",
-        "use_pkce": True,
-    },
-    {
-        "key": "github",
-        "label": "GitHub",
-        "auth_url": "https://github.com/login/oauth/authorize",
-        "token_url": "https://github.com/login/oauth/access_token",
-        "revocation_url": "",
-        "default_scopes": "read:user repo",
-        "use_pkce": False,
-    },
-    {
-        "key": "aws",
-        "label": "AWS Cognito",
-        "auth_url": "https://<domain>.auth.<region>.amazoncognito.com/oauth2/authorize",
-        "token_url": "https://<domain>.auth.<region>.amazoncognito.com/oauth2/token",
-        "revocation_url": "https://<domain>.auth.<region>.amazoncognito.com/oauth2/revoke",
-        "default_scopes": "openid email",
-        "use_pkce": True,
-    },
-    {
-        "key": "okta",
-        "label": "Okta",
-        "auth_url": "https://<your-org>.okta.com/oauth2/default/v1/authorize",
-        "token_url": "https://<your-org>.okta.com/oauth2/default/v1/token",
-        "revocation_url": "https://<your-org>.okta.com/oauth2/default/v1/revoke",
-        "default_scopes": "openid email offline_access",
-        "use_pkce": True,
-    },
-    {
-        "key": "apple",
-        "label": "Apple",
-        "auth_url": "https://appleid.apple.com/auth/authorize",
-        "token_url": "https://appleid.apple.com/auth/token",
-        "revocation_url": "https://appleid.apple.com/auth/revoke",
-        "default_scopes": "name email",
-        "use_pkce": True,
-    },
-    {
-        "key": "custom",
-        "label": "Custom OAuth 2.0",
-        "auth_url": "",
-        "token_url": "",
-        "revocation_url": "",
-        "default_scopes": "",
-        "use_pkce": True,
-    },
-]
+# Backwards-compatible alias pointing to the single-source-of-truth seed list in migrations.py.
+OAUTH_PROVIDER_PRESETS: List[Dict[str, Any]] = DEFAULT_OAUTH_PROVIDER_PRESETS
 
 
 # ==============================================================================
@@ -140,13 +82,56 @@ OAUTH_PROVIDER_PRESETS: List[Dict[str, Any]] = [
 # ==============================================================================
 
 class McpOAuthPresetSummary(BaseModel):
-    key: McpOAuthPreset
+    id: Optional[str] = None
+    key: str
     label: str
-    auth_url: str
-    token_url: str
+    auth_url: str = ""
+    token_url: str = ""
     revocation_url: str = ""
     default_scopes: str = ""
     use_pkce: bool = True
+    hint: Optional[str] = None
+    allowed_hosts: List[str] = Field(default_factory=list)
+    is_enabled: bool = True
+    sort_order: int = 100
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class McpOAuthPresetCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str = Field(..., min_length=1, max_length=64)
+    label: str = Field(..., min_length=1, max_length=255)
+    auth_url: str = Field(default="", max_length=1024)
+    token_url: str = Field(default="", max_length=1024)
+    revocation_url: str = Field(default="", max_length=1024)
+    default_scopes: str = Field(default="", max_length=4096)
+    use_pkce: bool = True
+    hint: Optional[str] = Field(default=None, max_length=1000)
+    allowed_hosts: List[str] = Field(default_factory=list)
+    is_enabled: bool = True
+    sort_order: int = Field(default=100, ge=0, le=9999)
+
+
+class McpOAuthPresetUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    auth_url: Optional[str] = Field(default=None, max_length=1024)
+    token_url: Optional[str] = Field(default=None, max_length=1024)
+    revocation_url: Optional[str] = Field(default=None, max_length=1024)
+    default_scopes: Optional[str] = Field(default=None, max_length=4096)
+    use_pkce: Optional[bool] = None
+    hint: Optional[str] = Field(default=None, max_length=1000)
+    allowed_hosts: Optional[List[str]] = None
+    is_enabled: Optional[bool] = None
+    sort_order: Optional[int] = Field(default=None, ge=0, le=9999)
+
+
+class McpOAuthPresetSeedResponse(BaseModel):
+    seeded: int
+    total: int
 
 
 class McpOAuthAppCreateRequest(BaseModel):
@@ -307,16 +292,88 @@ def _validate_oauth_url(raw_url: str, label: str) -> str:
     return url
 
 
+def _require_sys_admin(current_user: User) -> None:
+    if not _is_sys_admin(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only system_admin can manage OAuth provider presets",
+        )
+
+
+def _normalize_preset_key(raw_key: str) -> str:
+    key = (raw_key or "").strip().lower()
+    if not PRESET_KEY_RE.match(key):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Preset key must start with a letter and contain only lowercase letters, numbers, '-' or '_' (max 64 chars)",
+        )
+    return key
+
+
+def _validate_preset_template_url(raw_url: str, label: str) -> str:
+    """Validate optional template URLs (allows `<placeholder>` tokens for templates)."""
+    url = (raw_url or "").strip()
+    if not url:
+        return ""
+    if "*" in url or "\r" in url or "\n" in url:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{label} must not contain wildcards or newline characters",
+        )
+    # Temporarily replace `<placeholder>` segments with a valid token so urlparse checks scheme/host cleanly.
+    probe = re.sub(r"<[^>]+>", "placeholder", url)
+    parsed = urlparse(probe)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in {"http", "https"} or not host:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{label} must be a valid http(s) URL template",
+        )
+    if parsed.username or parsed.password or parsed.fragment:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{label} must not contain embedded credentials or URL fragments",
+        )
+    if scheme != "https" and not _is_dev_mode():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{label} must use HTTPS",
+        )
+    return url
+
+
+def _normalize_preset_allowed_hosts(raw_hosts: Optional[List[str]]) -> List[str]:
+    cleaned: List[str] = []
+    seen: set[str] = set()
+    for item in raw_hosts or []:
+        host = str(item or "").strip().lower()
+        if not host:
+            continue
+        if "/" in host or "*" in host or " " in host or "\r" in host or "\n" in host:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid allowed host '{host}': provide bare hostnames without scheme, path, or wildcards",
+            )
+        if host not in seen:
+            seen.add(host)
+            cleaned.append(host)
+    return cleaned
+
+
 def _validate_oauth_endpoint_tuple(
     *,
     auth_url: str,
     token_url: str,
     revocation_url: Optional[str],
     provider_preset: str,
+    allowed_hosts: Optional[List[str]] = None,
 ) -> None:
     """
     P0-4: Guard against OAuth mix-up by checking that auth/token/revocation
     endpoints belong to a consistent provider/issuer host tuple.
+    Uses DB preset `allowed_hosts` when configured; otherwise falls back to
+    same-base-domain enforcement.
     """
     if _is_dev_mode():
         return
@@ -324,22 +381,17 @@ def _validate_oauth_endpoint_tuple(
     token_host = (urlparse(token_url).hostname or "").lower()
     rev_host = (urlparse(revocation_url).hostname or "").lower() if revocation_url else None
 
-    preset_allowed: Dict[str, set[str]] = {
-        "google": {"accounts.google.com", "oauth2.googleapis.com"},
-        "microsoft": {"login.microsoftonline.com"},
-        "github": {"github.com"},
-    }
-    if provider_preset in preset_allowed:
-        allowed = preset_allowed[provider_preset]
+    explicit_allowed = {h.strip().lower() for h in (allowed_hosts or []) if h and h.strip()}
+    if explicit_allowed:
         for lbl, h in [("Authorization URL", auth_host), ("Token URL", token_host), ("Revocation URL", rev_host)]:
-            if h and h not in allowed:
+            if h and h not in explicit_allowed:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"{lbl} host '{h}' does not match preset '{provider_preset}'",
+                    detail=f"{lbl} host '{h}' does not match preset '{provider_preset}' allowed hosts",
                 )
         return
 
-    # Custom provider: require exact same registrable host (last 2 labels) across endpoints
+    # Custom or presets without explicit allowed_hosts: require same registrable domain (last 2 labels).
     def _base_domain(h: str) -> str:
         parts = h.split(".")
         return ".".join(parts[-2:]) if len(parts) >= 2 else h
@@ -613,8 +665,260 @@ async def invalidate_connection_for_server_change(
 # Named Tenant OAuth App CRUD
 # ==============================================================================
 
-def list_oauth_presets() -> List[McpOAuthPresetSummary]:
-    return [McpOAuthPresetSummary(**p) for p in OAUTH_PROVIDER_PRESETS]
+# ==============================================================================
+# Central OAuth Provider Presets (DB-backed templates)
+# ==============================================================================
+
+def _preset_row_to_summary(row: Any) -> McpOAuthPresetSummary:
+    return McpOAuthPresetSummary(
+        id=row["id"],
+        key=row["key"],
+        label=row["label"],
+        auth_url=row["auth_url"] or "",
+        token_url=row["token_url"] or "",
+        revocation_url=row["revocation_url"] or "",
+        default_scopes=row["default_scopes"] or "",
+        use_pkce=bool(row["use_pkce"]),
+        hint=row["hint"],
+        allowed_hosts=list(row["allowed_hosts"] or []),
+        is_enabled=bool(row["is_enabled"]),
+        sort_order=int(row["sort_order"] if row["sort_order"] is not None else 100),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+async def _get_preset_allowed_hosts(db: AsyncSession, preset_key: str) -> List[str]:
+    hosts = (
+        await db.execute(
+            select(OAuthProviderPresetDB.allowed_hosts).where(OAuthProviderPresetDB.key == preset_key)
+        )
+    ).scalar_one_or_none()
+    return list(hosts or [])
+
+
+async def list_oauth_presets(
+    db: AsyncSession,
+    current_user: User,
+    *,
+    include_disabled: bool = False,
+) -> List[McpOAuthPresetSummary]:
+    if include_disabled:
+        _require_sys_admin(current_user)
+
+    total = (await db.execute(select(func.count(OAuthProviderPresetDB.id)))).scalar_one() or 0
+    if total == 0:
+        await seed_oauth_provider_presets(db, force=False)
+
+    stmt = select(
+        OAuthProviderPresetDB.id,
+        OAuthProviderPresetDB.key,
+        OAuthProviderPresetDB.label,
+        OAuthProviderPresetDB.auth_url,
+        OAuthProviderPresetDB.token_url,
+        OAuthProviderPresetDB.revocation_url,
+        OAuthProviderPresetDB.default_scopes,
+        OAuthProviderPresetDB.use_pkce,
+        OAuthProviderPresetDB.hint,
+        OAuthProviderPresetDB.allowed_hosts,
+        OAuthProviderPresetDB.is_enabled,
+        OAuthProviderPresetDB.sort_order,
+        OAuthProviderPresetDB.created_at,
+        OAuthProviderPresetDB.updated_at,
+    )
+    if not include_disabled:
+        stmt = stmt.where(OAuthProviderPresetDB.is_enabled.is_(True))
+    stmt = stmt.order_by(OAuthProviderPresetDB.sort_order.asc(), OAuthProviderPresetDB.label.asc())
+    rows = (await db.execute(stmt)).mappings().all()
+    return [_preset_row_to_summary(r) for r in rows]
+
+
+async def create_oauth_preset(
+    db: AsyncSession,
+    current_user: User,
+    payload: McpOAuthPresetCreateRequest,
+) -> McpOAuthPresetSummary:
+    _require_sys_admin(current_user)
+    key = _normalize_preset_key(payload.key)
+    dup = (
+        await db.execute(select(OAuthProviderPresetDB.id).where(OAuthProviderPresetDB.key == key))
+    ).scalar_one_or_none()
+    if dup:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"OAuth provider preset '{key}' already exists",
+        )
+
+    now = _now_iso()
+    rec = OAuthProviderPresetDB(
+        key=key,
+        label=payload.label.strip(),
+        auth_url=_validate_preset_template_url(payload.auth_url, "Authorization URL"),
+        token_url=_validate_preset_template_url(payload.token_url, "Token URL"),
+        revocation_url=_validate_preset_template_url(payload.revocation_url, "Revocation URL"),
+        default_scopes=(payload.default_scopes or "").strip(),
+        use_pkce=bool(payload.use_pkce),
+        hint=(payload.hint or "").strip() or None,
+        allowed_hosts=_normalize_preset_allowed_hosts(payload.allowed_hosts),
+        is_enabled=bool(payload.is_enabled),
+        sort_order=int(payload.sort_order),
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(rec)
+    _write_audit(
+        db,
+        server_id=None,
+        server_slug=f"oauth_preset:{key}",
+        server_scope="generic",
+        customer_id=None,
+        actor=current_user,
+        action="oauth_preset_created",
+        diff={"key": key, "label": rec.label, "is_enabled": rec.is_enabled},
+    )
+    await db.commit()
+    await db.refresh(rec)
+    return _preset_row_to_summary(
+        {
+            "id": rec.id,
+            "key": rec.key,
+            "label": rec.label,
+            "auth_url": rec.auth_url,
+            "token_url": rec.token_url,
+            "revocation_url": rec.revocation_url,
+            "default_scopes": rec.default_scopes,
+            "use_pkce": rec.use_pkce,
+            "hint": rec.hint,
+            "allowed_hosts": rec.allowed_hosts,
+            "is_enabled": rec.is_enabled,
+            "sort_order": rec.sort_order,
+            "created_at": rec.created_at,
+            "updated_at": rec.updated_at,
+        }
+    )
+
+
+async def update_oauth_preset(
+    db: AsyncSession,
+    current_user: User,
+    preset_key: str,
+    payload: McpOAuthPresetUpdateRequest,
+) -> McpOAuthPresetSummary:
+    _require_sys_admin(current_user)
+    key = _normalize_preset_key(preset_key)
+    rec = (
+        await db.execute(select(OAuthProviderPresetDB).where(OAuthProviderPresetDB.key == key))
+    ).scalar_one_or_none()
+    if rec is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"OAuth provider preset '{key}' not found",
+        )
+
+    diff: Dict[str, Any] = {}
+    if payload.label is not None:
+        rec.label = payload.label.strip()
+        diff["label"] = rec.label
+    if payload.auth_url is not None:
+        rec.auth_url = _validate_preset_template_url(payload.auth_url, "Authorization URL")
+        diff["auth_url_updated"] = True
+    if payload.token_url is not None:
+        rec.token_url = _validate_preset_template_url(payload.token_url, "Token URL")
+        diff["token_url_updated"] = True
+    if payload.revocation_url is not None:
+        rec.revocation_url = _validate_preset_template_url(payload.revocation_url, "Revocation URL")
+        diff["revocation_url_updated"] = True
+    if payload.default_scopes is not None:
+        rec.default_scopes = payload.default_scopes.strip()
+        diff["default_scopes_updated"] = True
+    if payload.use_pkce is not None:
+        rec.use_pkce = bool(payload.use_pkce)
+        diff["use_pkce"] = rec.use_pkce
+    if payload.hint is not None:
+        rec.hint = payload.hint.strip() or None
+        diff["hint_updated"] = True
+    if payload.allowed_hosts is not None:
+        rec.allowed_hosts = _normalize_preset_allowed_hosts(payload.allowed_hosts)
+        diff["allowed_hosts"] = rec.allowed_hosts
+    if payload.is_enabled is not None:
+        rec.is_enabled = bool(payload.is_enabled)
+        diff["is_enabled"] = rec.is_enabled
+    if payload.sort_order is not None:
+        rec.sort_order = int(payload.sort_order)
+        diff["sort_order"] = rec.sort_order
+
+    rec.updated_at = _now_iso()
+    _write_audit(
+        db,
+        server_id=None,
+        server_slug=f"oauth_preset:{key}",
+        server_scope="generic",
+        customer_id=None,
+        actor=current_user,
+        action="oauth_preset_updated",
+        diff=diff,
+    )
+    await db.commit()
+    await db.refresh(rec)
+    return _preset_row_to_summary(
+        {
+            "id": rec.id,
+            "key": rec.key,
+            "label": rec.label,
+            "auth_url": rec.auth_url,
+            "token_url": rec.token_url,
+            "revocation_url": rec.revocation_url,
+            "default_scopes": rec.default_scopes,
+            "use_pkce": rec.use_pkce,
+            "hint": rec.hint,
+            "allowed_hosts": rec.allowed_hosts,
+            "is_enabled": rec.is_enabled,
+            "sort_order": rec.sort_order,
+            "created_at": rec.created_at,
+            "updated_at": rec.updated_at,
+        }
+    )
+
+
+async def delete_oauth_preset(
+    db: AsyncSession,
+    current_user: User,
+    preset_key: str,
+) -> Dict[str, Any]:
+    _require_sys_admin(current_user)
+    key = _normalize_preset_key(preset_key)
+    rec = (
+        await db.execute(select(OAuthProviderPresetDB).where(OAuthProviderPresetDB.key == key))
+    ).scalar_one_or_none()
+    if rec is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"OAuth provider preset '{key}' not found",
+        )
+    # Existing tenant mcp_oauth_apps rows keep their copied URLs/scopes/credentials untouched.
+    _write_audit(
+        db,
+        server_id=None,
+        server_slug=f"oauth_preset:{key}",
+        server_scope="generic",
+        customer_id=None,
+        actor=current_user,
+        action="oauth_preset_deleted",
+        diff={"key": key, "label": rec.label},
+    )
+    await db.delete(rec)
+    await db.commit()
+    return {"key": key, "deleted": True}
+
+
+async def seed_oauth_presets_action(
+    db: AsyncSession,
+    current_user: User,
+) -> McpOAuthPresetSeedResponse:
+    _require_sys_admin(current_user)
+    seeded = await seed_oauth_provider_presets(db, force=False)
+    total = (await db.execute(select(func.count(OAuthProviderPresetDB.id)))).scalar_one() or 0
+    return McpOAuthPresetSeedResponse(seeded=seeded, total=int(total))
 
 
 async def test_oauth_app_config(
@@ -704,21 +1008,24 @@ async def create_oauth_app(
             detail=f"An OAuth app named '{name}' already exists in this tenant",
         )
 
+    preset_key = _normalize_preset_key(payload.provider_preset)
     auth_url = _validate_oauth_url(payload.auth_url, "Authorization URL")
     token_url = _validate_oauth_url(payload.token_url, "Token URL")
     rev_url = _validate_oauth_url(payload.revocation_url, "Revocation URL") if (payload.revocation_url or "").strip() else None
+    preset_allowed_hosts = await _get_preset_allowed_hosts(db, preset_key)
     _validate_oauth_endpoint_tuple(
         auth_url=auth_url,
         token_url=token_url,
         revocation_url=rev_url,
-        provider_preset=payload.provider_preset,
+        provider_preset=preset_key,
+        allowed_hosts=preset_allowed_hosts,
     )
 
     client_id_plain = payload.client_id.strip()
     rec = McpOAuthAppDB(
         customer_id=tenant_id,
         name=name,
-        provider_preset=payload.provider_preset,
+        provider_preset=preset_key,
         auth_url=auth_url,
         token_url=token_url,
         revocation_url=rev_url,
@@ -744,7 +1051,7 @@ async def create_oauth_app(
         customer_id=tenant_id,
         actor=current_user,
         action="oauth_app_created",
-        diff={"name": name, "provider_preset": payload.provider_preset, "use_pkce": bool(payload.use_pkce)},
+        diff={"name": name, "provider_preset": preset_key, "use_pkce": bool(payload.use_pkce)},
     )
     await db.commit()
     await db.refresh(rec)
@@ -779,18 +1086,40 @@ async def update_oauth_app(
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"An OAuth app named '{new_name}' already exists")
         diff["name"] = new_name
         rec.name = new_name
+    endpoint_changed = False
     if payload.provider_preset is not None:
-        rec.provider_preset = payload.provider_preset
-        diff["provider_preset"] = payload.provider_preset
+        normalized_preset = _normalize_preset_key(payload.provider_preset)
+        if normalized_preset != rec.provider_preset:
+            rec.provider_preset = normalized_preset
+            diff["provider_preset"] = normalized_preset
+            endpoint_changed = True
     if payload.auth_url is not None:
-        rec.auth_url = _validate_oauth_url(payload.auth_url, "Authorization URL")
-        diff["auth_url_updated"] = True
+        new_auth_url = _validate_oauth_url(payload.auth_url, "Authorization URL")
+        if new_auth_url != rec.auth_url:
+            rec.auth_url = new_auth_url
+            diff["auth_url_updated"] = True
+            endpoint_changed = True
     if payload.token_url is not None:
-        rec.token_url = _validate_oauth_url(payload.token_url, "Token URL")
-        diff["token_url_updated"] = True
+        new_token_url = _validate_oauth_url(payload.token_url, "Token URL")
+        if new_token_url != rec.token_url:
+            rec.token_url = new_token_url
+            diff["token_url_updated"] = True
+            endpoint_changed = True
     if payload.revocation_url is not None:
-        rec.revocation_url = _validate_oauth_url(payload.revocation_url, "Revocation URL") if payload.revocation_url.strip() else None
-        diff["revocation_url_updated"] = True
+        new_rev_url = _validate_oauth_url(payload.revocation_url, "Revocation URL") if payload.revocation_url.strip() else None
+        if new_rev_url != rec.revocation_url:
+            rec.revocation_url = new_rev_url
+            diff["revocation_url_updated"] = True
+            endpoint_changed = True
+    if endpoint_changed:
+        preset_allowed_hosts = await _get_preset_allowed_hosts(db, rec.provider_preset)
+        _validate_oauth_endpoint_tuple(
+            auth_url=rec.auth_url,
+            token_url=rec.token_url,
+            revocation_url=rec.revocation_url,
+            provider_preset=rec.provider_preset,
+            allowed_hosts=preset_allowed_hosts,
+        )
     if payload.scopes is not None:
         rec.scopes = payload.scopes.strip() or None
         diff["scopes_updated"] = True
