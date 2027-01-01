@@ -443,6 +443,44 @@ async def list_hosted_mcp_tools(
     return specs
 
 
+async def list_public_hosted_mcp_tools_for_tenant(
+    db: AsyncSession,
+    tenant_slug: str,
+) -> Tuple[CustomerDB, List[Dict[str, Any]]]:
+    """Return tools from all enabled hosted MCP servers for a tenant where require_auth_for_list is False."""
+    cust = (
+        await db.execute(
+            select(CustomerDB).where(or_(CustomerDB.domain == tenant_slug, CustomerDB.id == tenant_slug))
+        )
+    ).scalar_one_or_none()
+    if cust is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found")
+
+    servers = list(
+        (
+            await db.execute(
+                select(McpServerDB).where(
+                    McpServerDB.customer_id == cust.id,
+                    McpServerDB.server_kind == "hosted",
+                    McpServerDB.is_enabled.is_(True),
+                    McpServerDB.require_auth_for_list.is_(False),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    tools: List[Dict[str, Any]] = []
+    for srv in servers:
+        srv_tools = await list_hosted_mcp_tools(db, srv)
+        for spec in srv_tools:
+            meta = dict(spec.get("_meta") or {})
+            meta["server_slug"] = srv.slug
+            tools.append({**spec, "_meta": meta})
+    return cust, tools
+
+
 async def find_hosted_tool_binding_by_name(
     db: AsyncSession,
     server: McpServerDB,

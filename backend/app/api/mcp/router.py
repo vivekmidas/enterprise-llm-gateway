@@ -387,6 +387,37 @@ async def _authenticate_hosted_request(
     return caller, caller_scopes
 
 
+@router.post("/{tenant_slug}/tools/list")
+async def hosted_mcp_tenant_tools_list(
+    tenant_slug: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    from app.api.studio import hosted_mcp_service
+
+    req_id: Any = None
+    raw_body = await request.body()
+    if raw_body and raw_body.strip():
+        try:
+            body = json.loads(raw_body)
+        except Exception:
+            return JSONResponse(_rpc_error(None, -32700, "Parse error"), status_code=400)
+        if isinstance(body, dict):
+            req_id = body.get("id")
+
+    cust, tools = await hosted_mcp_service.list_public_hosted_mcp_tools_for_tenant(db, tenant_slug)
+    logger.info(
+        "hosted_mcp_tenant_tools_list",
+        customer_id=str(cust.id),
+        tenant_slug=tenant_slug,
+        tools_count=len(tools),
+    )
+    return JSONResponse(
+        _rpc_result(req_id, {"tools": tools}),
+        headers={"MCP-Protocol-Version": MCP_PROTOCOL_VERSION},
+    )
+
+
 @router.post("/{tenant_slug}/{server_slug}")
 async def hosted_mcp_endpoint(
     tenant_slug: str,

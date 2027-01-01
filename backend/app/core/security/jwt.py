@@ -135,6 +135,14 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
             parts = rest.split("/")
             if len(parts) == 2 and all(parts):
                 return await call_next(request)
+            if (
+                request.method == "POST"
+                and len(parts) == 3
+                and parts[0]
+                and parts[1] == "tools"
+                and parts[2] == "list"
+            ):
+                return await call_next(request)
         
         # ==============================================================================
         # BLOCK COMMENT: API KEY DELEGATION (EPIC-AUTH-001 / STORY-1.3)

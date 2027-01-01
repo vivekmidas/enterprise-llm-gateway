@@ -640,6 +640,46 @@ async def test_tools_list_auth_vs_unauth_and_exact_match(hosted_env):
 
 
 @pytest.mark.asyncio
+async def test_tenant_public_tools_list_endpoint(hosted_env):
+    client: AsyncClient = hosted_env["client"]
+
+    # 1. Unauthenticated POST returns JSON-RPC with tools only from public, enabled hosted servers
+    r = await client.post("/api/mcp/acme/tools/list", json=_rpc("tools/list"))
+    assert r.status_code == 200
+    body = r.json()
+    assert body["jsonrpc"] == "2.0"
+    assert body["id"] == 1
+    tools = body["result"]["tools"]
+    assert {t["name"]: (t["_meta"]["server_slug"], t["_meta"]["required_scopes"]) for t in tools} == {
+        "get_stock": ("inventory-ops", []),
+        "reserve_stock": ("inventory-ops", ["inventory/write"]),
+    }
+
+    # 2. Empty body is accepted and returns JSON-RPC with id=None
+    r_empty = await client.post("/api/mcp/acme/tools/list")
+    assert r_empty.status_code == 200
+    assert r_empty.json()["id"] is None
+    assert len(r_empty.json()["result"]["tools"]) == 2
+
+    # 3. Malformed JSON returns -32700 Parse error
+    r_bad = await client.post(
+        "/api/mcp/acme/tools/list",
+        content=b"{not-json",
+        headers={"Content-Type": "application/json"},
+    )
+    assert r_bad.status_code == 400
+    assert r_bad.json()["error"]["code"] == -32700
+
+    # 4. Non-POST is not bypassed by auth middleware
+    r_get = await client.get("/api/mcp/acme/tools/list")
+    assert r_get.status_code == 401
+
+    # 5. Unknown tenant returns 404
+    r_missing = await client.post("/api/mcp/no-such-tenant/tools/list", json=_rpc("tools/list"))
+    assert r_missing.status_code == 404
+
+
+@pytest.mark.asyncio
 async def test_auth_type_none_public_vs_scoped_tool(hosted_env):
     client: AsyncClient = hosted_env["client"]
 
